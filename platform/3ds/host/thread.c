@@ -85,8 +85,35 @@ int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackS
     return 1;
 }
 
+// ##############################################################################################
+// # A thread on core 2                                                                         #
+// #                                                                                            #
+// # core 2 is N3DS only (O3DS doesnt have one). its not shared with the system like core 1 so  #
+// # theres no 30% cap to ask for, the rsf just needs CanAccessCore2. never touch game state    #
+// # from here.                                                                                 #
+// ##############################################################################################
+int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    bool isNew = false;
+    if (R_FAILED(APT_CheckNew3DS(&isNew)) || !isNew) {
+        return 0;
+    }
+    ThreadStart* start = malloc(sizeof(ThreadStart));
+    start->entry = entry;
+    start->arg = arg;
+    if (threadCreate(threadTrampoline, start, stackSize, IRQ_THREAD_PRIORITY, 2, true) == NULL) {
+        hostLog("core 2: thread refused\n");
+        free(start);
+        return 0;
+    }
+    return 1;
+}
+
 void hostThreadExit(void) {
     threadExit(0);
+}
+
+void hostSleepMicroseconds(unsigned long microseconds) {
+    svcSleepThread((s64)microseconds * 1000);
 }
 
 // ##############################################################################################
