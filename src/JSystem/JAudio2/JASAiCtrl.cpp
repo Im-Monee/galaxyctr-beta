@@ -17,6 +17,11 @@
 // #include <os.h>
 #include <stdint.h>
 
+// 3DS: waits til the other core is done mixing this buffer (platform/3ds/rvl/dsp.cpp)
+#ifdef __3DS__
+extern "C" void rvlDSPWaitMixed(const void* pLeft);
+#endif
+
 static u8 sDspDacBufferSize = 3;
 
 s16* JASDriver::sDmaDacBuffer[3];
@@ -178,6 +183,10 @@ void JASDriver::readDspBuffer(s16* param_0, u32 param_1) {
         }
     } else {
         sDspDacReadBuffer = nbuf;
+        // 3DS: the other core might still be mixing this one
+#ifdef __3DS__
+        rvlDSPWaitMixed(sDspDacBuffer[sDspDacReadBuffer]);
+#endif
         DCInvalidateRange(sDspDacBuffer[sDspDacReadBuffer], param_1 * 2 * 2);
     }
     s16* dacBuffer = sDspDacBuffer[sDspDacReadBuffer];

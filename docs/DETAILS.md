@@ -160,7 +160,7 @@ runs it without one.
 | Disc reads (DVD) | files on the SD card |
 | Saves (NAND) | files on the SD card (`sdmc:/smg/nand`) |
 | Wii Remote and Nunchuk (KPAD) | buttons, Circle Pad, touch screen |
-| Audio DSP | JAudio2 runs unchanged. The DSP's mixing is done in software on the game's own core ([`dsp.cpp`](../platform/3ds/rvl/dsp.cpp)). On the third core the sound broke up whenever the game was busy. |
+| Audio DSP | JAudio2 runs unchanged. The DSP's mixing is done in software on core 2 ([`dsp.cpp`](../platform/3ds/rvl/dsp.cpp)). Core 0 only does the bookkeeping and answers right away, so it doesn't wait for the mixing until it needs the sound. If core 2 stops answering, core 0 takes over. The first core 2 version answered after mixing, and the sound broke up whenever the game was busy. |
 | Audio output | The Wii mixes for a TV. On the 3DS's small speakers, which play no bass, the output goes through a high-pass filter, a gain and a limiter. With headphones it plays as mixed ([`audio.c`](../platform/3ds/host/audio.c)). |
 | Mii (RFL) | heads built from the console's own Mii data |
 

@@ -7,6 +7,11 @@
 #include "revolution/aralt.h"
 #include "revolution/os.h"
 
+// 3DS: waits til the other core mixed everything queued so far (platform/3ds/rvl/dsp.cpp)
+#ifdef __3DS__
+void rvlDSPWaitQueue(void);
+#endif
+
 static ARCallback __AR_Callback;
 static u32 __AR_Size;
 static u32 __AR_InternalSize;
@@ -27,6 +32,10 @@ void ARStartDMA(u32 type, u32 ram_addr, u32 aram_addr, u32 len) {
     OSDisableScheduler();
 
     if (type == 0) {
+        // 3DS: queued sound might still need the waves this is about to overwrite
+#ifdef __3DS__
+        rvlDSPWaitQueue();
+#endif
         aram_addr += __ARH_BaseAdr;
         DCInvalidateRange((u32*)ram_addr, len);
         memcpy((u32*)aram_addr, (u32*)ram_addr, len);

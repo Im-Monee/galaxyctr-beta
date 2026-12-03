@@ -41,6 +41,7 @@
 //   gpu=0, gpu=f350       A/B check: draws skip the GPU path (from the 350th frame drawn with f)
 //   cpuclip=1             native draws crossing the guard band or the near plane clipped on the CPU
 //   gpukick=0             the GPU starts on a frame only at its end (C3D_FrameEnd)
+//   mixcore=0             mixes sound on core 0 like before (default is core 2)
 //   merge=0               every draw is its own draw call (no merging of consecutive equal draws)
 //
 // Without the file every option is off. Showcase and beta builds (showcase.h) ignore the file.
@@ -75,6 +76,7 @@ static unsigned long sCaptureDrawn;  // "capture=f420": the 420th frame drawn
 static int sProfile = SMG_SHOWCASE_PROFILE;
 static unsigned long sDrawDistance;  // "drawdist=20000": 3D draws farther away are dropped
 static int sAudio = 1;           // "audio=0": no sound output
+static int sMixCore = 1;         // "mixcore=0": mixes sound on core 0 (rvl/dsp.cpp)
 static int sJ3dSkip;  // "j3dskip=1"
 static int sGxSkip;  // "gxskip=1/2": A/B timing of the GX stages
 static int sSky = 1;             // "sky=0": sky actors not drawn
@@ -229,6 +231,8 @@ void hostDebugInit(void) {
             sGxSkip = (int)strtol(value, NULL, 10);
         } else if (strcmp(line, "sky") == 0) {
             sSky = (int)strtol(value, NULL, 10);
+        } else if (strcmp(line, "mixcore") == 0) {
+            sMixCore = (int)strtol(value, NULL, 10);
         } else if (strcmp(line, "audio") == 0) {
             sAudio = (int)strtol(value, NULL, 10);
         } else if (strcmp(line, "audiodump") == 0) {
@@ -390,6 +394,10 @@ int hostDebugGpuKick(void) {
 int hostDebugFarClip(void) {
     // The Wii's distances (0), but with the 96 MB of an Old 3DS.
     return sFarClip >= 0 ? sFarClip : hostLowMemory() ? 300 : 0;
+}
+
+int hostDebugMixCore(void) {
+    return sMixCore;
 }
 
 int hostDebugMerge(void) {

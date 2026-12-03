@@ -18,8 +18,8 @@
 // # big-endian PCM16 waves, square and saw oscillators, linear resampling by the channel pitch #
 // # (4096 = one source sample per output sample), loops, end and forced stop (mIsFinished),    #
 // # volume ramps per subframe on the front left and right buses, the reverb sends and the four #
-// # reverb lines of JASDsp::FX_BUF (below). Filters are not applied. The mixing runs on the    #
-// # game's core; with the 96 MB of an Old 3DS on the second core (below).                      #
+// # reverb lines of JASDsp::FX_BUF (below). Filters are not applied. Mixing runs on core 2,    #
+// # or core 1 on O3DS (below).                                                                 #
 // ##############################################################################################
 
 #include <revolution/dsp.h>
@@ -29,6 +29,8 @@
 #include "rvl_internal.h"
 
 #include <math.h>
+#include <stddef.h>
+#include <string.h>
 
 // Start of the dummy ARAM in memory, sent by DsetVARAM (command 0x8E): wave addresses are
 // relative to it.
@@ -192,15 +194,24 @@ static inline s16 readSample(JASDsp::TChannel& ch, Voice& v) {
     return v.block[index & 15];
 }
 
-static void startVoice(JASDsp::TChannel& ch, Voice& v) {
-    v.format = FORMAT_OTHER;
+// which format the channel is playing
+static Format channelFormat(const JASDsp::TChannel& ch) {
     if (ch._118 != 0 && ch._64 == 16 && ch._100 == 9) {
-        v.format = FORMAT_AFC4;
-    } else if (ch._118 != 0 && ch._64 == 1 && ch._100 == 16) {
-        v.format = FORMAT_PCM16;
-    } else if (ch._118 == 0 && isOscillator(ch._100)) {
-        v.format = FORMAT_OSC;
-    } else {
+        return FORMAT_AFC4;
+    }
+    if (ch._118 != 0 && ch._64 == 1 && ch._100 == 16) {
+        return FORMAT_PCM16;
+    }
+    if (ch._118 == 0 && isOscillator(ch._100)) {
+        return FORMAT_OSC;
+    }
+    return FORMAT_OTHER;
+}
+
+// report = write to the log, only do that on core 0
+static void startVoice(JASDsp::TChannel& ch, Voice& v, bool report = true) {
+    v.format = channelFormat(ch);
+    if (v.format == FORMAT_OTHER && report) {
         static int sReports;
         if (sReports < 4) {
             sReports++;
@@ -227,7 +238,7 @@ static void startVoice(JASDsp::TChannel& ch, Voice& v) {
     // The first channel starts (audio diagnosis): wave, loop, pitch, volumes and the peak of
     // the first source samples (decoded on a copy of the voice).
     static int sStartReports;
-    if (sStartReports < 40) {
+    if (report && sStartReports < 40) {
         sStartReports++;
         s32 peak = 0;
         if (v.format != FORMAT_OTHER) {
@@ -247,10 +258,10 @@ static void startVoice(JASDsp::TChannel& ch, Voice& v) {
     }
 }
 
-static void mixChannel(JASDsp::TChannel& ch, Voice& v, s32 (*buffers)[kSubframeSamples], int samples) {
+static void mixChannel(JASDsp::TChannel& ch, Voice& v, s32 (*buffers)[kSubframeSamples], int samples, bool report = true) {
     if (ch._8 != 0) {
         ch._8 = 0;
-        startVoice(ch, v);
+        startVoice(ch, v, report);
     }
     if (ch.mForcedStop != 0 || (v.format == FORMAT_OTHER && ch._118 != 0)) {
         ch.mIsFinished = 1;
@@ -295,7 +306,7 @@ static void mixChannel(JASDsp::TChannel& ch, Voice& v, s32 (*buffers)[kSubframeS
         const int buffer = bufferForId(id);
         if (buffer >= 0) {
             start[buffer] += current, end[buffer] += target;
-        } else if (buffer == kBufferNone && target != 0 && !(sReportedBuses & (1u << (bus + 8)))) {
+        } else if (report && buffer == kBufferNone && target != 0 && !(sReportedBuses & (1u << (bus + 8)))) {
             sReportedBuses |= 1u << (bus + 8);
             hostLog("dsp: bus %04X (mixer %d) not mixed yet\n", id, bus);
         }
@@ -382,12 +393,12 @@ static void filterReverb(s16* samples, const JASDsp::FxBuf& line) {
     }
 }
 
-static void reverbBeforeVoices(s32 (*buffers)[kSubframeSamples]) {
-    if (JASDsp::FX_BUF == nullptr) {
+static void reverbBeforeVoices(s32 (*buffers)[kSubframeSamples], const JASDsp::FxBuf* lines) {
+    if (lines == nullptr) {
         return;
     }
     for (int r = 0; r < kReverbLines; r++) {
-        const JASDsp::FxBuf& line = JASDsp::FX_BUF[r];
+        const JASDsp::FxBuf& line = lines[r];
         if (!reverbLineOn(line)) {
             continue;
         }
@@ -429,12 +440,12 @@ static void reverbBeforeVoices(s32 (*buffers)[kSubframeSamples]) {
     }
 }
 
-static void reverbAfterVoices(s32 (*buffers)[kSubframeSamples]) {
-    if (JASDsp::FX_BUF == nullptr) {
+static void reverbAfterVoices(s32 (*buffers)[kSubframeSamples], const JASDsp::FxBuf* lines) {
+    if (lines == nullptr) {
         return;
     }
     for (int r = 0; r < kReverbLines; r++) {
-        const JASDsp::FxBuf& line = JASDsp::FX_BUF[r];
+        const JASDsp::FxBuf& line = lines[r];
         if (!reverbLineOn(line)) {
             continue;
         }
@@ -487,7 +498,7 @@ static void mixSubframe(u32 index) {
     }
     s32* const sLeft = sBuffers[BUF_FRONT_LEFT];
     s32* const sRight = sBuffers[BUF_FRONT_RIGHT];
-    reverbBeforeVoices(sBuffers);
+    reverbBeforeVoices(sBuffers, JASDsp::FX_BUF);
     int active = 0;
     if (JASDsp::CH_BUF != nullptr && sVaramBase != 0) {
         for (int c = 0; c < kChannels; c++) {
@@ -519,7 +530,7 @@ static void mixSubframe(u32 index) {
         outL[i] = clamp16(static_cast< s32 >((static_cast< s64 >(sLeft[i]) * level) >> 12));
         outR[i] = clamp16(static_cast< s32 >((static_cast< s64 >(sRight[i]) * level) >> 12));
     }
-    reverbAfterVoices(sBuffers);
+    reverbAfterVoices(sBuffers, JASDsp::FX_BUF);
 }
 
 // ##############################################################################################
@@ -549,82 +560,340 @@ static void reply(u32 mail) {
 }
 
 // ##############################################################################################
-// # Mixing on the second core (Old 3DS only)                                                   #
+// # Mixing on another core                                                                     #
 // #                                                                                            #
-// # With the 96 MB of an Old 3DS the mixing runs on the second core, and a watchdog takes it   #
-// # back to the first when that core does not answer. On a New 3DS the mixing runs on the      #
-// # game's core, in DSPSendMailToDSP: a third-core version was tried in CIAs 0.20.9-0.21.2 and #
-// # dropped, since the sound broke up whenever the game was busy.                              #
+// # core 0 still does the bookkeeping per subframe (controlChannel), then queues a copy of     #
+// # the channels and core 2 mixes those in order (core 1 on O3DS, i havent tested that).       #
+// # tried core 1 on N3DS too, but GPU finish went up about 5 ms with basically no speed gain.  #
+// # idk why, maybe because its shared with the system.                                         #
+// #                                                                                            #
+// # the game needs its "subframe done" answer right away. if it waits for the mixing then the  #
+// # next request overwrites the one thats still mixing and theres just no sound. so instead it #
+// # waits before reading a buffer (rvlDSPWaitMixed) or replacing waves (rvlDSPWaitQueue).      #
+// # if the other core takes over 100 ms then core 0 takes the mixing back.                     #
 // ##############################################################################################
-// With the 96 MB of an Old 3DS the mixing, 18% of the CPU in Gateway Galaxy (CIA 0.16.4), runs on
-// the second core, as it runs on the Wii's DSP: the game hears "subframe done" by interrupt once
-// it is over, and JASAudioThread touches the channels only after that.
-static void* sMixSemaphore;
-static volatile u32 sMixIndex;
-static bool sMixReady, sMixBusy;
-static unsigned long long sMixStartTick;
-// Where the second core is: 0 not started, 1 waiting, 2 mixing, 3 mixed. CIA 0.16.8 stayed silent
-// with no subframe ever mixed: rvlDSPWatchdog gives the work back to the first core.
-static volatile u32 sMixStage;
-static volatile bool sMixAbandoned;
 
-static void mixWorker(void*) {
-    sMixStage = 1;
-    while (true) {
-        hostSemaphoreWait(sMixSemaphore);
-        if (sMixAbandoned) {
-            return;
+// moves a channel n samples like calling readSample n times, just without decoding anything
+static void skipSamples(JASDsp::TChannel& ch, Voice& v, u32 n) {
+    if (v.ended) {
+        return;
+    }
+    if (v.format == FORMAT_OSC) {
+        ch._68 += static_cast< int >(n);
+        return;
+    }
+    while (n != 0) {
+        const s32 left = ch._74 + static_cast< int >(ch._64);
+        if (left <= 0) {
+            if (ch._102 == 0) {
+                v.ended = true;
+                return;
+            }
+            ch._68 = static_cast< int >(ch._110);
+            ch._74 = static_cast< int >(ch._114 - ch._110) - ch._64;
+            ch._68++;
+            ch._74--;
+            n--;
+            continue;
         }
-        sMixStage = 2;
-        mixSubframe(sMixIndex);
-        sMixStage = 3;
-        if (sMixAbandoned) {
-            return;
-        }
-        hostInterruptRaise(HOST_IRQ_DSP);
+        const u32 reads = n < static_cast< u32 >(left) ? n : static_cast< u32 >(left);
+        ch._68 += static_cast< int >(reads);
+        ch._74 -= static_cast< int >(reads);
+        n -= reads;
     }
 }
 
-static bool mixOnSecondCore() {
-    static bool sTried;
-    if (!sTried) {
-        sTried = true;
-        if (hostLowMemory()) {
-            sMixSemaphore = hostSemaphoreCreate();
-            sMixReady = hostCore1ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
-            hostLog("dsp: mixing on the %s core\n", sMixReady ? "second" : "first");
+// leaves the channel how mixChannel would, just with no sound
+static void controlChannel(JASDsp::TChannel& ch, Voice& v, int samples) {
+    if (ch._8 != 0) {
+        static int sReportsLeft = 40;  // so it doesnt spam the log
+        if (sReportsLeft > 0) {
+            sReportsLeft--;
+            JASDsp::TChannel copy = ch;
+            Voice probe;
+            startVoice(copy, probe, true);
         }
+        ch._8 = 0;
+        v.format = channelFormat(ch);
+        if (v.format != FORMAT_PCM16) {
+            ch._68 = 0;
+        }
+        ch._74 = static_cast< int >(ch._114) - ch._68 - ch._64;
+        setCurrentAddress(ch, v);
+        v.ended = false;
+        v.frac = 0;
+        if (v.format != FORMAT_OTHER) {
+            skipSamples(ch, v, 2);
+        }
+    }
+    if (ch.mForcedStop != 0 || (v.format == FORMAT_OTHER && ch._118 != 0)) {
+        ch.mIsFinished = 1;
+        return;
+    }
+    if (ch.mPauseFlag != 0 || v.format == FORMAT_OTHER) {
+        return;
+    }
+    if (ch._58 != 0) {
+        ch._54 = ch._56;
+    } else {
+        for (int bus = 0; bus < 6; bus++) {
+            u16* mixer = &ch._10[0][0] + bus * 4;
+            mixer[2] = mixer[1];
+        }
+    }
+    const u32 total = v.frac + (static_cast< u32 >(ch.mPitch) << 4) * static_cast< u32 >(samples);
+    skipSamples(ch, v, total >> 16);
+    v.frac = total & 0xFFFF;
+    setCurrentAddress(ch, v);
+    if (v.ended) {
+        ch.mIsFinished = 1;
+    }
+}
+
+// one job per subframe. only copies up to _118 since the mixer doesnt read past that
+struct ChannelCopy {
+    u8 bytes[offsetof(JASDsp::TChannel, _11C)];
+    u8 index;  // which channel
+};
+struct MixJob {
+    u32 left, right;  // where the mixed subframe goes
+    u32 frame;        // left buffer of its frame, for rvlDSPWaitMixed
+    u32 level;
+    bool reverb;
+    JASDsp::FxBuf lines[kReverbLines];
+    u32 first, count;  // its channels in sCopies
+};
+static const u32 kJobs = 32;
+static const u32 kCopies = 320;  // 91 KB, about 2 audio frames with 20 channels each
+static MixJob sJobs[kJobs];
+static ChannelCopy sCopies[kCopies];
+static volatile u32 sJobsQueued, sJobsMixed;  // total since boot
+static u32 sCopiesQueued;
+static Voice sMixVoices[kChannels];  // the other cores voices, core 0 uses sVoices
+static void* sMixSemaphore;
+static bool sMixStartTried, sMixReady;
+static const char* sMixCoreName = "the game's core";
+
+// whos allowed to mix right now. once core 0 takes it, it keeps it
+enum { MIX_FREE, MIX_WORKER, MIX_GAME };
+static volatile u32 sMixOwner = MIX_FREE;
+
+static u32 sMixWaits;
+static unsigned long long sWaitTicks, sLongestWait;
+
+static bool claimMixing(u32 owner) {
+    return __sync_bool_compare_and_swap(&sMixOwner, MIX_FREE, owner);
+}
+
+static void mixJob(const MixJob& job) {
+    MixTimer timer;
+    static s32 sJobBuffers[BUF_COUNT][kSubframeSamples];
+    memset(sJobBuffers, 0, sizeof(sJobBuffers));
+    s32* const left = sJobBuffers[BUF_FRONT_LEFT];
+    s32* const right = sJobBuffers[BUF_FRONT_RIGHT];
+    const JASDsp::FxBuf* lines = job.reverb ? job.lines : nullptr;
+    reverbBeforeVoices(sJobBuffers, lines);
+    JASDsp::TChannel ch;
+    for (u32 i = 0; i < job.count; i++) {
+        const ChannelCopy& copy = sCopies[(job.first + i) % kCopies];
+        memcpy(&ch, copy.bytes, sizeof(copy.bytes));
+        mixChannel(ch, sMixVoices[copy.index], sJobBuffers, kSubframeSamples, false);
+    }
+    s16* outL = reinterpret_cast< s16* >(job.left);
+    s16* outR = reinterpret_cast< s16* >(job.right);
+    for (int i = 0; i < kSubframeSamples; i++) {
+        outL[i] = clamp16(static_cast< s32 >((static_cast< s64 >(left[i]) * job.level) >> 12));
+        outR[i] = clamp16(static_cast< s32 >((static_cast< s64 >(right[i]) * job.level) >> 12));
+    }
+    reverbAfterVoices(sJobBuffers, lines);
+}
+
+static void mixNextJob() {
+    __sync_synchronize();
+    mixJob(sJobs[sJobsMixed % kJobs]);
+    __sync_synchronize();
+    sJobsMixed = sJobsMixed + 1;
+}
+
+// dont log from here, only core 0 should
+static void mixWorker(void*) {
+    while (true) {
+        hostSemaphoreWait(sMixSemaphore);
+        while (sJobsMixed != sJobsQueued) {
+            if (!claimMixing(MIX_WORKER)) {
+                return;
+            }
+            mixNextJob();
+            __sync_synchronize();
+            sMixOwner = MIX_FREE;
+        }
+    }
+}
+
+static bool mixOnOtherCore() {
+    if (!sMixStartTried) {
+        sMixStartTried = true;
+        if (hostDebugMixCore()) {
+            sMixSemaphore = hostSemaphoreCreate();
+            if (hostLowMemory()) {
+                sMixReady = hostCore1ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
+            } else {
+                sMixReady = hostCore2ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
+            }
+            if (sMixReady) {
+                sMixCoreName = hostLowMemory() ? "core 1" : "core 2";
+            }
+        }
+        hostLog("dsp: mixing on %s\n", sMixCoreName);
     }
     return sMixReady;
 }
 
-static void startMix(u32 index) {
-    sMixIndex = index;
-    sMixBusy = true;
-    sMixStartTick = hostGetTick();
+static void takeOverMixing() {
+    if (!sMixReady) {
+        return;
+    }
+    // let the other core finish its job first or they'd both be using the same voices
+    while (!claimMixing(MIX_GAME)) {
+        hostSleepMicroseconds(200);
+    }
+    __sync_synchronize();
+    sMixReady = false;
+    hostLog("dsp: %s not answering (%lu of %lu subframes mixed), mixing on the game's core\n", sMixCoreName,
+            static_cast< unsigned long >(sJobsMixed), static_cast< unsigned long >(sJobsQueued));
+    while (sJobsMixed != sJobsQueued) {
+        mixNextJob();
+    }
+    memcpy(sVoices, sMixVoices, sizeof(sVoices));
+}
+
+// waits til that many jobs are mixed. false if core 0 had to take over
+static bool waitForJobs(u32 jobs) {
+    if (static_cast< s32 >(jobs - sJobsMixed) <= 0) {
+        __sync_synchronize();
+        return true;
+    }
+    sMixWaits++;
+    const unsigned long long start = hostGetTick();
+    while (static_cast< s32 >(jobs - sJobsMixed) > 0) {
+        if (hostGetTick() - start > hostGetTickFrequency() / 10) {
+            takeOverMixing();
+            return false;
+        }
+        hostSleepMicroseconds(200);
+    }
+    __sync_synchronize();
+    const unsigned long long waited = hostGetTick() - start;
+    sWaitTicks += waited;
+    if (waited > sLongestWait) {
+        sLongestWait = waited;
+    }
+    return true;
+}
+
+static bool queueHasRoom(u32 channels) {
+    const u32 mixed = sJobsMixed;
+    if (mixed == sJobsQueued) {
+        return true;
+    }
+    // copies are in use starting from the oldest job thats left
+    return sJobsQueued - mixed < kJobs && sCopiesQueued - sJobs[mixed % kJobs].first + channels <= kCopies;
+}
+
+static bool isPlaying(const JASDsp::TChannel& ch) {
+    return ch.mIsActive != 0 && ch.mIsFinished == 0;
+}
+
+// about every 5 seconds: mixing time, waits, and the most channels at once
+static void logMixing(u32 index, u32 playing) {
+    static u32 sFrames, sMostActive;
+    if (playing > sMostActive) {
+        sMostActive = playing;
+    }
+    if (index != 0 || ++sFrames % 300 != 1) {
+        return;
+    }
+    const unsigned long long ms = hostGetTickFrequency() / 1000;
+    hostLog("dsp: %lu ms of mixing on %s, %lu waits for it, %lu ms (longest %lu)\n", static_cast< unsigned long >(sMixTicks / ms),
+            sMixCoreName, static_cast< unsigned long >(sMixWaits), static_cast< unsigned long >(sWaitTicks / ms),
+            static_cast< unsigned long >(sLongestWait / ms));
+    hostLog("dsp: %lu frames mixed, up to %lu channels, %lu subframes, level %04lX\n", static_cast< unsigned long >(sFrames),
+            static_cast< unsigned long >(sMostActive), static_cast< unsigned long >(sFrameSubframes),
+            static_cast< unsigned long >(sFrameLevel));
+    sMixTicks = sWaitTicks = sLongestWait = 0;
+    sMixWaits = 0;
+    sMostActive = 0;
+}
+
+static void queueSubframe(u32 index) {
+    const bool channels = JASDsp::CH_BUF != nullptr && sVaramBase != 0;
+    u32 playing = 0;
+    for (int c = 0; channels && c < kChannels; c++) {
+        if (isPlaying(JASDsp::CH_BUF[c])) {
+            playing++;
+        }
+    }
+    while (!queueHasRoom(playing)) {
+        if (!waitForJobs(sJobsMixed + 1)) {
+            mixSubframe(index);
+            return;
+        }
+    }
+
+    MixJob& job = sJobs[sJobsQueued % kJobs];
+    job.left = sFrameLeft + index * kSubframeSamples * sizeof(s16);
+    job.right = sFrameRight + index * kSubframeSamples * sizeof(s16);
+    job.frame = sFrameLeft;
+    job.level = sFrameLevel;
+    job.reverb = JASDsp::FX_BUF != nullptr;
+    if (job.reverb) {
+        memcpy(job.lines, JASDsp::FX_BUF, sizeof(job.lines));
+    }
+    job.first = sCopiesQueued;
+    job.count = playing;
+    for (int c = 0; channels && c < kChannels; c++) {
+        JASDsp::TChannel& ch = JASDsp::CH_BUF[c];
+        if (isPlaying(ch)) {
+            ChannelCopy& copy = sCopies[sCopiesQueued++ % kCopies];
+            memcpy(copy.bytes, &ch, sizeof(copy.bytes));
+            copy.index = static_cast< u8 >(c);
+            controlChannel(ch, sVoices[c], kSubframeSamples);
+        }
+    }
+    logMixing(index, playing);
+
+    __sync_synchronize();
+    sJobsQueued = sJobsQueued + 1;
     hostSemaphoreSignal(sMixSemaphore);
 }
 
-void rvlDSPInterrupt() {
-    if (!sMixBusy) {
-        return;
+// queues it for the other core, or just mixes it here if theres no other core
+static void requestSubframe(u32 index) {
+    if (mixOnOtherCore()) {
+        queueSubframe(index);
+    } else {
+        mixSubframe(index);
     }
-    sMixBusy = false;
-    reply(0xF355FF00);
 }
 
-// With every audio interrupt: a subframe the second core has not finished in 200 ms is mixed here,
-// and so is all the rest.
-void rvlDSPWatchdog() {
-    if (!sMixBusy || hostGetTick() - sMixStartTick < hostGetTickFrequency() / 5) {
+extern "C" void rvlDSPWaitMixed(const void* pLeft) {
+    if (!sMixReady) {
         return;
     }
-    hostLog("dsp: second core not answering (stage %lu), mixing on the first core\n", static_cast< unsigned long >(sMixStage));
-    sMixAbandoned = true;
-    sMixReady = false;
-    sMixBusy = false;
-    mixSubframe(sMixIndex);
-    reply(0xF355FF00);
+    const u32 frame = reinterpret_cast< u32 >(pLeft);
+    u32 last = sJobsMixed;
+    for (u32 j = last; j != sJobsQueued; j++) {
+        if (sJobs[j % kJobs].frame == frame) {
+            last = j + 1;
+        }
+    }
+    waitForJobs(last);
+}
+
+extern "C" void rvlDSPWaitQueue(void) {
+    if (sMixReady) {
+        waitForJobs(sJobsQueued);
+    }
 }
 
 extern "C" {
@@ -696,12 +965,8 @@ void DSPSendMailToDSP(u32 mail) {
             sFrameRight = sMails[2];
             sFrameNext = 0;
             if (sFrameSubframes != 0) {
-                if (mixOnSecondCore()) {
-                    startMix(sFrameNext++);
-                } else {
-                    mixSubframe(sFrameNext++);
-                    mixed = true;
-                }
+                requestSubframe(sFrameNext++);
+                mixed = true;
             }
         }
         if (opcode == 0x8E && sMailCount >= 2) {
@@ -714,12 +979,8 @@ void DSPSendMailToDSP(u32 mail) {
             // 16 channels is updated; no reply is expected. After the last group (3) the next
             // subframe is mixed with the updated channels.
             if ((sCommand >> 16) == 3 && sFrameNext < sFrameSubframes) {
-                if (mixOnSecondCore()) {
-                    startMix(sFrameNext++);
-                } else {
-                    mixSubframe(sFrameNext++);
-                    reply(0xF355FF00);
-                }
+                requestSubframe(sFrameNext++);
+                reply(0xF355FF00);
             }
         } else if (frameSync) {
             // One "subframe done" per subframe: JASAudioThread counts them down (updateDSP after

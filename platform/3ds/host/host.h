@@ -141,6 +141,7 @@ int hostDebugNative(void);  // native=1: J3D models drawn from the .n3d files (b
 int hostDebugListCache(void);
 int hostDebugGpuPath(void);  // gpu=0 (or gpu=f<frame>): draws sent without the GPU path, for A/B checks
 unsigned long hostDebugDrawDistance(void);  // drawdist=<units>: 3D draws beyond are dropped (0: off)
+int hostDebugMixCore(void);              // mixcore=0: mixes sound on core 0 (default is core 2)
 int hostDebugAudio(void);                // audio=0: no sound output (on by default)
 int hostDebugSky(void);                  // sky=0: sky actors not drawn (drawn by default)
 int hostDebugJ3dSkip(void);              // j3dskip=1: J3D model packets not drawn (A/B timing)
@@ -257,8 +258,11 @@ int hostCflResource(const void** data, unsigned long* size);
 typedef void (*HostThreadEntry)(void* arg);
 int hostThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
 void hostThreadExit(void) __attribute__((noreturn));
+void hostSleepMicroseconds(unsigned long microseconds);
 // A thread on the second core, which must never touch game state; returns 0 if the system refuses.
 int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
+// same thing but on core 2, N3DS only. returns 0 on O3DS or if the system refuses
+int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
 void* hostSemaphoreCreate(void);
 void hostSemaphoreWait(void* sem);
 void hostSemaphoreSignal(void* sem);
@@ -274,7 +278,6 @@ void hostSemaphoreSignal(void* sem);
 #define HOST_IRQ_VBLANK 2u
 #define HOST_IRQ_IO 4u
 #define HOST_IRQ_AUDIO 8u  // an audio output slot is free (audio.c)
-#define HOST_IRQ_DSP 16u   // the second core finished mixing a subframe (rvl/dsp.cpp)
 
 void hostInterruptInit(void);
 // Stops the timer and vblank threads (at quit: their stacks live on the heap exit frees).

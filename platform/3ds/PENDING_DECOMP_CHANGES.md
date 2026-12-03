@@ -1472,3 +1472,11 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
 - `src/nw4r/lyt/lyt_material.cpp` (`Material::SetupNativeTev`, `__3DS__` block): the stage that lerps the result between C0 and C1 is added only when the material has two or more textures, as in the Wii branch of `SetupGX`, where it sits inside the `else` of the one-texture case. The 3DS description added it after one texture too, so the colour was lerped twice: the pointer star's centre (texture at full intensity, C0 white, C1 blue 10,110,250) came out pink 246,193,251, as in the testers' screenshots, and 448 other materials in 78 layouts (frames, name plates, icons, windows) were off as well. The U6 audit (tools/3ds/audit/u6_layouts.py) modelled the same structure and was corrected with it.
   - **Why:** owner's report (25 Nov 2026): the hand and star pointers' inner star purple instead of the original blue.
   - Wii SHA-1 unchanged. Wii view 0/0.
+
+## Sound mixing on core 2 (Dec 2 2026)
+
+- `src/JSystem/JAudio2/JASAiCtrl.cpp` (`readDspBuffer`, `__3DS__` block): waits for the other core to finish mixing a buffer before the game reads it (`rvlDSPWaitMixed`).
+- `src/RVL_SDK/aralt/aralt.c` (`ARStartDMA`, `__3DS__` block): waits for all the queued sound before ARAM gets overwritten (`rvlDSPWaitQueue`), since the other core could still be reading those waves.
+  - **Why:** sound mixing is on core 2 now on N3DS (`platform/3ds/rvl/dsp.cpp`), so its done a bit after the game asks for it. On the Wii the DSP is the one mixing.
+  - The waits do nothing with `mixcore=0` in debug.txt, or if the thread on the other core couldnt start.
+  - Wii SHA-1 not checked, I dont have the tools for it here. Both files only get `__3DS__` blocks and comments.
