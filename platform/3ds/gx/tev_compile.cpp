@@ -9,6 +9,10 @@
 #include "TevCompile3DS.hpp"
 #include "tev_terms.h"
 
+#include <stddef.h>
+#include <stdint.h>
+#include <string.h>
+
 namespace {
     // ##############################################################################################
     // # The inputs of one stage                                                                    #
@@ -307,4 +311,44 @@ bool rvlTevCompile(const RvlTevDesc& rDesc, RvlTevProgram& rProgram) {
         rProgram.inexact = true;
     }
     return complete;
+}
+
+// ##############################################################################################
+// # Compiled programs kept for the layouts                                                     #
+// #                                                                                            #
+// # A layout material describes the same TEV every frame, and rvlTevCompile depends on the     #
+// # description alone, so the program compiled for it last is kept: 128 slots (about 70 KB)   #
+// # chosen by the caller's key (the material), each with the whole description it was         #
+// # compiled from. The program is reused only when the new description is the same byte for   #
+// # byte; an animated colour or another material in the slot compiles again. The comparison   #
+// # skips the padding byte before registers, which nothing writes.                             #
+// ##############################################################################################
+namespace {
+    struct CachedProgram {
+        bool used;
+        bool complete;
+        RvlTevDesc desc;
+        RvlTevProgram program;
+    };
+    CachedProgram sCachedPrograms[128];
+
+    bool sameDesc(const RvlTevDesc& a, const RvlTevDesc& b) {
+        const u8* pa = reinterpret_cast< const u8* >(&a);
+        const u8* pb = reinterpret_cast< const u8* >(&b);
+        const u32 head = offsetof(RvlTevDesc, swapTables) + sizeof(a.swapTables);
+        const u32 tail = offsetof(RvlTevDesc, registers);
+        return memcmp(pa, pb, head) == 0 && memcmp(pa + tail, pb + tail, sizeof(RvlTevDesc) - tail) == 0;
+    }
+}
+
+bool rvlTevCompileCached(const RvlTevDesc& rDesc, RvlTevProgram& rProgram, const void* pKey) {
+    const u32 key = static_cast< u32 >(reinterpret_cast< uintptr_t >(pKey));
+    CachedProgram& slot = sCachedPrograms[((key >> 2) ^ (key >> 8)) & 127];
+    if (!slot.used || !sameDesc(slot.desc, rDesc)) {
+        slot.complete = rvlTevCompile(rDesc, slot.program);
+        slot.desc = rDesc;
+        slot.used = true;
+    }
+    rProgram = slot.program;
+    return slot.complete;
 }

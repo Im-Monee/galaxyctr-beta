@@ -39,6 +39,14 @@ void AstroChangeStageCube::init(const JMapInfoIter& rIter) {
 }
 
 bool AstroChangeStageCube::isInVolume(const TVec3f& rPos) const {
+#ifdef __3DS__
+    // 3DS: the shape test first. The checks below only read the save data and the switches, so
+    // the answer is the same, but the dome checks format and look up up to eight flag names on
+    // every loop for each cube, while the player is outside almost always.
+    if (!AreaObj::isInVolume(rPos)) {
+        return false;
+    }
+#endif
     if (MR::isPlayerInBind() || MR::isDemoActive()) {
         return false;
     }

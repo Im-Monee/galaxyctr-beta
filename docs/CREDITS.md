@@ -9,7 +9,10 @@
 | [nod-rs](https://github.com/encounter/nod-rs) | reading the disc image |
 | [Project_CTR](https://github.com/3DSGuy/Project_CTR) (makerom), [bannertool](https://github.com/diasurgical/bannertool) | building the CIA |
 | [FFmpeg](https://ffmpeg.org/) | encoding the movies |
+| [pysar-core](https://github.com/Ogu-99/pysar_backend) by Ogu99, the library behind [Pysar 2](https://github.com/Developers-Collective/Pysar) | converting the game's audio to the 3DS sound formats |
 
-The builder carries nodtool, makerom, bannertool, Python and certifi. Their licenses are in [licenses/](../licenses/README.md).
+The builder carries nodtool, makerom, bannertool, Python, certifi, Qt for Python (with FFmpeg
+and, on Windows, Mesa) and pysar-core. Their licenses are in [licenses/](../licenses/README.md).
+Because of pysar-core, the builder executables are distributed under the GPL-3.0.
 
 Super Mario Galaxy is a trademark of Nintendo. This project is not affiliated with Nintendo.

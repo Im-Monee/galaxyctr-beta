@@ -1698,6 +1698,14 @@ void Mario::writeBackPhyisicalVector() {
     mActor->mPosition = mPosition;
 }
 
+// 3DS: the Wii reads the clock six times in Mario::update and throws the value away. On the 3DS
+// each read is a system call plus 64-bit divisions (platform/3ds/rvl/os_core.cpp), so it is skipped.
+#ifdef __3DS__
+#define MARIO_OSGETTIME() ((void)0)
+#else
+#define MARIO_OSGETTIME() OSGetTime()
+#endif
+
 void Mario::update() {
     // 3DS: profile timing (SysTimer3DS.hpp, type 30, 59).
 #ifdef __3DS__
@@ -1705,7 +1713,7 @@ void Mario::update() {
     SysPhase3DS phase3DS;
     phase3DS.next(59);
 #endif
-    OSGetTime();
+    MARIO_OSGETTIME();
     updateAndClearStrideParameter();
     checkKeyLock();
 
@@ -1743,7 +1751,7 @@ void Mario::update() {
         _1C._5 = true;
     }
 
-    OSGetTime();
+    MARIO_OSGETTIME();
 
     f32 f1 = 80.0f;
 
@@ -1757,9 +1765,9 @@ void Mario::update() {
 #endif
     checkAllWall(mActor->_2A0, f1);
 
-    OSGetTime();
+    MARIO_OSGETTIME();
     updateGroundInfo();
-    OSGetTime();
+    MARIO_OSGETTIME();
 
     if (getMovementStates()._1 && !(mMovementStates.jumping && !mMovementStates._B)) {
         if (damageFloorCheck()) {
@@ -1789,7 +1797,7 @@ void Mario::update() {
 
     mDrawStates._10 = false;
 
-    OSGetTime();
+    MARIO_OSGETTIME();
 
     // 3DS: profile timing (SysTimer3DS.hpp, type 61).
 #ifdef __3DS__
@@ -1799,7 +1807,7 @@ void Mario::update() {
         return;
     }
 
-    OSGetTime();
+    MARIO_OSGETTIME();
 
     if (checkSliderMode()) {
         startSlider();

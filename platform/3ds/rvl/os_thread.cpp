@@ -824,12 +824,7 @@ static void dispatchInterrupts() {
     }
     if (pending & HOST_IRQ_AUDIO) {
         SysTimer3DS timer3DS(69);
-        rvlDSPWatchdog();
         rvlAIInterrupt();
-    }
-    if (pending & HOST_IRQ_DSP) {
-        SysTimer3DS timer3DS(70);
-        rvlDSPInterrupt();
     }
 
     sInInterrupt = false;
@@ -878,10 +873,10 @@ void rvlInterruptsEnabled() {
 // # the game's own next point, so no loading thread starts in the middle of a draw.           #
 // ##############################################################################################
 extern "C" void rvlPollAudioInterrupts() {
-    if ((hostInterruptPeek() & (HOST_IRQ_AUDIO | HOST_IRQ_DSP)) == 0 || !rvlInterruptLevel() || sInInterrupt || sIdle) {
+    if ((hostInterruptPeek() & HOST_IRQ_AUDIO) == 0 || !rvlInterruptLevel() || sInInterrupt || sIdle) {
         return;
     }
-    sDeliverable = HOST_IRQ_AUDIO | HOST_IRQ_DSP;
+    sDeliverable = HOST_IRQ_AUDIO;
     rvlInterruptsEnabled();
     sDeliverable = ~0u;
 }

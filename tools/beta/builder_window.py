@@ -212,7 +212,7 @@ def turn_windows_animations_on():
 FRAME_RATES = (("Match the screen", "screen"), ("30", "30"), ("60", "60"), ("120", "120"), ("144", "144"),
                ("165", "165"), ("240", "240"), ("No limit", "0"))
 GPU_CHOICES_WINDOWS = (("Windows decides", "auto"), ("Power saving", "saving"), ("High performance", "fast"))
-GPU_CHOICES_LINUX = (("System default", "auto"), ("Second card (PRIME)", "second"))
+GPU_CHOICES_LINUX = (("System default", "auto"), ("Card 2 (PRIME)", "second"))
 GPU_PREFERENCE = {"auto": None, "saving": 1, "fast": 2}  # UserGpuPreferences GpuPreference=
 MOTION_CHOICES = (("Follow Windows" if os.name == "nt" else "Follow the system", "system"), ("Always", "always"),
                   ("Still", "still"))
@@ -1987,6 +1987,7 @@ class Bridge(QObject):
     progressed = Signal(str, float, str)
     asked = Signal(object)
     finished = Signal(int)
+    saved = Signal(bool, str)  # the Save File Converter's end: sent, and the words to show
 
 
 class Request:
@@ -3481,7 +3482,27 @@ class SettingsPage(QWidget):
                 words.addWidget(hint)
             graphics_grid.addLayout(words, index, 0, Qt.AlignmentFlag.AlignVCenter)  # as in the grid above
             graphics_grid.addWidget(control, index, 1)
-        self.grids = (grid, graphics_grid)
+        # Save data: the Save File Converter (galaxyctr_builder.send_wii_save).
+        save_panel = Glass(radius=24)
+        save_grid = QGridLayout(save_panel)
+        save_grid.setContentsMargins(30, 26, 30, 26)
+        save_grid.setHorizontalSpacing(28)
+        save_grid.setColumnStretch(1, 1)
+        words = QVBoxLayout()
+        words.setSpacing(3)
+        words.addWidget(label("Wii save converter", 15, 600, INK))
+        # Short sentences: the window never breaks one, and a long one widened the whole page
+        # past the window's edge (owner, 18 Dec 2026).
+        hint = ("Makes a GalaxyCTR save from a Wii save (GameData.bin). "
+                "From Dolphin or a save manager, then sent to your 3DS. "
+                "The save already on the 3DS is kept as a backup.")
+        words.addWidget(label(hint, SMALL_TEXT, 400, MUTED, wrap=True))
+        save_grid.addLayout(words, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.convert_save = Button("Convert a Wii save", icon="hand")
+        self.convert_save.clicked.connect(self.send_wii_save)
+        save_grid.addWidget(self.convert_save, 0, 1, Qt.AlignmentFlag.AlignRight)
+        window.bridge.saved.connect(self.on_saved)
+        self.grids = (grid, graphics_grid, save_grid)
         even_rows(*self.grids)
         # Every choice between the game's arrows as wide as the longest of them all: the arrows
         # stand in one column, whatever the window's width (owner, 26 Nov 2026).
@@ -3500,6 +3521,8 @@ class SettingsPage(QWidget):
         column.addWidget(panel)
         column.addWidget(label("Video", 22, 700, INK, "heading"))
         column.addWidget(graphics_panel)
+        column.addWidget(label("Save data", 22, 700, INK, "heading"))
+        column.addWidget(save_panel)
         outer.addWidget(transparent_scroll(sections), 1)
 
         buttons = QHBoxLayout()
@@ -3536,14 +3559,14 @@ class SettingsPage(QWidget):
         self.counter.set_index(1 if graphics(settings, "graphics_counter") == "on" else 0)
         cards = graphics_cards()
         in_use = graphics_card_in_use()
-        hint = ("On computers with two cards, which one draws the window. Changes when the builder starts again."
+        hint = ("On computers with 2 cards, which one draws the window. Changes when the builder starts again."
                 if os.name == "nt" else
-                "Draw on the second card of a computer with two (PRIME). Changes when the builder starts again.")
+                "Draw on card 2 of a computer with 2 (PRIME). Changes when the builder starts again.")
         # A sentence each, with the makers' plain names: the window never breaks a sentence (25
         # Nov 2026), and the cards in one sentence made a line wider than the narrow window, which
         # pushed the choices' arrows out of the panel (owner, 26 Nov 2026).
-        for number, card in zip(("First", "Second", "Third", "Fourth"), cards):
-            hint += f" {number} card: {short_card_name(card)}."
+        for number, card in enumerate(cards[:4], 1):  # digits, never number words (owner, 18 Dec 2026)
+            hint += f" Card {number}: {short_card_name(card)}."
         if in_use:
             hint += " Drawing now on " + short_card_name(in_use) + "."
         self.gpu_hint.setText(hint)
@@ -3600,6 +3623,48 @@ class SettingsPage(QWidget):
         later = any(graphics_wanted[name] != value for name, value in before.items())
         self.main.toast.show_text("Settings saved. VSync and the graphics card change when the builder starts again"
                                   if later else "Settings saved", GOOD, self.buttons)
+
+
+    def send_wii_save(self):
+        """Settings > Save data: the Wii save chosen, checked here, then sent by a thread that
+        asks its questions (SD card or FTP) as the build does."""
+        import builder_save
+
+        if self.main.building:
+            self.main.toast.show_text("Wait for the build to end", BAD, self.buttons)
+            return
+        path, _ = QFileDialog.getOpenFileName(None, "The Wii save (GameData.bin)",
+                                              str(Path.home()),
+                                              "Wii save (GameData.bin);;All files (*)")
+        if not path:
+            return
+        try:
+            builder_save.convert(Path(path).read_bytes())
+        except (OSError, builder_save.SaveError) as error:
+            self.main.toast.show_text(str(error), BAD, self.buttons)
+            return
+        self.main.building = True  # no build while the save goes
+
+        def send():
+            ui, B.UI = B.UI, GuiUI(self.main.bridge)
+            try:
+                B.send_wii_save(path)
+                sent, text = True, "The Wii save is on your 3DS"
+            except KeyboardInterrupt:
+                sent, text = False, "The save was not sent"
+            except Exception as error:  # noqa: BLE001 - shown, and the details go to the log
+                import traceback
+                B.log(traceback.format_exc())
+                sent, text = False, f"The save was not sent: {error}"
+            finally:
+                B.UI = ui
+            self.main.bridge.saved.emit(sent, text)
+
+        threading.Thread(target=send, daemon=True).start()
+
+    def on_saved(self, sent, text):
+        self.main.building = False
+        self.main.toast.show_text(text, GOOD if sent else BAD, self.buttons)
 
 
 class BuildPage(QWidget):

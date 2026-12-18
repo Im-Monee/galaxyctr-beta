@@ -191,8 +191,11 @@ void JPADynamicsBlock::create(JPAEmitterWorkData* work) {
             // Not a stripe (shape types 5 and 6, JPAResource::init): its particles are the points
             // of one band, and with fewer of them Mario's spin trail was a zig-zag of straight
             // pieces instead of an arc (owner, CIA 0.21.8, Good Egg at 40% detail).
+            // Not an emitter that emits every few frames (rate step): its few particles
+            // are layers of one effect, and with half of them Mario's bubble vortex
+            // (MarioGCaptureLight) was thin and pale.
             const u32 shapeType = work->mpRes->getBsp()->getType();
-            if (shapeType != 5 && shapeType != 6) {
+            if (shapeType != 5 && shapeType != 6 && emtr->mRateStep == 0) {
                 newPtclCount *= hostPerfDetail();
             }
 #endif

@@ -1382,6 +1382,10 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
 - `src/JSystem/JParticle/JPADynamicsBlock.cpp` (`JPADynamicsBlock::create`, inside the `__3DS__` block, and the `JPABaseShape.hpp` include in the 3DS includes): the lowered emission rate while the game runs behind (`hostPerfDetail`, 40-100%) no longer applies to an emitter whose base shape is a stripe (types 5 and 6).
   - **Why:** a stripe's particles are the points of one band. With 40% of them Mario's spin trail in Good Egg was a zig-zag of straight pieces. In light places (detail 100%) it was an arc (owner, CIA 0.21.8). Mario's joints in every loop (Nov 20 entry) was not the whole cause.
   - Wii SHA-1 unchanged (the change is inside the 3DS-only part of the file).
+  - Dec 18 2026: it no longer applies to an emitter with a rate step (`mRateStep` not 0), which
+    emits every few frames. Mario's bubble vortex (MarioGCaptureLight, resources 1406-1409, rate
+    steps 5-60) lost half its layers at 40-60% detail and was thin and pale in the dome and in
+    the fall recovery (owner, CIA 0.25.26, against the Wii).
 
 ## The frame of a one-time screen capture is drawn (Nov 21 2026)
 
@@ -1403,13 +1407,6 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
 - `src/Game/System/DrawBuffer.cpp` (`DrawBufferShapeDrawer::draw`, `__3DS__` branch, and the declarations of `rvlNativePacketInView` and `rvlNativeCountEarlyCulled` in the `__3DS__` block at the top): a material none of whose packets is in view is not begun. Its light loaders still run.
   - **Why:** the native renderer culled a draw only after building its material and matrices, and a material whose packets were all off screen was begun first (`rvlNativeBegin`). The test is the late culling's (`rvlNativeOutsideView`, platform/3ds/gx), so what is drawn does not change. The loaders keep running because the next packets without one take the light loaded last. Part of the Comet Observatory block (owner, 23 Nov).
   - Wii SHA-1 unchanged. The Wii view of the file differs in comments and preprocessor lines only.
-
-## Dome orbit bloom band (Nov 24 2026)
-
-- `src/Game/MapObj/AstroDomeOrbit.cpp` (`AstroDomeOrbit::drawBloom`, `__3DS__` block before the Wii draws):
-  - **Why:** the owner's Wii references of the galaxy selector show the orbits around the miniatures as wide glowing bands. On the 3DS only the thin visible band was left. The bloom band, seen almost edge-on, covers 1 to 2 pixels of the 400x240 target (2 to 3 of the Wii's 640x456), and after the bloom's 4x reduction it no longer passed the brightness threshold. Electric rails, drawn into the same bloom, glow as on the Wii.
-  - **Change:** on the 3DS the bloom band is drawn 1.6 times as wide and high (640 / 400), then the function returns. The visible orbit keeps the Wii's size and colour.
-  - Wii SHA-1 unchanged. Wii view 0/0.
 
 ## The outside of Loopdeeloop's water pipe in the Wii's colours (Nov 24 2026)
 
@@ -1472,3 +1469,92 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
 - `src/nw4r/lyt/lyt_material.cpp` (`Material::SetupNativeTev`, `__3DS__` block): the stage that lerps the result between C0 and C1 is added only when the material has two or more textures, as in the Wii branch of `SetupGX`, where it sits inside the `else` of the one-texture case. The 3DS description added it after one texture too, so the colour was lerped twice: the pointer star's centre (texture at full intensity, C0 white, C1 blue 10,110,250) came out pink 246,193,251, as in the testers' screenshots, and 448 other materials in 78 layouts (frames, name plates, icons, windows) were off as well. The U6 audit (tools/3ds/audit/u6_layouts.py) modelled the same structure and was corrected with it.
   - **Why:** owner's report (25 Nov 2026): the hand and star pointers' inner star purple instead of the original blue.
   - Wii SHA-1 unchanged. Wii view 0/0.
+
+## Sound mixing on the third core (2 Dec 2026, GitHub pull request 8)
+
+- `src/JSystem/JAudio2/JASAiCtrl.cpp` (`readDspBuffer`, `__3DS__` block): waits until the other core has mixed a buffer before the game reads it (`rvlDSPWaitMixed`).
+- `src/RVL_SDK/aralt/aralt.c` (`ARStartDMA`, `__3DS__` block): waits for all the queued sound before ARAM gets overwritten (`rvlDSPWaitQueue`), since the other core may still be reading those waves.
+  - **Why:** on a New 3DS the sound is mixed on the third core (`platform/3ds/rvl/dsp.cpp`), a little after the game asks for it. On the Wii the DSP mixes.
+  - The waits do nothing with `mixcore=0` in debug.txt, or when the other core's thread could not start.
+  - Both files only get `__3DS__` blocks and comments: the Wii view of both shows no code difference.
+
+## Volume shadows of near actors only (Dec 10 2026)
+
+`src/Game/LiveActor/ShadowVolumeDrawer.cpp`, `ShadowVolumeDrawer::draw`: under `#ifdef __3DS__`, a volume shadow is drawn only when its actor is nearer the camera than 4000 units (`MR::calcCameraDistanceZ`). Each volume shadow is drawn twice, and in Honey Bee Kingdom they took about 2.3 ms of every drawn frame (CIA 0.24.4-0.24.6). The owner chose speed over far shadows. `ShadowVolumeFlatModel` has its own draw and is unchanged.
+
+## Fur of near actors only (Dec 10 2026)
+
+`src/Game/Util/FurCtrl.cpp`, `FurDrawManager::draw`: under `#ifdef __3DS__`, the fur of an actor is drawn only when the actor is nearer the camera than 4000 units (`MR::calcCameraDistanceZ`), like the volume shadows. In Honey Bee Kingdom the fur shells took about 1.6 ms of every drawn frame (CIA 0.24.6). Far actors show their body without the shells. Fur drawn outside the manager (Bee Mario) is unchanged.
+
+## Dummy ARAM of 1 MB with NW4C audio (Dec 10 2026, branch block/audio-nw4c only)
+
+- `src/Game/System/HeapMemoryWatcher.cpp` (`createRootHeap`, `__3DS__` block): the dummy ARAM at the bottom of MEM2 is 0x100000 bytes instead of 0xE00000.
+- `src/Game/System/GameSystem.cpp` (`GameSystem::init`, `__3DS__` block): `JKRAram::create` gets an audio part of 0x100000 instead of 0xE00000.
+- `src/Game/AudioLib/AudParams.cpp` (`aramSize`, `__3DS__` block): 0x100000 instead of 0xE00000, the size JAudio's ARAM heap is set up with.
+  - **Why:** owner's decision (10 Dec 2026): the whole audio on NW4C. No JAudio wave is loaded any more (`platform/3ds/snd/OverwriteJAudio.cpp` replaces `src/Game/AudioLib/OverwriteJAudio.cpp`: each wave archive takes a 32-byte placeholder), so the 14 MB only held the streams' unused blocks (36 blocks of 0x2760 bytes, about 350 KB) and the placeholders. `platform/3ds/rvl/os_core.cpp` makes MEM2 13 MB smaller, so the game's heaps keep their size and the 13 MB stay free.
+  - The three values must stay equal. Only on the NW4C audio branch: on the release branch JAudio still loads its waves there.
+  - Wii view: `#else` keeps the original lines, no code difference.
+## A late game catches up (Dec 10 2026)
+
+`src/Game/System/MainLoopFramework.cpp`, `waitForTick` (`__3DS__` block): the loop's retrace wait reads the retrace count (`VIGetRetraceCount`) instead of only JUTVideo's one-message queue.
+  - **Why:** with one message in the queue, after a slow loop only one loop started at once and every later one waited for a retrace while the game was still behind. In the Observatory (one drawn loop in four, the undrawn ones about 10 ms) that cost 4-5 ms a loop: 4 loops in 5 retraces, 80% speed (CIA 0.24.9 log).
+  - A loop on time waits as on the Wii. A late loop starts at once without sleeping (on the Wii its receive found the waiting message and returned at once too; a 0.25 ms sleep in CIA 0.24.10 hung the boot), and the next loop is due one retrace later, never more than 4 retraces behind, so the game does not fast-forward after a load.
+  - The original code stays in `#else`.
+
+## Warp pod paths: one matrix per vertex (Dec 10 2026)
+
+`src/Game/Util/DirectDraw.cpp`, `TDDraw::drawStageIndexed` (already `__3DS__`-only): the view and projection matrices are multiplied once per draw, then each vertex takes one product instead of `transformToClip`'s two. Same values, w included. Its only caller is `WarpPod::drawCylinder`, up to 240 vertices per path; the paths cost core 0 80-118 ms in 100 loops in the Comet Observatory (CIA 0.24.12 log).
+
+## Layout materials: compiled TEV kept between frames (Dec 10 2026, branch block/ui-nw4c)
+
+`src/nw4r/lyt/lyt_material.cpp`, `Material::SetupNativeTev` (already `__3DS__`-only): the material's TEV description is compiled with `rvlTevCompileCached(tev, program, this)` instead of `rvlTevCompile(tev, program)`.
+  - **Why:** every material compiled the same description again on every drawn frame. `rvlTevCompileCached` (platform/3ds/gx/tev_compile.cpp) keeps the last program per material and reuses it only when the new description is identical byte for byte, so the stages drawn are the same.
+  - Wii view: no change, the line is inside the `__3DS__` function.
+
+## Area managers remembered by name (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/AreaObj/AreaObjContainer.cpp`, `AreaObjContainer::getManager`, with 16 slots added to `include/Game/AreaObj/AreaObjContainer.hpp` (`__3DS__` only): the manager found for a name is remembered, with a copy of the name.
+  - **Why:** every query scanned up to 67 managers with `strstr`, and Mario asks several times each frame (water, camera and other areas). A slot answers only when its saved copy equals the asked name, and the answer depends only on that text, so it is always the scan's answer. Names of 32 bytes or more and failed scans are not remembered. The slots start empty in the constructor.
+  - Wii view: the original line stays in `#else`, the members are inside `#ifdef __3DS__`.
+
+## Mario's unused clock reads skipped (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/Player/Mario.cpp`, `Mario::update`: the six `OSGetTime()` calls whose value is thrown away become `MARIO_OSGETTIME()`, which is nothing on the 3DS and `OSGetTime()` on the Wii.
+  - **Why:** on the 3DS each read is a system call plus 64-bit divisions (`platform/3ds/rvl/os_core.cpp`), with no effect on the game.
+
+## Warp pod paths timed in the log (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/MapObj/WarpPod.cpp`, `WarpPod::drawCylinder` (inside its `__3DS__` branch), with three `extern "C"` declarations under `#ifdef __3DS__` after the includes: on the frames the periodic log times objects (`rvlGXObjectProfileOn`), the path's shape (bounds, culling, cross-sections) and its draw (`TDDraw::drawStageIndexed`) are timed as their own lines, "(warp pod path shape)" and "(warp pod path draw)".
+  - **Why:** in the CIA 0.25.5 log the paths cost about 230 us each, four times what their code reads as. The two lines show which half holds the time before anything is changed. Measurement only: nothing drawn changes, and with the log's timers off the branch reads one flag.
+  - Wii view: no change, the lines are inside `#ifdef __3DS__`.
+
+## Dome change cubes test their shape first (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/AreaObj/AstroChangeStageCube.cpp`, `AstroChangeStageCube::isInVolume`: under `#ifdef __3DS__` the shape test (`AreaObj::isInVolume`) runs first and answers false when the position is outside.
+  - **Why:** the checks before it only read the player's bind, the demo, the switch and the save data, so the answer is the same. Some of them format and look up flag names on every loop for each cube (`calcOpenedAstroDomeNum` reads eight grand star flags, `getPictureBookChapterCanRead` up to one per chapter). In the CIA 0.25.9 log the cubes cost core 0 about 18 ms in 100 loops in the Comet Observatory, while the player stands outside them almost always.
+  - Wii view: no change, the early test is inside `#ifdef __3DS__`.
+
+## Fur distance taken to the fur's bounding sphere (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/Util/FurCtrl.cpp`, `isNearForFur` (3DS-only helper inside `#ifdef __3DS__`): the camera distance now subtracts the radius of the fur shape (`J3DShape::mRadius` times the actor's largest scale) before the comparison with `kFurFar`, and the helper takes the `FurCtrl`.
+  - **Why:** owner, CIA 0.25.9: the Queen Bee's fur appeared only just before Mario grabbed her. The distance was taken to the actor's origin, which for a very large actor stays past 4000 units while the camera is already near her body. Small actors (the bees) keep almost the same distance as before.
+  - Wii view: no change, the fur distance is 3DS-only.
+
+## Volume shadows without a controller are drawn again (Dec 11 2026, branch block/ui-nw4c)
+
+`src/Game/LiveActor/ShadowVolumeDrawer.cpp`, `isNearForShadowVolume` (3DS-only helper inside `#ifdef __3DS__`): a drawer with no shadow controller counts as near and is drawn, as on the Wii.
+  - **Why:** owner, CIA 0.25.9, crash in Flipswitch Galaxy just after arriving (Luma dump: data abort at address 0 in `ShadowVolumeDrawer::draw`, line of the distance test). The electric rails' and the ring beams' volume drawers (`ElectricRailShadowDrawer`, `RingBeamShadowDrawer`) are made without a `ShadowController` and override `isDraw`, so the distance test added in CIA 0.24.7 (`527908cce`) read the host through a null controller.
+  - Wii view: no change, the helper is 3DS-only.
+
+## Spiral demo camera reads its two times by value (Dec 17 2026, branch block/ui-nw4c)
+
+`src/Game/Camera/CamTranslatorSpiral.cpp`, `CamTranslatorSpiral::setParam`: under `#ifdef __3DS__` the two 16-bit times packed in `num1` are read by value (high half first) instead of as two halves of its memory.
+  - **Why:** AppleBerries, release 0.24.1: Cosmic Mario's race start in Honeyhive Galaxy stays frozen instead of turning around the scene. Its camera is `CAM_TYPE_SPIRAL_DEMO` with `num1` 0x00F00000 (cameraparam.bcam of HoneyBeeKingdomGalaxy). On the little-endian 3DS the memory halves come swapped, so the camera got 0 frames in place of 240 and its timer never moved.
+  - Wii view: no change, the reads by value are inside `#ifdef __3DS__`.
+
+## DirectDraw colours in the order the 3DS reads them (Dec 18 2026, branch block/ui-nw4c)
+
+- `src/Game/MapObj/AstroDomeOrbit.cpp` (`AstroDomeOrbit::initDraw`, `__3DS__` block) and `src/JSystem/J2DGraph/J2DGrafContext.cpp` (`J2DGrafContext::fillBox`, `__3DS__` block): the vertex colour is built from the colour's r, g, b and a as 0xRRGGBBAA, the order DirectDraw reads.
+  - **Why:** `Color8` and `JUtility::TColor` turned into a u32 give 0xAABBGGRR on the little-endian 3DS. The orbits' bloom band (0x00B464FF) reached the bloom with alpha 0, and with its blend (source alpha, one) drew nothing: the dome orbits never had their glow in any GalaxyCTR version (AppleBerries, release 0.24.1, owner 17 Dec 2026). CIA 0.25.24 saved the bloom's reduced image black in both dome views. The visible orbit came out as 7% of a white-yellow instead of the Wii's opaque blue. `fillBox` had the same cast.
+  - The Nov 24 2026 bloom band 1.6 times as wide is removed, since its diagnosis (a band too thin) was wrong, and so are the orbit bloom log and the bloom image saves of Dec 17-18.
+  - Wii view: no change, both edits are inside `#ifdef __3DS__`.

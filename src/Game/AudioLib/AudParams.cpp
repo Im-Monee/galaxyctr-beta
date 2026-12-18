@@ -18,7 +18,12 @@ namespace AudParams {
     const int numFreeStream = 3;
     const int numFreeSoundChild = 160;
     const int aramAddr = nullptr;
+#ifdef __3DS__
+    // 3DS (NW4C audio): 1 MB of dummy ARAM, as GameSystem::init reserves (no JAudio waves).
+    const int aramSize = 0x100000;
+#else
     const int aramSize = 0xE00000;
+#endif
     const int workAreaSize = 0x1000;
     const int audioThreadPriority = 2;
     const int dvdThreadPriority = 5;

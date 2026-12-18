@@ -36,7 +36,16 @@ VERSIONS = ["RMGJ01", "RMGE01", "RMGP01", "RMGK01"]
 # the debugger and the Mii library are replaced by the platform layer instead.
 # No GX: the game draws through Citro3D (platform/3ds/gx: the native J3D renderer and the TEV
 # translation), and neither the GX/GD SDK nor a GX command interpreter is linked (DETAILS.md, section 5).
-GAME_SOURCE_DIRS = ["src/Game", "src/JSystem", "src/nw4r", "platform/3ds/rvl", "platform/3ds/gx"]
+GAME_SOURCE_DIRS = ["src/Game", "src/JSystem", "src/nw4r", "platform/3ds/rvl", "platform/3ds/gx", "platform/3ds/snd"]
+# Decompiled files the port replaces with its own version (platform/3ds/snd: the NW4C audio).
+REPLACED_SOURCES = {
+    "src/JSystem/JAudio2/JASAramStream.cpp",
+    "src/JSystem/JAudio2/JASChannel.cpp",
+    "src/JSystem/JAudio2/JASTrack.cpp",
+    "src/JSystem/JAudio2/JAUSeqCollection.cpp",
+    "src/JSystem/JAudio2/JAUSeqDataBlockMgr.cpp",
+    "src/Game/AudioLib/OverwriteJAudio.cpp",
+}
 HOST_SOURCE_DIRS = ["platform/3ds/host"]
 
 # Parts of the decompiled Wii SDK that are portable as-is and reused directly.
@@ -134,8 +143,18 @@ def main():
             "platform/3ds/host",
         ]
     )
+    # ##############################################################################################
+    # # Game code at -O3                                                                           #
+    # #                                                                                            #
+    # # Since CIA 0.24.14 the game's code is built at -O3 (the later flag wins over common's -O2). #
+    # # In the Comet Observatory core 0 is the limit and its update and calcAnim time is spread    #
+    # # over hundreds of objects (CIA 0.24.13 log: Mario, the costliest, 114 ms in 100 loops of    #
+    # # about 1900), so no single function is worth rewriting; see                                 #
+    # # _workspace/plans/velocita_piu_core.md "Tappa D". -O3 changes no floating point result,     #
+    # # only inlining, unrolling and the like.                                                     #
+    # ##############################################################################################
     game_flags = (
-        f"{common} -std=gnu++14 -fno-rtti -fno-exceptions -fpermissive -w "
+        f"{common} -O3 -std=gnu++14 -fno-rtti -fno-exceptions -fpermissive -w "
         "-fno-short-enums -fshort-wchar -fexec-charset=CP932 "
         # Metrowerks never reuses the stack slot of a variable whose block has ended, and the
         # game relies on it (e.g. LayoutManager keeps a pointer into such a buffer).
@@ -224,7 +243,7 @@ def main():
     def add_sources(dirs, cxx_rule, cc_rule):
         for d in dirs:
             for src in sorted(Path(d).rglob("*")):
-                if src.suffix not in (".cpp", ".c"):
+                if src.suffix not in (".cpp", ".c") or src.as_posix() in REPLACED_SOURCES:
                     continue
                 obj = out / "obj" / src.with_suffix(".o")
                 rule = cxx_rule if src.suffix == ".cpp" else cc_rule
@@ -237,13 +256,16 @@ def main():
         lines.append(f"build {ninja_escape(obj.as_posix())}: cc_game {ninja_escape(src)}")
         objects.append(obj.as_posix())
     # Shaders are compiled with picasso and embedded as C arrays for the host sources.
+    # A shader's extra entry points (gx_model0-3.pica for gx.v.pica) follow it on picasso's command
+    # line, as one program (shaders/gx.v.pica, "The program and its variants").
     gen = out / "gen"
     shader_headers = []
     for shader in sorted(Path("platform/3ds/host/shaders").glob("*.v.pica")):
         name = shader.name.split(".")[0] + "_shbin"
         shbin = (gen / f"{name}.shbin").as_posix()
         header = (gen / f"{name}.h").as_posix()
-        lines.append(f"build {ninja_escape(shbin)}: picasso {ninja_escape(shader.as_posix())}")
+        parts = sorted(shader.parent.glob(shader.name.split(".")[0] + "_*.pica"))
+        lines.append(f"build {ninja_escape(shbin)}: picasso {ninja_escape(shader.as_posix())}" + "".join(" " + ninja_escape(p.as_posix()) for p in parts))
         lines.append(f"build {ninja_escape(header)}: embed {ninja_escape(shbin)}")
         lines.append(f"  name = {name}")
         shader_headers.append(ninja_escape(header))

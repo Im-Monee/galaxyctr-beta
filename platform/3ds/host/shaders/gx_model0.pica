@@ -1,0 +1,28 @@
+; ##############################################################################################
+; # A model with no texture unit                                                               #
+; #                                                                                            #
+; # An entry point of gx.v.pica (DVLE 1, see "The program and its variants" there): the        #
+; # position and the colour, then every unit written as an unused unit came out before: unit 0 #
+; # as (0, 0, 1, 0) (its q one, no divide), units 1 and 2 as zero. The constant and the        #
+; # outputs repeat gx.v.pica's, in the same order, so they land in the same registers.         #
+; ##############################################################################################
+.constf consts(0.00392156862, 1.0, 0.0, 0.5)  ; as in gx.v.pica
+.alias one consts.yyyy
+.alias zero consts.zzzz
+
+.out outpos position
+.out outclr color
+.out outtc0 texcoord0.st
+.out -      texcoord0w outtc0.p
+.out outtc1 texcoord1
+.out outtc2 texcoord2
+
+.entry model0
+.proc model0
+    call model
+    mov outtc0, zero
+    mov outtc0.z, one
+    mov outtc1, zero
+    mov outtc2, zero
+    end
+.end

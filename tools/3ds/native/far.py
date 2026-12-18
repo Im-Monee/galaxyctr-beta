@@ -39,12 +39,16 @@ from tevcheck import gx_eval
 # # changes their colours) with at least a few draws.                                          #
 # ##############################################################################################
 MAGIC = b"N3DF"
-VERSION = 2  # 2: no far model for a model whose triangles cover a texture pattern (_hides_detail)
+VERSION = 3  # 2: none over a texture pattern (_hides_detail). 3: none for _CODE_MOVED
 HEADER = struct.Struct("<4sIHHIIf4fB3xI")
 VERTEX = struct.Struct("<3h3bx4B2x")
 
 # Animation files that change a model's shape or colours from frame to frame.
 _MOVING = (".bck", ".bca", ".brk", ".btp", ".bpk", ".bva")
+# Models the game's code reshapes or hides in part: a far model draws only the base matrix, so it
+# would stay whole. CollapsePlane shrinks its "Plane" joint and hides PlaneMat_v when it falls
+# (Hurry-Scurry's vanishing tiles stayed grey and whole far away, AppleBerries, release 0.24.1).
+_CODE_MOVED = ("collapseplane.bdl",)
 # Fewer draws than this: nothing to save.
 MIN_DRAWS = 2
 # Texture average grid (cells per side) used to colour vertices.
@@ -343,7 +347,7 @@ def is_current(header):
 
 def eligible_archive(members):
     """False when the archive animates its models' shape or colours."""
-    return not any(name.lower().endswith(_MOVING) for name, _ in members)
+    return not any(name.lower().endswith(_MOVING) or name.lower() in _CODE_MOVED for name, _ in members)
 
 
 def build(data, animations):

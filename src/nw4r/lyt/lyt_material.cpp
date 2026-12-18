@@ -806,7 +806,7 @@ namespace nw4r {
             }
 
             RvlTevProgram program;
-            if (!rvlTevCompile(tev, program)) {
+            if (!rvlTevCompileCached(tev, program, this)) {
                 static u32 sReports;
                 if (sReports < 4) {
                     sReports++;

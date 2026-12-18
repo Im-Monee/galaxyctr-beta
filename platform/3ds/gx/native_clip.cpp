@@ -213,15 +213,24 @@ namespace {
     // normalized: [0] with the guard band, [1] with the screen's edges instead (a draw whose every
     // sphere is wholly outside one of them is not seen at all). They depend on the clip matrix
     // alone, which most draws of a frame share.
-    const f32 (*viewPlanes(const HostGfxTransform& t))[HOST_CLIP_PLANES][4] {
+    // The planes of the last view-to-clip matrix, one cache per core: core 0 tests whole
+    // materials (rvlNativeOutsideView, native.cpp) while the render worker tests the draws
+    // (native_submit.cpp runJob).
+    struct PlaneCache {
+        f32 planes[2][HOST_CLIP_PLANES][4];
+        f32 clip[4][4];
+        bool valid;
+    };
+    PlaneCache sCorePlanes, sWorkerPlanes;
+
+    const f32 (*viewPlanesIn(PlaneCache& cache, const HostGfxTransform& t))[HOST_CLIP_PLANES][4] {
         static const f32 kPlanes[2][HOST_CLIP_PLANES][4] = {
             {{0, 0, 1, 1}, {-1, 0, 0, HOST_CLIP_GUARD}, {1, 0, 0, HOST_CLIP_GUARD}, {0, -1, 0, HOST_CLIP_GUARD}, {0, 1, 0, HOST_CLIP_GUARD}},
             {{0, 0, 1, 1}, {-1, 0, 0, 1}, {1, 0, 0, 1}, {0, -1, 0, 1}, {0, 1, 0, 1}},
         };
-        static f32 planes[2][HOST_CLIP_PLANES][4];
-        static f32 planesClip[4][4];
-        static bool planesValid;
-        if (planesValid && memcmp(planesClip, t.clip, sizeof(planesClip)) == 0) {
+        f32(*planes)[HOST_CLIP_PLANES][4] = cache.planes;
+        f32(*planesClip)[4] = cache.clip;
+        if (cache.valid && memcmp(planesClip, t.clip, sizeof(cache.clip)) == 0) {
             return planes;
         }
         for (u32 k = 0; k < 2; k++) {
@@ -239,9 +248,14 @@ namespace {
                 }
             }
         }
-        memcpy(planesClip, t.clip, sizeof(planesClip));
-        planesValid = true;
+        memcpy(planesClip, t.clip, sizeof(cache.clip));
+        cache.valid = true;
         return planes;
+    }
+
+    // The render worker's (every caller but rvlNativeOutsideView).
+    const f32 (*viewPlanes(const HostGfxTransform& t))[HOST_CLIP_PLANES][4] {
+        return viewPlanesIn(sWorkerPlanes, t);
     }
 
     // Where a model-space sphere (centre, radius) of position matrix row `row` lies against the
@@ -360,7 +374,7 @@ bool rvlNativeOutsideView(const HostGfxTransform& t, const f32 (*spheres)[4], u3
     if (slotMask == 0) {
         return false;
     }
-    const f32(*planes)[HOST_CLIP_PLANES][4] = viewPlanes(t);
+    const f32(*planes)[HOST_CLIP_PLANES][4] = viewPlanesIn(sCorePlanes, t);  // on core 0
     u32 outsideAll = (1u << HOST_CLIP_PLANES) - 1;
     for (u32 slot = 0; slot < 10 && outsideAll != 0; slot++) {
         if (!(slotMask & (1u << slot))) {

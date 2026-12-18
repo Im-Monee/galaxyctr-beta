@@ -22,7 +22,9 @@ extern "C" void rvlGXCategoryEnd(int kind, int type, const unsigned long long* p
 // slider, forced jump, swimming, 2D and first-person checks, stick and lock-on; 62 actionMain;
 // 63 front floor, slopes, pushes, areas, rails, steps, bumps, cube warp, spin punch, timers.
 // Interrupts (rvl/os_thread.cpp): 64 all handlers, 65 the threads they wake, 66 alarms, 67 retrace,
-// 68 disc and files, 69 audio output, 70 DSP.
+// 68 disc and files, 69 audio output, 70 DSP. Audio, inside 69 on JAudio's thread: 71 sequence tracks
+// (snd/JASTrack.cpp), 72 ME notes (nw4cChannelsUpdate), 73 streams (snd/JASAramStream.cpp),
+// 74 output queue (rvl/ai.cpp), 75 DSP mails (rvl/dsp.cpp, DSPSendMailToDSP).
 struct SysPhase3DS {
     SysPhase3DS() : mType(-1) {}
     ~SysPhase3DS() {

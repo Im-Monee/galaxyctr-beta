@@ -82,7 +82,14 @@ GameSystem::GameSystem()
 }
 
 void GameSystem::init() {
+#ifdef __3DS__
+    // 3DS (NW4C audio): no JAudio wave is loaded into the dummy ARAM (platform/3ds/snd/
+    // OverwriteJAudio.cpp), so its audio part is 1 MB instead of 14 (HeapMemoryWatcher.cpp,
+    // AudParams.cpp): the streams' blocks and the wave archives' placeholders.
+    JKRAram::create(0x100000, 0xFFFFFFFF, 8, 7, 3);
+#else
     JKRAram::create(0xE00000, 0xFFFFFFFF, 8, 7, 3);
+#endif
     mObjHolder = new GameSystemObjHolder();
     mFontHolder = new GameSystemFontHolder();
     mFontHolder->createFontFromEmbeddedData();

@@ -8,7 +8,7 @@ is not answered here, report it.
 1. [What This Is](#1-what-this-is)
 2. [AI Use](#2-ai-use)
 3. [The Wii Build Stays Identical](#3-the-wii-build-stays-identical)
-4. [Two Worlds: Game and Host](#4-two-worlds-game-and-host)
+4. [2 Worlds: Game and Host](#4-2-worlds-game-and-host)
 5. [Graphics Without GX](#5-graphics-without-gx)
 6. [Game Files](#6-game-files)
 7. [The Wii SDK, Replaced](#7-the-wii-sdk-replaced)
@@ -74,19 +74,19 @@ Everything the Wii compiler sees stays as Petari wrote it.
 **Checked by** the SHA-1 above, and by a script that shows every touched file as the Wii
 compiler sees it and must report zero differences.
 
-## 4. Two Worlds: Game and Host
+## 4. 2 Worlds: Game and Host
 
 | World | Contents | Compiled with |
 |---|---|---|
 | **Game** | Petari (`src/`), the Wii SDK replacements (`platform/3ds/rvl/`), the renderer (`platform/3ds/gx/`) | the Wii compiler's conventions: `-fno-short-enums -fshort-wchar -fexec-charset=CP932`, the decomp's own standard headers |
 | **Host** | `platform/3ds/host/`: graphics, audio, files, threads, input, through libctru and Citro3D | normal 3DS homebrew settings |
 
-The two worlds talk only through one C header, [`host.h`](../platform/3ds/host/host.h).
+The 2 worlds talk only through one C header, [`host.h`](../platform/3ds/host/host.h).
 
 **Why.** The game expects the Wii compiler's enum sizes, a 2-byte `wchar_t`, Shift-JIS strings
 and its own C headers. The 3DS libraries expect others. Mixed in one file, structure sizes
 would silently disagree. A thin C boundary makes every crossing explicit. The build
-configuration, [`configure.py`](../tools/3ds/configure.py), keeps the two sets of flags apart.
+configuration, [`configure.py`](../tools/3ds/configure.py), keeps the 2 sets of flags apart.
 
 ## 5. Graphics Without GX
 
@@ -135,14 +135,16 @@ heavy.
 | Byte order | little-endian (the Wii is big-endian) |
 | Textures | PICA formats, smaller where memory demands it |
 | Models | `.n3d` (section 5) |
-| Streamed music | PCM16 as on the disc, byte order only. A smaller ADPCM version was dropped because with it the music stopped for good at random moments. |
+| Sounds and music | The 3DS sound formats (NW4C): one sound archive, `Galaxy.bcsar`, with the sequences, banks and waves, and the streamed music as `.bcstm` in DSP-ADPCM ([`nw4c_audio.py`](../tools/3ds/nw4c_audio.py), with [pysar-core](https://github.com/Ogu-99/pysar_backend)) |
 | Movies | H.264, for the New 3DS's hardware decoder |
 
 **Why.** The 3DS CPU is far slower than a PC, writing to the SD card during the game runs at
 about 45 KB/s, and converting once keeps loading times and memory down.
 
 **Updates.** Each file format carries a version number (`FILES_VERSION` in the converter). When
-a release changes one, only the affected files are converted again.
+a release changes one, only the affected files are converted again. The disc's music streams
+(`AudioRes/Stream`) and wave archives (`AudioRes/Waves`) stay on the SD card beside the NW4C
+sounds, since the game's sound code still opens them.
 
 The converter is one self-contained file. The format modules of
 [`tools/3ds/builder/`](../tools/3ds/builder/) and [`tools/3ds/native/`](../tools/3ds/native/)
@@ -160,18 +162,27 @@ runs it without one.
 | Disc reads (DVD) | files on the SD card |
 | Saves (NAND) | files on the SD card (`sdmc:/smg/nand`) |
 | Wii Remote and Nunchuk (KPAD) | buttons, Circle Pad, touch screen |
-| Audio DSP | JAudio2 runs unchanged. The DSP's mixing is done in software on the game's own core ([`dsp.cpp`](../platform/3ds/rvl/dsp.cpp)). On the third core the sound broke up whenever the game was busy. |
+| Audio DSP | The game's sound code (JAudio2) still decides what plays, when and how loud. The notes themselves are played by an NW4C sound engine ([`host/nw4c/`](../platform/3ds/host/nw4c/)) on the 3DS's audio chip, which plays 15 voices. The other 49 of the Wii's 64 voices, and the echo the chip cannot make, are mixed in software on core 2 ([`dsp.cpp`](../platform/3ds/rvl/dsp.cpp)). If core 2 stops answering, core 0 takes over. The streamed music plays on the chip from the `.bcstm` files ([`stream.c`](../platform/3ds/host/stream.c)). Releases up to 0.24.1 mixed all of JAudio2's channels in software instead. |
 | Audio output | The Wii mixes for a TV. On the 3DS's small speakers, which play no bass, the output goes through a high-pass filter, a gain and a limiter. With headphones it plays as mixed ([`audio.c`](../platform/3ds/host/audio.c)). |
 | Mii (RFL) | heads built from the console's own Mii data |
 
 **Performance on New 3DS.** The CPU runs at 804 MHz with the L2 cache on. The game targets
-30 FPS as on Wii. When it falls behind, fewer frames are drawn but the game speed is kept. Draw
-distances are as on Wii.
+30 FPS as on Wii. Draw distances are as on Wii. Core 1 belongs to the system.
+Cores 0 and 2 share the work:
+
+| Core | Work |
+|---|---|
+| 0 | the game's logic, and the recording of each draw |
+| 2 | the render worker, which works out the recorded draws and sends them to the GPU ([`gfx.c`](../platform/3ds/host/gfx.c)), and the sound mixing (section 7) |
+
+When the game falls behind, it catches up: the logic runs again without drawing, so the game
+speed is kept and fewer frames are drawn. When it is far behind, 1 loop in 4 is drawn. The
+game's code is compiled at `-O3`.
 
 ## 8. The Builder and Its Updates
 
 The builder turns the user's disc image into the CIA and the SD card's files. What it does step
-by step is in [BUILDER.md](BUILDER.md). It is one program per system, made of two parts:
+by step is in [BUILDER.md](BUILDER.md). It is one program per system, made of 2 parts:
 
 | Part | Source | Updated by |
 |---|---|---|
@@ -182,7 +193,7 @@ by step is in [BUILDER.md](BUILDER.md). It is one program per system, made of tw
 with the source code and the `smg.elf` of the release in use. At every start it asks GitHub for
 the latest release. If that is not the one in the folder, it downloads it into
 `GalaxyCTR-Builder-files/download`, checks it (a whole archive, the builder inside it, an ELF
-program) and only then swaps it in with two renames. A failed download leaves the old copy as
+program) and only then swaps it in with 2 renames. A failed download leaves the old copy as
 it was. It then imports the builder from the folder and hands it the helper programs and the
 port's program through the environment (`GALAXYCTR_TOOLS`, `GALAXYCTR_ELF`). Without internet,
 it runs the newest copy it has, the folder's or the one inside the program.
@@ -193,7 +204,7 @@ case the builder declares a higher `LAUNCHER_NEEDED`, and an older launcher tell
 download the new one instead of running it.
 
 **The window.** Launcher version 2 carries Qt. The builder shows its window only when Qt is
-there and works ([`builder_gui.py`](../tools/beta/builder_gui.py)). On Linux a second copy of the
+there and works ([`builder_gui.py`](../tools/beta/builder_gui.py)). On Linux another copy of the
 program opens a test window first, because Qt ends the whole program when the system lacks a
 library it needs. Otherwise the builder runs in a terminal, with the same steps and questions.
 Older launchers, which have no Qt, still download each new release and run it. The builder
@@ -260,4 +271,8 @@ for the New models only.
 - Indirect-texture effects (water refraction, heat haze, distortions) are approximated, since
   the PICA has no indirect stage.
 - Depth of field and screen blur, which read the depth buffer, are approximated.
-- The busiest areas, such as the Comet Observatory, still run below full speed.
+- Volume shadows and fur are drawn only for actors near the camera, for speed.
+- Small far objects are drawn as one untextured shape with colours taken from their textures
+  ([`far.py`](../tools/3ds/native/far.py)). Objects whose shape is changed by code are drawn whole.
+- The busiest areas, such as the Comet Observatory and Honeyhive Galaxy, still run below full
+  speed.

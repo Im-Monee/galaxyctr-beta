@@ -110,6 +110,24 @@ int hostGetSystemLanguage(void) {
 }
 
 // ##############################################################################################
+// # Sound setting                                                                              #
+// #                                                                                            #
+// # The console's System Settings > Sound (config block 0x70001): 0 mono, 1 stereo, 2         #
+// # surround, as 3DS games follow it. Stereo when the block cannot be read.                    #
+// ##############################################################################################
+int hostGetSoundMode(void) {
+    u8 mode = HOST_SOUND_STEREO;
+
+    if (R_SUCCEEDED(cfguInit())) {
+        if (R_FAILED(CFGU_GetConfigInfoBlk2(1, 0x70001, &mode)) || mode > HOST_SOUND_SURROUND) {
+            mode = HOST_SOUND_STEREO;
+        }
+        cfguExit();
+    }
+    return mode;
+}
+
+// ##############################################################################################
 // # Address checks                                                                             #
 // #                                                                                            #
 // # For code that follows a pointer it cannot trust (the texture lookups of                    #

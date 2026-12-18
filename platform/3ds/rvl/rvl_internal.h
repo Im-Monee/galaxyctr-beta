@@ -28,5 +28,3 @@ extern "C" void rvlSetInterruptLevel(BOOL level);
 void rvlVIRetraceInterrupt();
 void rvlIOInterrupt();
 void rvlAIInterrupt();
-void rvlDSPInterrupt();
-void rvlDSPWatchdog();

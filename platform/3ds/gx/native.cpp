@@ -237,6 +237,8 @@ namespace {
             if (capacity > kMaxChunks) {
                 return;
             }
+            // The render worker may still read the runs of a draw handed over (native_submit.cpp).
+            hostGfxRenderIdle();
             RvlNativeChunk* grown = static_cast< RvlNativeChunk* >(realloc(sChunks, capacity * sizeof(RvlNativeChunk)));
             if (grown == nullptr) {
                 return;
@@ -682,8 +684,9 @@ namespace {
     };
     // far.py VERSION. 2: no far model where a triangle covers a texture pattern (Loopdeeloop's race
     // signs lost their checks and arrows far away). Files of version 1 are not used: those models
-    // draw whole until the converter writes them again.
-    const u32 kFarVersion = 2;
+    // draw whole until the converter writes them again. 3: none for the models the code reshapes
+    // (far.py _CODE_MOVED: Hurry-Scurry's vanishing tiles stayed grey and whole far away).
+    const u32 kFarVersion = 3;
     static_assert(sizeof(FarHeader) == 0x30 && sizeof(FarVertex) == 16, "far.py HEADER and VERTEX");
 
     // The model's .far path: its .n3d's with the other extension.
@@ -2830,8 +2833,59 @@ namespace {
     }
 }  // namespace
 
+// ##############################################################################################
+// # Material time                                                                              #
+// #                                                                                            #
+// # How long rvlNativeBegin takes on core 0 (the material's state for its packets), logged     #
+// # with the packet setup (rvlNativeLogFrame). The CIA 0.24.4 log only gave it as what was     #
+// # left of the opaque draw time after the other timers (about 4-7 ms of a drawn frame).       #
+// ##############################################################################################
+namespace {
+    u64 sBeginTicks;
+    u32 sBeginCalls;
+}  // namespace
+
+// ##############################################################################################
+// # Material and packet parts                                                                  #
+// #                                                                                            #
+// # Where the material and packet time of core 0 goes, logged after 'native materials' as      #
+// # 'Native parts ms' (rvlNativeLogFrame). Materials: find (model lookup and checks), state    #
+// # (combiners, fog, blend, later passes), values (fillValues reads the game's J3DMaterial),   #
+// # units (deltas, distortion, texture units), apply (applyValues, textures). Packets: values  #
+// # (snapshot or live values, applyValues when they change), setup (lights, texture matrices), #
+// # matrices (the joints of each group). Uploads and submits keep their own lines. partLap     #
+// # adds the time since the last mark to a part and moves the mark: nothing runs without the   #
+// # profile.                                                                                   #
+// ##############################################################################################
+namespace {
+    enum NativePart { PART_FIND, PART_STATE, PART_VALUES, PART_UNITS, PART_APPLY, PART_PACKET_VALUES, PART_PACKET_SETUP, PART_PACKET_MATRICES, PART_COUNT };
+    u64 sPartTicks[PART_COUNT];
+
+    inline void partLap(u64& mark, NativePart part) {
+        if (gGXProfileOn) {
+            const u64 now = hostGetTick();
+            sPartTicks[part] += now - mark;
+            mark = now;
+        }
+    }
+}  // namespace
+
+static bool beginMaterial(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData);
+
 bool rvlNativeBegin(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
+    if (!gGXProfileOn) {
+        return beginMaterial(pMat, pFirst, userData);
+    }
+    const u64 start = hostGetTick();
+    const bool begun = beginMaterial(pMat, pFirst, userData);
+    sBeginTicks += hostGetTick() - start;
+    sBeginCalls++;
+    return begun;
+}
+
+static bool beginMaterial(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
     ModelDrawTimer drawTimer(false);
+    u64 mark = gGXProfileOn ? hostGetTick() : 0;
     sFrameDrewModels = true;
     if (pMat == nullptr || pFirst == nullptr || pFirst->mpModel == nullptr) {
         return fallback(FB_USER_DATA);
@@ -2915,6 +2969,7 @@ bool rvlNativeBegin(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
     // table, Mario's hands (a shorter table) were skipped and his eyes took the face model's
     // placeholder texture.
     sTextures = owner->model->getTexture();
+    partLap(mark, PART_FIND);
 
     HostGfxState& st = sState;
     st = HostGfxState();
@@ -2995,7 +3050,9 @@ bool rvlNativeBegin(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
         sUnitMap[u] = m[0x12 + u * 4] & 7;
         coords[u] = m[0x13 + u * 4] & 7;
     }
+    partLap(mark, PART_STATE);
     fillValues(pMat, sLive);
+    partLap(mark, PART_VALUES);
     sBegunMaterial = pMat;
     sDeltaStages = false;
     sDeltaAlpha = -1;
@@ -3007,9 +3064,11 @@ bool rvlNativeBegin(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
     if (!setupUnits(m, d.unitCount, coords)) {
         return fallback(FB_TEXTURE);
     }
+    partLap(mark, PART_UNITS);
     if (!applyValues(sLive)) {
         return fallback(FB_TEXTURE);
     }
+    partLap(mark, PART_APPLY);
     sModel = n;
     return true;
 }
@@ -3197,6 +3256,7 @@ namespace {
 // ##############################################################################################
 bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight, bool materialAmbient) {
     ModelDrawTimer drawTimer(true);
+    u64 mark = gGXProfileOn ? hostGetTick() : 0;
     if (pPacket == nullptr || pPacket->mpShape == nullptr || pPacket->mpModel == nullptr ||
         pPacket->getBaseMtxPtr() == nullptr || sModel == nullptr ||
         sModel->model != pPacket->mpModel->getModelData() || !isLive(*sModel)) {
@@ -3317,6 +3377,7 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
     sTextures = drawnTextures;
 
     // This direct path does not invoke legacy display lists or load state through GX.
+    partLap(mark, PART_PACKET_VALUES);
     u64 setupStart = gGXProfileOn ? hostGetTick() : 0;
     RvlNativeDraw& d = sDraw;
     d.normals = (s.mask & ATTR_NRM) != 0;
@@ -3397,8 +3458,12 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
     const bool noMatrix = shape->checkFlag(J3DShpFlag_NoMtx);
     const N3DGroup* groups = n.groups + n.firstGroup[index];
     bool submitted = false;
+    partLap(mark, PART_PACKET_SETUP);
     for (u32 g = 0; g < s.groupCount; g++) {
         const N3DGroup& grp = groups[g];
+        if (gGXProfileOn) {
+            mark = hostGetTick();  // the group's matrices start here
+        }
         if (grp.matrixCount > 10) {
             return !submitted ? fallbackShape(SHAPE_MISSING_MATRIX_TABLE) : true;
         }
@@ -3447,6 +3512,7 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
         }
         Upload* up;
         sDeferredTexInvalid = false;
+        partLap(mark, PART_PACKET_MATRICES);
         const u64 uploadStart = gGXProfileOn ? hostGetTick() : 0;
         const bool uploaded = uploadGroup(n, index, g, up);
         if (gGXProfileOn) {
@@ -3538,10 +3604,11 @@ bool rvlNativePacketInView(J3DShapePacket* pPacket) {
         return true;
     }
     const N3DShape& s = n->shapes[index];
-    // Until .n3d version 17 every shape had ATTR_SOURCE_POS, so this test never went past here. It
-    // stays off for the shapes without it too, until it is tried on the console on its own.
-    const bool earlyCullTried = false;
-    if (!earlyCullTried || s.mode != 0 || (s.mask & ATTR_SOURCE_POS) || pPacket->mpShape->checkFlag(J3DShpFlag_NoMtx)) {
+    // Until .n3d version 17 every shape had ATTR_SOURCE_POS, so this test never went past here; it
+    // stayed off until CIA 0.24.13. In the Comet Observatory (0.24.12 log) the render worker threw
+    // away 1000-2100 draws in 100 loops as wholly outside the view, each with its material,
+    // matrices and copy already made on core 0.
+    if (s.mode != 0 || (s.mask & ATTR_SOURCE_POS) || pPacket->mpShape->checkFlag(J3DShpFlag_NoMtx)) {
         return true;
     }
     const bool concatView = (data->getFlag() & 0x10) != 0;
@@ -3981,6 +4048,18 @@ void rvlNativeLogFrame() {
             static_cast< u32 >(sNativeSetupTicks / ms), static_cast< u32 >(sNativeSubmitTicks / ms), sNativeSubmitCalls);
     sNativeSetupTicks = sNativeSubmitTicks = 0;
     sNativeSubmitCalls = 0;
+    hostLog("native materials: %lu ms in %lu calls\n", static_cast< u32 >(sBeginTicks / ms), sBeginCalls);
+    sBeginTicks = 0;
+    sBeginCalls = 0;
+    u32 parts[PART_COUNT];
+    for (u32 i = 0; i < PART_COUNT; i++) {
+        parts[i] = static_cast< u32 >(sPartTicks[i] / ms);
+        sPartTicks[i] = 0;
+    }
+    hostLog("Native parts ms: materials find %lu, state %lu, values %lu, units %lu, apply %lu; packets values %lu, setup %lu, "
+            "matrices %lu\n",
+            parts[PART_FIND], parts[PART_STATE], parts[PART_VALUES], parts[PART_UNITS], parts[PART_APPLY], parts[PART_PACKET_VALUES],
+            parts[PART_PACKET_SETUP], parts[PART_PACKET_MATRICES]);
     hostLog("native uploads: %lu persistent, %lu transient groups, %lu vertices, %lu ms; %lu for a second key, %lu replacing a "
             "current key, %lu draws on another key's vertices\n",
             sPersistentUploads, sTransientUploads, sUploadedVertices, static_cast< u32 >(sUploadTicks / ms), sSecondKeyUploads,

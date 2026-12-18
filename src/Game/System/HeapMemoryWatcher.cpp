@@ -175,7 +175,12 @@ void HeapMemoryWatcher::createRootHeap() {
     JKRExpHeap::createRoot(1, true);
     arenaLo = reinterpret_cast< u32 >(OSGetMEM2ArenaLo());
     arenaHi = reinterpret_cast< u32 >(OSGetMEM2ArenaHi());
+#ifdef __3DS__
+    // 3DS (NW4C audio): the dummy ARAM is 1 MB, as GameSystem::init reserves (no JAudio waves).
+    newHi = reinterpret_cast< void* >(arenaLo + 0x100000);
+#else
     newHi = reinterpret_cast< void* >(arenaLo + 0xE00000);
+#endif
     OSSetMEM2ArenaHi(newHi);
     JKRHeap::setAltAramStartAdr(arenaLo);
     pHeap = JKRExpHeap::create(newHi, arenaHi - reinterpret_cast< u32 >(newHi), JKRHeap::sRootHeap, true);

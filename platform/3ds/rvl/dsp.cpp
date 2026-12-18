@@ -2,66 +2,60 @@
 // # Stand-in for the Wii's audio DSP                                                           #
 // #                                                                                            #
 // # JAudio2 boots a DSP program and talks to it through two mailboxes. The 3DS has no such     #
-// # DSP, so this answers the protocol and does the DSP program's mixing on the CPU.            #
+// # DSP, so this answers the protocol and does what is left of the DSP program's work on the   #
+// # CPU.                                                                                       #
 // #                                                                                            #
 // # Booting a task immediately runs its init callback. DSPSendCommands2 (JAudio2/dsptask.cpp)  #
 // # sends the number of mails, then the command mails; once a whole command has arrived, the   #
 // # DSP replies 0xF355xxxx, where xxxx is the top half of the first command mail, and calls    #
 // # the task's request callback. Frame sync commands reply 0xF355FF00 instead ("frame done").  #
 // # The 2-channel frame sync (DsyncFrame2ch: 0x82, subframes, mixer level; left buffer; right  #
-// # buffer) mixes the 64 channels of JASDsp::CH_BUF (layout in JASDSPInterface.cpp) into the   #
-// # two buffers, subframes * 80 samples each, which JASDriver::readDspBuffer then interleaves  #
-// # for the audio interface (ai.cpp). Replies are delivered immediately, because the game      #
-// # spins waiting for them without re-enabling interrupts.                                     #
+// # buffer) fills the two buffers, subframes * 80 samples each, which JASDriver::readDspBuffer #
+// # then interleaves for the audio interface (ai.cpp). Replies are delivered immediately,      #
+// # because the game spins waiting for them without re-enabling interrupts.                    #
 // #                                                                                            #
-// # The mixing: AFC ADPCM (9-byte blocks, coefficients of JASDsp::DSPADPCM_FILTER) and         #
-// # big-endian PCM16 waves, square and saw oscillators, linear resampling by the channel pitch #
-// # (4096 = one source sample per output sample), loops, end and forced stop (mIsFinished),    #
-// # volume ramps per subframe on the front left and right buses, the reverb sends and the four #
-// # reverb lines of JASDsp::FX_BUF (below). Filters are not applied. The mixing runs on the    #
-// # game's core; with the 96 MB of an Old 3DS on the second core (below).                      #
+// # No JAudio channel plays here any more: every sound of the game is the NW4C engine's        #
+// # (host/nw4c), the sequences, the sound effects, the ME melodies (snd/JASChannel.cpp) and    #
+// # the streams, played by the 3DS DSP. Until NW4C phase 8 this file also mixed the 64         #
+// # channels of JASDsp::CH_BUF (AFC ADPCM and PCM16 waves read from the dummy ARAM, the        #
+// # oscillators, loops, volume ramps); they are never started now, and that mixer is gone.     #
+// #                                                                                            #
+// # What stays, for the NW4C sounds:                                                           #
+// #   the clock      each subframe (2.5 ms) is answered as the DSP program did, and the game    #
+// #                  passes its tracks' and ME notes' mix on then (JASTrack.cpp: seqMain)       #
+// #   the engine     the NW4C engine's subframe (nw4cTick) runs in the mixing of each subframe  #
+// #                  (mixJob), on the mixer's core, under the engine lock (host/nw4c_io.c)      #
+// #   the echo       the four reverb lines of JASDsp::FX_BUF (below), fed with the NW4C voices' #
+// #                  echo sends (nw4c_echo.c), the only part of their sound the 3DS DSP cannot  #
+// #                  make (ndsp has no auxiliary buses)                                         #
+// #   the output     the echo leaves through these buffers and the audio interface (ai.cpp,     #
+// #                  host/audio.c, ndsp channel 0) at the game's mixer level                    #
+// # The engine and the echo run on the third core, or on the second with the 96 MB of an Old   #
+// # 3DS; on the game's core when that core does not answer (takeOverMixing).                    #
 // ##############################################################################################
 
 #include <revolution/dsp.h>
 
 #include "JSystem/JAudio2/JASDSPInterface.hpp"
 #include "host.h"
+#include "nw4c/nw4c.h"
 #include "rvl_internal.h"
+#include "SysTimer3DS.hpp"
 
-#include <math.h>
-
-// Start of the dummy ARAM in memory, sent by DsetVARAM (command 0x8E): wave addresses are
-// relative to it.
-static u32 sVaramBase;
+#include <stddef.h>
+#include <string.h>
 
 // First byte of the frame sync command sent by DsyncFrame2ch and DsyncFrame4ch.
 static const u32 kFrameSyncCommands[] = {0x82};
 
-// ##############################################################################################
-// # The mixer                                                                                  #
-// #                                                                                            #
-// # Per channel the DSP program keeps a voice: where it is in its wave, the ADPCM history, the #
-// # last volumes. readSample gives the next source sample (decoding an AFC block when needed,  #
-// # looping or ending), mixChannel resamples it by the pitch and adds it to the buses with the #
-// # volume ramp.                                                                               #
-// ##############################################################################################
-static const int kChannels = 64;
 static const int kSubframeSamples = 80;
 static const int kMaxSamples = 10 * kSubframeSamples;
 
-// JASDsp::DSPADPCM_FILTER as s16 pairs (the table is big-endian bytes).
-static const s16 kAfcCoefs[16][2] = {
-    {0, 0},          {2048, 0},     {0, 2048},     {1024, 1024},   {4096, -2048}, {3584, -1536},
-    {3072, -1024},   {4608, -2560}, {4200, -2248}, {4800, -2300},  {5120, -3072}, {2048, -2048},
-    {1024, -1024},   {-1024, 1024}, {-1024, 0},    {-2048, 0},
-};
-
-// The mixing buffers, by the ids the game writes (TChannel::setBusConnect, JASDsp::SEND_TABLE),
-// mapped as Dolphin's renderer for this DSP program maps them (Zelda.cpp, BufferForID): 0D00 and
-// 0D60 are the front left and right, played; 0DC0, 0E20, 0E80 and 0EE0 are the inputs of the
-// four reverb lines (below); 0F40 and 0CA0, the back left and right, are not played (Dolphin
-// neither: the stereo output is the front buffers). Until CIA 0.23.7 0DC0 and 0E20 were taken for
-// the back buses and played dry, and no reverb was mixed.
+// The mixing buffers, by the ids the game writes (JASDsp::SEND_TABLE, the reverb lines'
+// destinations), mapped as Dolphin's renderer for this DSP program maps them (Zelda.cpp,
+// BufferForID): 0D00 and 0D60 are the front left and right, played; 0DC0, 0E20, 0E80 and 0EE0 are
+// the inputs of the four reverb lines (below); 0F40 and 0CA0, the back left and right, are not
+// played (Dolphin neither: the stereo output is the front buffers).
 enum MixBuffer { BUF_FRONT_LEFT, BUF_FRONT_RIGHT, BUF_REVERB0, BUF_REVERB1, BUF_REVERB_LEFT, BUF_REVERB_RIGHT, BUF_COUNT };
 static const int kBufferBack = -2;  // a back buffer, or no id: not played
 static const int kBufferNone = -1;  // an id this DSP program has no buffer for
@@ -89,263 +83,8 @@ static int bufferForId(u16 id) {
     }
 }
 
-enum Format { FORMAT_AFC4, FORMAT_PCM16, FORMAT_OTHER, FORMAT_OSC };
-
-// Oscillator channels (JASDsp::TChannel::setOscInfo: no wave, _100 = the waveform, numbered as
-// in the Zelda-family DSP programs Dolphin emulates: 0 square, 1 saw, 3 square at 25%). One
-// cycle is 64 source samples: JASBank plays them at 16736 Hz for the base key, 261.5 Hz, middle
-// C. The other waveforms come from tables inside the DSP program and stay silent.
-static bool isOscillator(u16 waveform) {
-    return waveform == 0 || waveform == 1 || waveform == 3;
-}
-
-static s16 oscillatorSample(u16 waveform, u32 index) {
-    u32 phase = index & 63;
-    switch (waveform) {
-    case 0:
-        return phase < 32 ? 0x4000 : -0x4000;
-    case 3:
-        return phase < 16 ? 0x4000 : -0x4000;
-    default:
-        return static_cast< s16 >((static_cast< s32 >(phase) - 32) * 0x200);
-    }
-}
-
-// What the DSP program keeps per channel.
-struct Voice {
-    Format format;
-    s16 hist1, hist2;   // ADPCM history
-    s16 block[16];      // decoded samples of the current ADPCM block
-    u32 blockIndex;     // which block is in `block` (~0: none)
-    s16 s0, s1;         // resampler: current and next source sample
-    u32 frac;           // position between s0 and s1, 16.16
-    bool ended;
-};
-
-static Voice sVoices[kChannels];
-static u32 sReportedBuses;
-
 static s16 clamp16(s32 v) {
     return v < -32768 ? -32768 : v > 32767 ? 32767 : static_cast< s16 >(v);
-}
-
-static void decodeAfcBlock(const u8* src, Voice& v) {
-    s32 scale = 1 << (src[0] >> 4);
-    const s16* coef = kAfcCoefs[src[0] & 15];
-    for (int i = 0; i < 16; i++) {
-        s32 nibble = (i & 1) ? (src[1 + i / 2] & 15) : (src[1 + i / 2] >> 4);
-        if (nibble >= 8) {
-            nibble -= 16;
-        }
-        s32 sample = ((nibble * scale) << 11) + coef[0] * v.hist1 + coef[1] * v.hist2;
-        v.hist2 = v.hist1;
-        v.hist1 = clamp16(sample >> 11);
-        v.block[i] = v.hist1;
-    }
-}
-
-// The playback position lives in the channel, as the DSP program keeps it (the same fields as
-// the Zelda-family DSP programs Dolphin emulates): _68 current sample, _70 current ARAM address,
-// _74 samples left before the loop end, minus the block size _64. Streams (JASAramStream) read
-// _70 and _74 to know which ring buffer blocks were played, and move _74, _110 (loop start) and
-// _114 (loop end) to run the ring; without them the title music paused itself after one frame.
-static void setCurrentAddress(JASDsp::TChannel& ch, const Voice& v) {
-    u32 position = static_cast< u32 >(ch._68);
-    ch._70 = static_cast< int >(ch._118 + (v.format == FORMAT_PCM16 ? position * 2 : (position >> 4) * 9));
-}
-
-// Next source sample of a channel; loops, or marks the end (then returns silence).
-static inline s16 readSample(JASDsp::TChannel& ch, Voice& v) {
-    if (v.ended) {
-        return 0;
-    }
-    if (v.format == FORMAT_OSC) {
-        return oscillatorSample(ch._100, static_cast< u32 >(ch._68++));
-    }
-    if (ch._74 + static_cast< int >(ch._64) <= 0) {
-        if (ch._102 == 0) {
-            v.ended = true;
-            return 0;
-        }
-        ch._68 = static_cast< int >(ch._110);
-        ch._74 = static_cast< int >(ch._114 - ch._110) - ch._64;
-        v.hist1 = ch._104;
-        v.hist2 = ch._106;
-        // Most loop starts are inside a block: the stored history is the one at the start of
-        // that block (checked against the decoded waves), so the block is decoded again with it.
-        v.blockIndex = ~0u;
-    }
-
-    const u8* base = reinterpret_cast< const u8* >(sVaramBase + ch._118);
-    u32 index = static_cast< u32 >(ch._68++);
-    ch._74--;
-    if (v.format == FORMAT_PCM16) {
-        const u8* p = base + index * 2;
-        return static_cast< s16 >((p[0] << 8) | p[1]);
-    }
-
-    u32 block = index >> 4;
-    if (block != v.blockIndex) {
-        decodeAfcBlock(base + block * 9, v);
-        v.blockIndex = block;
-    }
-    return v.block[index & 15];
-}
-
-static void startVoice(JASDsp::TChannel& ch, Voice& v) {
-    v.format = FORMAT_OTHER;
-    if (ch._118 != 0 && ch._64 == 16 && ch._100 == 9) {
-        v.format = FORMAT_AFC4;
-    } else if (ch._118 != 0 && ch._64 == 1 && ch._100 == 16) {
-        v.format = FORMAT_PCM16;
-    } else if (ch._118 == 0 && isOscillator(ch._100)) {
-        v.format = FORMAT_OSC;
-    } else {
-        static int sReports;
-        if (sReports < 4) {
-            sReports++;
-            hostLog("dsp: channel format not mixed yet (block %u samples, %u bytes, address %08lX)\n", ch._64, ch._100,
-                    static_cast< unsigned long >(ch._118));
-        }
-    }
-    // ADPCM: setWaveInfo already moved the address and loop points past the skipped samples;
-    // PCM: it only stored the start sample.
-    if (v.format != FORMAT_PCM16) {
-        ch._68 = 0;
-    }
-    ch._74 = static_cast< int >(ch._114) - ch._68 - ch._64;
-    setCurrentAddress(ch, v);
-    v.hist1 = v.hist2 = 0;
-    v.blockIndex = ~0u;
-    v.ended = false;
-    v.frac = 0;
-    if (v.format != FORMAT_OTHER) {
-        v.s0 = readSample(ch, v);
-        v.s1 = readSample(ch, v);
-    }
-
-    // The first channel starts (audio diagnosis): wave, loop, pitch, volumes and the peak of
-    // the first source samples (decoded on a copy of the voice).
-    static int sStartReports;
-    if (sStartReports < 40) {
-        sStartReports++;
-        s32 peak = 0;
-        if (v.format != FORMAT_OTHER) {
-            Voice probe = v;
-            JASDsp::TChannel copy = ch;
-            for (int i = 0; i < 512 && !probe.ended; i++) {
-                s32 s = readSample(copy, probe);
-                peak = s < 0 ? (-s > peak ? -s : peak) : (s > peak ? s : peak);
-            }
-        }
-        u16* m = &ch._10[0][0];
-        hostLog("dsp: start fmt %d (%u/%u) addr %08lX pos %ld loop %u %lu-%lu pitch %04X auto %u vol %04X pan %04X "
-                "bus %04X:%04X %04X:%04X %04X:%04X %04X:%04X peak %ld filter %04X\n",
-                v.format, ch._64, ch._100, static_cast< unsigned long >(ch._118), static_cast< long >(ch._68), ch._102,
-                static_cast< unsigned long >(ch._110), static_cast< unsigned long >(ch._114), ch.mPitch, ch._58, ch._56, ch._50,
-                m[0], m[1], m[4], m[5], m[8], m[9], m[12], m[13], static_cast< long >(peak), ch.mFilterMode);
-    }
-}
-
-static void mixChannel(JASDsp::TChannel& ch, Voice& v, s32 (*buffers)[kSubframeSamples], int samples) {
-    if (ch._8 != 0) {
-        ch._8 = 0;
-        startVoice(ch, v);
-    }
-    if (ch.mForcedStop != 0 || (v.format == FORMAT_OTHER && ch._118 != 0)) {
-        ch.mIsFinished = 1;
-        return;
-    }
-    if (ch.mPauseFlag != 0 || v.format == FORMAT_OTHER) {
-        return;
-    }
-
-    // Volumes (1.15, ramped from the current to the target value over this frame), per buffer.
-    s32 start[BUF_COUNT] = {}, end[BUF_COUNT] = {};
-    if (ch._58 != 0) {
-        // Auto mixer (JASChannel::updateAutoMixer, sounds whose mix config is 0xFFFF): volume
-        // _56 (current _54) and pan in the top byte of _50 (0 left .. 127 right), gains in 1.15.
-        static s16 sPanCos[128];
-        if (sPanCos[0] == 0) {
-            for (int p = 0; p < 128; p++) {
-                sPanCos[p] = static_cast< s16 >(cosf(static_cast< f32 >(p) / 127.0f * 1.5707963f) * 32767.0f);
-            }
-        }
-        u32 pan = (ch._50 >> 8) & 0x7F;
-        s32 gainL = sPanCos[pan], gainR = sPanCos[127 - pan];
-        s32 target = static_cast< s16 >(ch._56), current = static_cast< s16 >(ch._54);
-        ch._54 = ch._56;
-        start[BUF_FRONT_LEFT] = (current * gainL) >> 15, end[BUF_FRONT_LEFT] = (target * gainL) >> 15;
-        start[BUF_FRONT_RIGHT] = (current * gainR) >> 15, end[BUF_FRONT_RIGHT] = (target * gainR) >> 15;
-        // The reverb send, _52 (1.15, from the sound's fxmix): the same volumes times it, into the
-        // front reverb lines (Dolphin, Zelda.cpp, RenderVoice: reverb_volumes).
-        const s32 reverb = static_cast< s16 >(ch._52);
-        if (reverb != 0) {
-            start[BUF_REVERB_LEFT] = (start[BUF_FRONT_LEFT] * reverb) >> 15;
-            end[BUF_REVERB_LEFT] = (end[BUF_FRONT_LEFT] * reverb) >> 15;
-            start[BUF_REVERB_RIGHT] = (start[BUF_FRONT_RIGHT] * reverb) >> 15;
-            end[BUF_REVERB_RIGHT] = (end[BUF_FRONT_RIGHT] * reverb) >> 15;
-        }
-    }
-    for (int bus = 0; bus < 6 && ch._58 == 0; bus++) {
-        u16* mixer = &ch._10[0][0] + bus * 4;
-        u16 id = mixer[0];
-        s32 target = static_cast< s16 >(mixer[1]), current = static_cast< s16 >(mixer[2]);
-        mixer[2] = mixer[1];
-        const int buffer = bufferForId(id);
-        if (buffer >= 0) {
-            start[buffer] += current, end[buffer] += target;
-        } else if (buffer == kBufferNone && target != 0 && !(sReportedBuses & (1u << (bus + 8)))) {
-            sReportedBuses |= 1u << (bus + 8);
-            hostLog("dsp: bus %04X (mixer %d) not mixed yet\n", id, bus);
-        }
-    }
-    u32 step = static_cast< u32 >(ch.mPitch) << 4;
-    // The ramps advance by addition, in 16.8: the ARM11 has no divide instruction, and a division
-    // per sample of each voice was most of the mixing's cost at 268 MHz. Only the buffers the
-    // voice is heard in are mixed (most voices: the front two).
-    s32* out[BUF_COUNT];
-    s32 vol[BUF_COUNT], ramp[BUF_COUNT];
-    int outs = 0;
-    for (int b = 0; b < BUF_COUNT; b++) {
-        if (start[b] != 0 || end[b] != 0) {
-            out[outs] = buffers[b];
-            vol[outs] = start[b] << 8;
-            ramp[outs] = ((end[b] - start[b]) << 8) / samples;
-            outs++;
-        }
-    }
-    s32 s0 = v.s0, s1 = v.s1;
-    u32 frac = v.frac;
-    // A voice is added at volume / 0x10000, as the DSP program does (Dolphin, Zelda.h,
-    // AddBuffersWithVolumeRamp: ((vol >> 16) * src) >> 16): a volume of 0x8000 is half. Adding at
-    // volume / 0x8000 made every sound twice as loud as on the Wii; with the mixer level (x3.6
-    // below) loud sounds went past full scale and were clipped into a harsh buzz (a tester's
-    // video: the black Luma's "mmh" at the start of a talk, CIA 0.21.3).
-    for (int i = 0; i < samples; i++) {
-        s32 sample = s0 + (((s1 - s0) * static_cast< s32 >(frac >> 1)) >> 15);
-        for (int o = 0; o < outs; o++) {
-            out[o][i] += (sample * (vol[o] >> 8)) >> 16;
-            vol[o] += ramp[o];
-        }
-        frac += step;
-        while (frac >= 0x10000) {
-            frac -= 0x10000;
-            s0 = s1;
-            s1 = readSample(ch, v);
-        }
-        if (v.ended && s0 == 0 && s1 == 0) {
-            break;
-        }
-    }
-    v.s0 = static_cast< s16 >(s0);
-    v.s1 = static_cast< s16 >(s1);
-    v.frac = frac;
-    // The streams read the position between subframes only.
-    setCurrentAddress(ch, v);
-    if (v.ended) {
-        ch.mIsFinished = 1;
-    }
 }
 
 // ##############################################################################################
@@ -355,11 +94,11 @@ static void mixChannel(JASDsp::TChannel& ch, Voice& v, s32 (*buffers)[kSubframeS
 // # a ring of 64 subframes, 160 ms at 32 kHz, an 8-tap filter, 0x7000 into the front left for  #
 // # lines 0 and 2, into the front right for 1 and 3). As Dolphin's renderer does it (Zelda.cpp, #
 // # PrepareFrame, ApplyReverb, FinalizeFrame), each subframe:                                  #
-// #   before the voices  the line's subframe of 160 ms ago, filtered, is added to its front    #
+// #   before the sends   the line's subframe of 160 ms ago, filtered, is added to its front     #
 // #                      buffer and becomes the start of the line's input buffer               #
-// #   the voices         add their reverb sends on top (mixChannel)                            #
-// #   after the voices   the input buffer goes into the ring, for 160 ms later                  #
-// # So a sound with a reverb send repeats every 160 ms, softer each time: the echo the game's  #
+// #   the sends          the NW4C voices' echo sends are added on top (echoSends)              #
+// #   after the sends    the input buffer goes into the ring, for 160 ms later                  #
+// # So a sound with an echo send repeats every 160 ms, softer each time: the echo the game's   #
 // # sounds have on the Wii, missing on the 3DS until CIA 0.23.7.                               #
 // ##############################################################################################
 static const int kReverbLines = 4;
@@ -382,12 +121,12 @@ static void filterReverb(s16* samples, const JASDsp::FxBuf& line) {
     }
 }
 
-static void reverbBeforeVoices(s32 (*buffers)[kSubframeSamples]) {
-    if (JASDsp::FX_BUF == nullptr) {
+static void reverbBeforeSends(s32 (*buffers)[kSubframeSamples], const JASDsp::FxBuf* lines) {
+    if (lines == nullptr) {
         return;
     }
     for (int r = 0; r < kReverbLines; r++) {
-        const JASDsp::FxBuf& line = JASDsp::FX_BUF[r];
+        const JASDsp::FxBuf& line = lines[r];
         if (!reverbLineOn(line)) {
             continue;
         }
@@ -429,12 +168,12 @@ static void reverbBeforeVoices(s32 (*buffers)[kSubframeSamples]) {
     }
 }
 
-static void reverbAfterVoices(s32 (*buffers)[kSubframeSamples]) {
-    if (JASDsp::FX_BUF == nullptr) {
+static void reverbAfterSends(s32 (*buffers)[kSubframeSamples], const JASDsp::FxBuf* lines) {
+    if (lines == nullptr) {
         return;
     }
     for (int r = 0; r < kReverbLines; r++) {
-        const JASDsp::FxBuf& line = JASDsp::FX_BUF[r];
+        const JASDsp::FxBuf& line = lines[r];
         if (!reverbLineOn(line)) {
             continue;
         }
@@ -446,80 +185,236 @@ static void reverbAfterVoices(s32 (*buffers)[kSubframeSamples]) {
     }
 }
 
+// The NW4C voices' echo sends (host/nw4c/nw4c_echo.c), into the inputs of reverb lines 2 and 3,
+// where JAudio's auto mixer sent its own. The engine gives them in the units of these buffers
+// (nw4c_seq.c, voiceOutput), so they go in as they are. Between reverbBeforeSends and
+// reverbAfterSends.
+static void echoSends(s32 (*buffers)[kSubframeSamples], const JASDsp::FxBuf* lines) {
+    if (lines != nullptr) {
+        nw4cEchoMix(buffers[BUF_REVERB_LEFT], buffers[BUF_REVERB_RIGHT], kSubframeSamples, 32000, 1.0f);
+    }
+}
+
+// The level this mix gets on the way out (mixJob), for the sound played beside it (the NW4C
+// voices and streams): 0x3999 / 4096 = 3.6, the game's DSP level 0.9 x 4 (AudParams.cpp,
+// JASDsp::setDSPMixerLevel), lowered by the game when the audio resets (JASAudioReseter).
+static volatile u32 sOutputLevel = 0x3999;
+
+float rvlDspOutputLevel(void) {
+    return static_cast< f32 >(sOutputLevel) / 4096.0f;
+}
+
 // ##############################################################################################
 // # Frames and subframes                                                                       #
 // #                                                                                            #
-// # How a frame is mixed, subframe by subframe (explained below).                              #
+// # Like the DSP program, subframes are done one at a time: the first when the frame sync      #
+// # arrives, each next one once the game has updated the channels for it (the release halt of  #
+// # the last channel group, sent at the end of JASDSPChannel::updateAll), each followed by its  #
+// # "subframe done" mail. The game's sequences run on those mails (JASTrack.cpp, seqMain).      #
+// #                                                                                            #
+// # A subframe is one job: where its 80 samples go, the mixer level and a copy of the reverb   #
+// # lines' settings. The game needs its "subframe done" answer at once (when the answer waited  #
+// # for the mixing, the next request overwrote the one still being mixed and there was no      #
+// # sound), so jobs are queued for the other core, which mixes them in order. The game waits   #
+// # only before it reads a mixed buffer (rvlDSPWaitMixed). When the other core is more than     #
+// # 100 ms late, the game's core takes the mixing back for good.                               #
 // ##############################################################################################
-// The frame being mixed. Like the DSP program, subframes are mixed one at a time: the first when
-// the frame sync arrives, each next one once the game has updated the channels for it (the
-// release halt of the last channel group, sent at the end of JASDSPChannel::updateAll), each
-// followed by its "subframe done" mail. Streams rely on it: JASAramStream prepares its loop
-// jump when it is less than 400 samples away, which a whole 560-sample frame could skip (the
-// file select music then stopped at its loop point).
 static u32 sFrameLeft, sFrameRight, sFrameLevel, sFrameSubframes, sFrameNext;
 
-// CPU time of the mixing since the last "frames mixed" line.
-static unsigned long long sMixTicks;
+struct MixJob {
+    u32 left, right;  // where the mixed subframe goes
+    u32 frame;        // the left buffer of its frame, for rvlDSPWaitMixed
+    u32 level;
+    bool reverb;
+    JASDsp::FxBuf lines[kReverbLines];
+};
+static const u32 kJobs = 32;
+static MixJob sJobs[kJobs];
+static volatile u32 sJobsQueued, sJobsMixed;  // total since boot
+static void* sMixSemaphore;
+static bool sMixStartTried, sMixReady;
+static const char* sMixCoreName = "the game's core";
 
-namespace {
-    struct MixTimer {
-        MixTimer() : mStart(hostGetTick()) {}
-        ~MixTimer() { sMixTicks += hostGetTick() - mStart; }
-        unsigned long long mStart;
-    };
-};  // namespace
+// Who may mix right now. Once the game's core takes it, it keeps it.
+enum { MIX_FREE, MIX_WORKER, MIX_GAME };
+static volatile u32 sMixOwner = MIX_FREE;
 
-static void mixSubframe(u32 index) {
-    MixTimer timer;
-    const int samples = kSubframeSamples;
-    // Mixer level (DSP_MIXERLEVEL = 4096 * the DSP level, dspproc.cpp): 0x1000 is unity gain (the game
-    // sends about 0x3999; read as 0x4000 = 1 the output was four times too quiet). Dolphin applies it
-    // the same way (Zelda.cpp, FinalizeFrame, ApplyVolumeInPlace_4_12), after voices added at half
-    // their 1.15 volume (mixChannel).
-    u32 level = sFrameLevel;
+// CPU time of the mixing, and the game's waits for it, since the last log line.
+static unsigned long long sMixTicks, sWaitTicks, sLongestWait;
+static u32 sMixWaits;
 
+static bool claimMixing(u32 owner) {
+    return __sync_bool_compare_and_swap(&sMixOwner, MIX_FREE, owner);
+}
+
+static void mixJob(const MixJob& job) {
+    const unsigned long long start = hostGetTick();
     static s32 sBuffers[BUF_COUNT][kSubframeSamples];
-    for (int b = 0; b < BUF_COUNT; b++) {
-        for (int i = 0; i < samples; i++) {
-            sBuffers[b][i] = 0;
+    memset(sBuffers, 0, sizeof(sBuffers));
+    const JASDsp::FxBuf* lines = job.reverb ? job.lines : nullptr;
+    // The NW4C engine's sub-frame (host/nw4c): its sequences step, its voices take their mix
+    // and their echo sends, which are mixed just below. The game's core only passes the mix of
+    // its tracks and notes on (snd/JASTrack.cpp, seqMain).
+    hostVoiceSubframe();  // the DSP voices take this step's calls at its time (host/voice.c)
+    nw4cTick();
+    reverbBeforeSends(sBuffers, lines);
+    echoSends(sBuffers, lines);
+    // Mixer level (DSP_MIXERLEVEL = 4096 * the DSP level, dspproc.cpp): 0x1000 is unity gain.
+    // Dolphin applies it the same way (Zelda.cpp, FinalizeFrame, ApplyVolumeInPlace_4_12).
+    const s32* left = sBuffers[BUF_FRONT_LEFT];
+    const s32* right = sBuffers[BUF_FRONT_RIGHT];
+    s16* outL = reinterpret_cast< s16* >(job.left);
+    s16* outR = reinterpret_cast< s16* >(job.right);
+    for (int i = 0; i < kSubframeSamples; i++) {
+        outL[i] = clamp16(static_cast< s32 >((static_cast< s64 >(left[i]) * job.level) >> 12));
+        outR[i] = clamp16(static_cast< s32 >((static_cast< s64 >(right[i]) * job.level) >> 12));
+    }
+    reverbAfterSends(sBuffers, lines);
+    sMixTicks += hostGetTick() - start;
+}
+
+static void mixNextJob() {
+    __sync_synchronize();
+    mixJob(sJobs[sJobsMixed % kJobs]);
+    __sync_synchronize();
+    sJobsMixed = sJobsMixed + 1;
+}
+
+// No log from here: only the game's core writes it.
+static void mixWorker(void*) {
+    while (true) {
+        hostSemaphoreWait(sMixSemaphore);
+        while (sJobsMixed != sJobsQueued) {
+            if (!claimMixing(MIX_WORKER)) {
+                return;
+            }
+            mixNextJob();
+            __sync_synchronize();
+            sMixOwner = MIX_FREE;
         }
     }
-    s32* const sLeft = sBuffers[BUF_FRONT_LEFT];
-    s32* const sRight = sBuffers[BUF_FRONT_RIGHT];
-    reverbBeforeVoices(sBuffers);
-    int active = 0;
-    if (JASDsp::CH_BUF != nullptr && sVaramBase != 0) {
-        for (int c = 0; c < kChannels; c++) {
-            JASDsp::TChannel& ch = JASDsp::CH_BUF[c];
-            if (ch.mIsActive != 0 && ch.mIsFinished == 0) {
-                active++;
-                mixChannel(ch, sVoices[c], sBuffers, samples);
+}
+
+static bool mixOnOtherCore() {
+    if (!sMixStartTried) {
+        sMixStartTried = true;
+        if (hostDebugMixCore()) {
+            sMixSemaphore = hostSemaphoreCreate();
+            if (hostLowMemory()) {
+                sMixReady = hostCore1ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
+            } else {
+                sMixReady = hostCore2ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
+            }
+            if (sMixReady) {
+                sMixCoreName = hostLowMemory() ? "core 1" : "core 2";
             }
         }
+        hostLog("dsp: mixing on %s\n", sMixCoreName);
     }
+    return sMixReady;
+}
 
-    // About every 5 seconds: frames mixed and the most channels playing at once.
-    static u32 sFrames, sMostActive;
-    if (active > static_cast< int >(sMostActive)) {
-        sMostActive = active;
+static void takeOverMixing() {
+    if (!sMixReady) {
+        return;
     }
-    if (index == 0 && ++sFrames % 300 == 1) {
-        hostLog("dsp: %lu ms of mixing\n", static_cast< unsigned long >(sMixTicks * 1000 / hostGetTickFrequency()));
-        sMixTicks = 0;
-        hostLog("dsp: %lu frames mixed, up to %lu channels, %lu subframes, level %04lX\n", static_cast< unsigned long >(sFrames),
-                static_cast< unsigned long >(sMostActive), static_cast< unsigned long >(sFrameSubframes),
-                static_cast< unsigned long >(level));
-        sMostActive = 0;
+    // The other core finishes its job first: both would use the same reverb lines.
+    while (!claimMixing(MIX_GAME)) {
+        hostSleepMicroseconds(200);
     }
+    __sync_synchronize();
+    sMixReady = false;
+    hostLog("dsp: %s not answering (%lu of %lu subframes mixed), mixing on the game's core\n", sMixCoreName,
+            static_cast< unsigned long >(sJobsMixed), static_cast< unsigned long >(sJobsQueued));
+    while (sJobsMixed != sJobsQueued) {
+        mixNextJob();
+    }
+}
 
-    s16* outL = reinterpret_cast< s16* >(sFrameLeft) + index * kSubframeSamples;
-    s16* outR = reinterpret_cast< s16* >(sFrameRight) + index * kSubframeSamples;
-    for (int i = 0; i < samples; i++) {
-        outL[i] = clamp16(static_cast< s32 >((static_cast< s64 >(sLeft[i]) * level) >> 12));
-        outR[i] = clamp16(static_cast< s32 >((static_cast< s64 >(sRight[i]) * level) >> 12));
+// Waits until that many jobs are mixed; false when the game's core had to take over.
+static bool waitForJobs(u32 jobs) {
+    if (static_cast< s32 >(jobs - sJobsMixed) <= 0) {
+        __sync_synchronize();
+        return true;
     }
-    reverbAfterVoices(sBuffers);
+    sMixWaits++;
+    const unsigned long long start = hostGetTick();
+    while (static_cast< s32 >(jobs - sJobsMixed) > 0) {
+        if (hostGetTick() - start > hostGetTickFrequency() / 10) {
+            takeOverMixing();
+            return false;
+        }
+        hostSleepMicroseconds(200);
+    }
+    __sync_synchronize();
+    const unsigned long long waited = hostGetTick() - start;
+    sWaitTicks += waited;
+    if (waited > sLongestWait) {
+        sLongestWait = waited;
+    }
+    return true;
+}
+
+// About every 5 seconds: mixing time and waits.
+static void logMixing(u32 index) {
+    static u32 sFrames;
+    if (index != 0 || ++sFrames % 300 != 1) {
+        return;
+    }
+    const unsigned long long ms = hostGetTickFrequency() / 1000;
+    hostLog("dsp: %lu ms of echo mixing on %s, %lu waits for it, %lu ms (longest %lu)\n", static_cast< unsigned long >(sMixTicks / ms),
+            sMixCoreName, static_cast< unsigned long >(sMixWaits), static_cast< unsigned long >(sWaitTicks / ms),
+            static_cast< unsigned long >(sLongestWait / ms));
+    hostLog("dsp: %lu frames, %lu subframes, level %04lX\n", static_cast< unsigned long >(sFrames),
+            static_cast< unsigned long >(sFrameSubframes), static_cast< unsigned long >(sFrameLevel));
+    sMixTicks = sWaitTicks = sLongestWait = 0;
+    sMixWaits = 0;
+}
+
+// Queued for the other core, or mixed here when there is none.
+static void requestSubframe(u32 index) {
+    MixJob job;
+    job.left = sFrameLeft + index * kSubframeSamples * sizeof(s16);
+    job.right = sFrameRight + index * kSubframeSamples * sizeof(s16);
+    job.frame = sFrameLeft;
+    job.level = sFrameLevel;
+    job.reverb = JASDsp::FX_BUF != nullptr;
+    if (job.reverb) {
+        memcpy(job.lines, JASDsp::FX_BUF, sizeof(job.lines));
+    }
+    logMixing(index);
+
+    if (mixOnOtherCore()) {
+        while (sJobsQueued - sJobsMixed >= kJobs && waitForJobs(sJobsMixed + 1)) {
+        }
+    }
+    if (sMixReady) {
+        sJobs[sJobsQueued % kJobs] = job;
+        __sync_synchronize();
+        sJobsQueued = sJobsQueued + 1;
+        hostSemaphoreSignal(sMixSemaphore);
+    } else {
+        mixJob(job);
+    }
+}
+
+extern "C" void rvlDSPWaitMixed(const void* pLeft) {
+    if (!sMixReady) {
+        return;
+    }
+    const u32 frame = reinterpret_cast< u32 >(pLeft);
+    u32 last = sJobsMixed;
+    for (u32 j = last; j != sJobsQueued; j++) {
+        if (sJobs[j % kJobs].frame == frame) {
+            last = j + 1;
+        }
+    }
+    waitForJobs(last);
+}
+
+// Called by ARStartDMA (aralt.c) before ARAM is overwritten: the mixer read waves from there.
+// It reads nothing from ARAM now, so there is nothing to wait for.
+extern "C" void rvlDSPWaitQueue(void) {
 }
 
 // ##############################################################################################
@@ -548,92 +443,13 @@ static void reply(u32 mail) {
     }
 }
 
-// ##############################################################################################
-// # Mixing on the second core (Old 3DS only)                                                   #
-// #                                                                                            #
-// # With the 96 MB of an Old 3DS the mixing runs on the second core, and a watchdog takes it   #
-// # back to the first when that core does not answer. On a New 3DS the mixing runs on the      #
-// # game's core, in DSPSendMailToDSP: a third-core version was tried in CIAs 0.20.9-0.21.2 and #
-// # dropped, since the sound broke up whenever the game was busy.                              #
-// ##############################################################################################
-// With the 96 MB of an Old 3DS the mixing, 18% of the CPU in Gateway Galaxy (CIA 0.16.4), runs on
-// the second core, as it runs on the Wii's DSP: the game hears "subframe done" by interrupt once
-// it is over, and JASAudioThread touches the channels only after that.
-static void* sMixSemaphore;
-static volatile u32 sMixIndex;
-static bool sMixReady, sMixBusy;
-static unsigned long long sMixStartTick;
-// Where the second core is: 0 not started, 1 waiting, 2 mixing, 3 mixed. CIA 0.16.8 stayed silent
-// with no subframe ever mixed: rvlDSPWatchdog gives the work back to the first core.
-static volatile u32 sMixStage;
-static volatile bool sMixAbandoned;
-
-static void mixWorker(void*) {
-    sMixStage = 1;
-    while (true) {
-        hostSemaphoreWait(sMixSemaphore);
-        if (sMixAbandoned) {
-            return;
-        }
-        sMixStage = 2;
-        mixSubframe(sMixIndex);
-        sMixStage = 3;
-        if (sMixAbandoned) {
-            return;
-        }
-        hostInterruptRaise(HOST_IRQ_DSP);
-    }
-}
-
-static bool mixOnSecondCore() {
-    static bool sTried;
-    if (!sTried) {
-        sTried = true;
-        if (hostLowMemory()) {
-            sMixSemaphore = hostSemaphoreCreate();
-            sMixReady = hostCore1ThreadCreate(mixWorker, nullptr, 0x8000) != 0;
-            hostLog("dsp: mixing on the %s core\n", sMixReady ? "second" : "first");
-        }
-    }
-    return sMixReady;
-}
-
-static void startMix(u32 index) {
-    sMixIndex = index;
-    sMixBusy = true;
-    sMixStartTick = hostGetTick();
-    hostSemaphoreSignal(sMixSemaphore);
-}
-
-void rvlDSPInterrupt() {
-    if (!sMixBusy) {
-        return;
-    }
-    sMixBusy = false;
-    reply(0xF355FF00);
-}
-
-// With every audio interrupt: a subframe the second core has not finished in 200 ms is mixed here,
-// and so is all the rest.
-void rvlDSPWatchdog() {
-    if (!sMixBusy || hostGetTick() - sMixStartTick < hostGetTickFrequency() / 5) {
-        return;
-    }
-    hostLog("dsp: second core not answering (stage %lu), mixing on the first core\n", static_cast< unsigned long >(sMixStage));
-    sMixAbandoned = true;
-    sMixReady = false;
-    sMixBusy = false;
-    mixSubframe(sMixIndex);
-    reply(0xF355FF00);
-}
-
 extern "C" {
 
 // ##############################################################################################
 // # The DSP functions                                                                          #
 // #                                                                                            #
 // # Booting the task, the two mailboxes, and the commands: each complete command is answered,  #
-// # and a frame sync starts mixing its first subframe.                                         #
+// # and a frame sync starts its first subframe.                                                #
 // ##############################################################################################
 void DSPInit(void) {
 }
@@ -661,6 +477,8 @@ u32 DSPCheckMailToDSP(void) {
 }
 
 void DSPSendMailToDSP(u32 mail) {
+    // Profile timing (SysTimer3DS.hpp, type 75).
+    SysTimer3DS timer3DS(75);
     if (sExpectCount) {
         sMailsLeft = mail == 0 ? 1 : mail;
         sExpectCount = false;
@@ -688,6 +506,7 @@ void DSPSendMailToDSP(u32 mail) {
         bool mixed = false;
         if (opcode == 0x82 && sMailCount >= 3) {
             sFrameLevel = sMails[0] & 0xFFFF;
+            sOutputLevel = sFrameLevel;
             sFrameSubframes = (sMails[0] >> 16) & 0xFF;
             if (sFrameSubframes * kSubframeSamples > kMaxSamples) {
                 sFrameSubframes = kMaxSamples / kSubframeSamples;
@@ -696,30 +515,18 @@ void DSPSendMailToDSP(u32 mail) {
             sFrameRight = sMails[2];
             sFrameNext = 0;
             if (sFrameSubframes != 0) {
-                if (mixOnSecondCore()) {
-                    startMix(sFrameNext++);
-                } else {
-                    mixSubframe(sFrameNext++);
-                    mixed = true;
-                }
+                requestSubframe(sFrameNext++);
+                mixed = true;
             }
-        }
-        if (opcode == 0x8E && sMailCount >= 2) {
-            sVaramBase = sMails[1];
-            hostLog("dsp: ARAM at %08lX\n", static_cast< unsigned long >(sVaramBase));
         }
 
         if (opcode < 0x80) {
             // Release halt (DSPReleaseHalt2: group, active channel map): sent after each group of
             // 16 channels is updated; no reply is expected. After the last group (3) the next
-            // subframe is mixed with the updated channels.
+            // subframe is done.
             if ((sCommand >> 16) == 3 && sFrameNext < sFrameSubframes) {
-                if (mixOnSecondCore()) {
-                    startMix(sFrameNext++);
-                } else {
-                    mixSubframe(sFrameNext++);
-                    reply(0xF355FF00);
-                }
+                requestSubframe(sFrameNext++);
+                reply(0xF355FF00);
             }
         } else if (frameSync) {
             // One "subframe done" per subframe: JASAudioThread counts them down (updateDSP after

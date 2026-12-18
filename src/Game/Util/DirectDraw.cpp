@@ -753,8 +753,32 @@ namespace TDDraw {
         // Static: about 22 KB, too much for the drawing thread's stack. Drawing is single-threaded.
         static HostGfxVertex sVertices[kStageIndexedVertices];
         std::memset(sVertices, 0, vertexCount * sizeof(HostGfxVertex));
+        // The view and projection matrices made one, once per draw: each vertex then costs one
+        // matrix product instead of two (the warp pods' paths, up to 240 vertices each; CIA 0.24.13).
+        // The same values as transformToClip's, w included.
+        f32 clip[4][4];
+        for (u32 r = 0; r < 4; r++) {
+            for (u32 c = 0; c < 4; c++) {
+                clip[r][c] = sDirectProjection[r][0] * mViewMtx[0][c] + sDirectProjection[r][1] * mViewMtx[1][c] +
+                             sDirectProjection[r][2] * mViewMtx[2][c] + (c == 3 ? sDirectProjection[r][3] : 0.0f);
+            }
+        }
+        const bool noW = sDirectProjection[3][0] == 0.0f && sDirectProjection[3][1] == 0.0f && sDirectProjection[3][2] == 0.0f &&
+                         sDirectProjection[3][3] == 0.0f;
         for (u32 i = 0; i < vertexCount; i++) {
-            transformToClip(positions[i], sVertices[i], color);
+            const f32 x = positions[i].x, y = positions[i].y, z = positions[i].z;
+            HostGfxVertex& v = sVertices[i];
+            v.x = clip[0][0] * x + clip[0][1] * y + clip[0][2] * z + clip[0][3];
+            v.y = clip[1][0] * x + clip[1][1] * y + clip[1][2] * z + clip[1][3];
+            v.z = clip[2][0] * x + clip[2][1] * y + clip[2][2] * z + clip[2][3];
+            v.w = clip[3][0] * x + clip[3][1] * y + clip[3][2] * z + clip[3][3];
+            if (v.w == 0.0f && noW) {
+                v.w = 1.0f;
+            }
+            v.rgba[0] = static_cast< u8 >(color >> 24);
+            v.rgba[1] = static_cast< u8 >(color >> 16);
+            v.rgba[2] = static_cast< u8 >(color >> 8);
+            v.rgba[3] = static_cast< u8 >(color);
             if (texture != nullptr && texcoords != nullptr) {
                 rvl3DSMapJUTTextureCoord(texture, texcoords[i].x, texcoords[i].y, sVertices[i].s0, sVertices[i].t0);
             }

@@ -22,6 +22,14 @@
 #include <JSystem/JUtility/JUTTexture.hpp>
 #include <cstdio>
 
+#ifdef __3DS__
+// The periodic log's object timer (platform/3ds/gx/native_submit.cpp): the paths' shape and draw
+// as their own lines, under the warp pod manager's draw.
+extern "C" bool rvlGXObjectProfileOn(void);
+extern "C" unsigned long long rvlGXObjectMark(void);
+extern "C" void rvlGXObjectEnd(const char* pName, unsigned long long start);
+#endif
+
 void WarpPod_FORCE_MATCH_SDATA2() {
     (void)1.0f;
     (void)0.0f;
@@ -548,6 +556,8 @@ void WarpPod::drawCylinder(u32) const {
     if (val2 < 2) {
         return;
     }
+    const bool timed = rvlGXObjectProfileOn();
+    const unsigned long long shapeStart = timed ? rvlGXObjectMark() : 0;
 
     // The whole path off screen: nothing to draw (the Wii sends it anyway; here every vertex costs
     // a CPU transform).
@@ -645,8 +655,15 @@ void WarpPod::drawCylinder(u32) const {
         last = _C4[i];
     }
 
+    if (timed) {
+        rvlGXObjectEnd("(warp pod path shape)", shapeStart);
+    }
     if (indexCount != 0) {
+        const unsigned long long drawStart = timed ? rvlGXObjectMark() : 0;
         TDDraw::drawStageIndexed(positions, texcoords, sections * 4, indices, indexCount, _D4, tint, &stage, 1);
+        if (timed) {
+            rvlGXObjectEnd("(warp pod path draw)", drawStart);
+        }
     }
     TDDraw::closeDirect();
 #else

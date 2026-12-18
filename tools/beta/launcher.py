@@ -44,7 +44,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-LAUNCHER_VERSION = 2
+LAUNCHER_VERSION = 3
 REPOSITORY = "Im-Monee/galaxyctr-beta"
 API = f"https://api.github.com/repos/{REPOSITORY}"
 FOLDER_NAME = "GalaxyCTR-Builder-files"

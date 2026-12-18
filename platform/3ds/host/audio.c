@@ -93,30 +93,68 @@ static void checkHeadphones(void) {
     }
 }
 
-static float highPass(int channel, float x) {
-    float* h = sHistory[channel];
-    float y = sB0 * x + sB1 * h[0] + sB2 * h[1] - sA1 * h[2] - sA2 * h[3];
-    h[1] = h[0], h[0] = x, h[3] = h[2], h[2] = y;
-    return y;
-}
+// ##############################################################################################
+// # One buffer through the speaker chain                                                       #
+// #                                                                                            #
+// # speakerBlock swaps the Wii's right-left frames to left-right, filters, amplifies and       #
+// # limits them, and keeps the loudest input and output samples for the log. The build uses    #
+// # -fno-strict-aliasing, so a version that kept the filter state in the globals reloaded and  #
+// # stored it at every sample (about 0.3 ms a loop in the Observatory, CIA 0.25.1 log). Here   #
+// # the state lives in locals for the whole buffer: the same operations in the same order, so  #
+// # the output is the same bit for bit.                                                        #
+// #   - No clamp to 16 bits: after the limiter |l * gain| <= loud * gain <= kLimit (30000).    #
+// #   - The gain only rises between limits (release with gain <= 1), so its lowest value       #
+// #     since the last log is checked at the first frame of a buffer and after each limit.     #
+// ##############################################################################################
+static void speakerBlock(s16* out, const s16* in, unsigned long frames) {
+    const float b0 = sB0, b1 = sB1, b2 = sB2, a1 = sA1, a2 = sA2, release = sRelease;
+    float lx1 = sHistory[0][0], lx2 = sHistory[0][1], ly1 = sHistory[0][2], ly2 = sHistory[0][3];
+    float rx1 = sHistory[1][0], rx2 = sHistory[1][1], ry1 = sHistory[1][2], ry2 = sHistory[1][3];
+    float gain = sLimiterGain, lowest = sLowestGain;
+    unsigned long inPeak = sInPeak, peak = sPeak;
+    for (unsigned long i = 0; i < frames; i++) {
+        s16 right = in[i * 2], left = in[i * 2 + 1];
+        unsigned long inL = left < 0 ? -left : left, inR = right < 0 ? -right : right;
+        if (inL > inPeak) {
+            inPeak = inL;
+        }
+        if (inR > inPeak) {
+            inPeak = inR;
+        }
 
-static s16 toSample(float v) {
-    return (s16)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
-}
+        float xl = (float)left, xr = (float)right;
+        float yl = b0 * xl + b1 * lx1 + b2 * lx2 - a1 * ly1 - a2 * ly2;
+        float yr = b0 * xr + b1 * rx1 + b2 * rx2 - a1 * ry1 - a2 * ry2;
+        lx2 = lx1, lx1 = xl, ly2 = ly1, ly1 = yl;
+        rx2 = rx1, rx1 = xr, ry2 = ry1, ry1 = yr;
+        float l = yl * kSpeakerGain, r = yr * kSpeakerGain;
 
-// One stereo frame for the speakers, in place.
-static void speakerFrame(s16* left, s16* right) {
-    float l = highPass(0, (float)*left) * kSpeakerGain, r = highPass(1, (float)*right) * kSpeakerGain;
-    float loud = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
-    sLimiterGain += (1.0f - sLimiterGain) * sRelease;
-    if (loud * sLimiterGain > kLimit) {
-        sLimiterGain = kLimit / loud;
+        float loud = fabsf(l) > fabsf(r) ? fabsf(l) : fabsf(r);
+        gain += (1.0f - gain) * release;
+        if (loud * gain > kLimit) {
+            gain = kLimit / loud;
+            if (gain < lowest) {
+                lowest = gain;
+            }
+        } else if (i == 0 && gain < lowest) {
+            lowest = gain;
+        }
+
+        s16 outL = (s16)(int)(l * gain), outR = (s16)(int)(r * gain);
+        out[i * 2] = outL;
+        out[i * 2 + 1] = outR;
+        unsigned long pl = outL < 0 ? -outL : outL, pr = outR < 0 ? -outR : outR;
+        if (pl > peak) {
+            peak = pl;
+        }
+        if (pr > peak) {
+            peak = pr;
+        }
     }
-    if (sLimiterGain < sLowestGain) {
-        sLowestGain = sLimiterGain;
-    }
-    *left = toSample(l * sLimiterGain);
-    *right = toSample(r * sLimiterGain);
+    sHistory[0][0] = lx1, sHistory[0][1] = lx2, sHistory[0][2] = ly1, sHistory[0][3] = ly2;
+    sHistory[1][0] = rx1, sHistory[1][1] = rx2, sHistory[1][2] = ry1, sHistory[1][3] = ry2;
+    sLimiterGain = gain, sLowestGain = lowest;
+    sInPeak = inPeak, sPeak = peak;
 }
 
 // ##############################################################################################
@@ -132,6 +170,8 @@ static bool slotFree(int i) {
 
 static void frameCallback(void* data) {
     (void)data;
+    hostStreamFrame();  // the NW4C music channels (stream.c)
+    hostVoiceFrame();   // the NW4C DSP voices' queued calls (voice.c)
     for (int i = 0; i < SLOTS; i++) {
         if (slotFree(i)) {
             hostInterruptRaise(HOST_IRQ_AUDIO);
@@ -149,6 +189,10 @@ static void frameCallback(void* data) {
 // ##############################################################################################
 int hostAudioActive(void) {
     return sReady ? 1 : 0;
+}
+
+float hostAudioOutputGain(void) {
+    return sSpeakers ? kSpeakerGain : 1.0f;
 }
 
 int hostAudioStart(unsigned long rate) {
@@ -169,7 +213,13 @@ int hostAudioStart(unsigned long rate) {
             sSlots[i].data_vaddr = sSlotData[i];
             sSlots[i].status = NDSP_WBUF_FREE;
         }
-        ndspSetOutputMode(NDSP_OUTPUT_STEREO);
+        // The console's sound setting, as 3DS games follow it: surround is the DSP's virtual
+        // surround for the speakers and headphones (system.c, hostGetSoundMode).
+        static const ndspOutputMode kModes[] = {NDSP_OUTPUT_MONO, NDSP_OUTPUT_STEREO, NDSP_OUTPUT_SURROUND};
+        static const char* const kNames[] = {"mono", "stereo", "surround"};
+        int mode = hostGetSoundMode();
+        ndspSetOutputMode(kModes[mode]);
+        hostLog("audio: console sound setting %s\n", kNames[mode]);
         ndspSetCallback(frameCallback, NULL);
         sReady = true;
     }
@@ -211,9 +261,9 @@ void hostAudioShutdown(void) {
 // #                                                                                            #
 // # A buffer of the game into the first free slot: its samples swapped from the Wii's          #
 // # right-left order to ndsp's left-right, the cache flushed so the DSP reads them, then       #
-// # queued. On the speakers each frame goes through speakerFrame first. The loudest sample of  #
+// # queued. On the speakers the buffer goes through speakerBlock first. The loudest sample of  #
 // # the last few seconds goes to the log, as the game mixed it (peak: 32767 or 32768 means the #
-// # mix was clipped) and as played (played peak), with the limiter's lowest gain.             #
+// # mix was clipped) and as played (played peak), with the limiter's lowest gain.              #
 // ##############################################################################################
 int hostAudioSlotFree(void) {
     if (!sReady) {
@@ -247,27 +297,25 @@ void hostAudioQueue(const short* pSamples, unsigned long frames) {
         checkHeadphones();
     }
     s16* out = sSlotData[slot];
-    for (unsigned long i = 0; i < frames; i++) {
-        s16 right = pSamples[i * 2], left = pSamples[i * 2 + 1];
-        unsigned long inL = left < 0 ? -left : left, inR = right < 0 ? -right : right;
-        if (inL > sInPeak) {
-            sInPeak = inL;
+    if (sSpeakers) {
+        speakerBlock(out, pSamples, frames);
+    } else {
+        unsigned long peak = sPeak, inPeak = sInPeak;
+        for (unsigned long i = 0; i < frames; i++) {
+            s16 right = pSamples[i * 2], left = pSamples[i * 2 + 1];
+            out[i * 2] = left;
+            out[i * 2 + 1] = right;
+            unsigned long l = left < 0 ? -left : left, r = right < 0 ? -right : right;
+            if (l > peak) {
+                peak = l;
+            }
+            if (r > peak) {
+                peak = r;
+            }
         }
-        if (inR > sInPeak) {
-            sInPeak = inR;
-        }
-        if (sSpeakers) {
-            speakerFrame(&left, &right);
-        }
-        out[i * 2] = left;
-        out[i * 2 + 1] = right;
-        unsigned long l = left < 0 ? -left : left, r = right < 0 ? -right : right;
-        if (l > sPeak) {
-            sPeak = l;
-        }
-        if (r > sPeak) {
-            sPeak = r;
-        }
+        // With headphones the samples play untouched: the game's peak is the played one.
+        sPeak = peak;
+        sInPeak = inPeak > peak ? inPeak : peak;
     }
     DSP_FlushDataCache(out, frames * 4);
     sSlots[slot].nsamples = frames;

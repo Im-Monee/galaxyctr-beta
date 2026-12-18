@@ -364,6 +364,10 @@ namespace {
 
 AreaObjContainer::AreaObjContainer(const char* pName) : NameObj(pName) {
     mNumManagers = 0;
+    // 3DS: all remembered getManager answers start empty.
+#ifdef __3DS__
+    memset(mManagerCache3DS, 0, sizeof(mManagerCache3DS));
+#endif
 }
 
 void AreaObjContainer::init(const JMapInfoIter& rIter) {
@@ -378,7 +382,27 @@ void AreaObjContainer::init(const JMapInfoIter& rIter) {
 }
 
 AreaObjMgr* AreaObjContainer::getManager(const char* pName) const {
+    // 3DS: answer from the remembered slot of this name pointer when the saved name equals the
+    // asked one (the answer depends only on the name text). Otherwise scan as on the Wii and
+    // remember the manager found. A name of 32 bytes or more, or a failed scan, is not remembered.
+#ifdef __3DS__
+    ManagerCache3DS& rSlot = mManagerCache3DS[(reinterpret_cast< uintptr_t >(pName) >> 2) & 15];
+    if (rSlot.mName == pName && strcmp(rSlot.mCopy, pName) == 0) {
+        return rSlot.mManager;
+    }
+
+    AreaObjMgr* const* pEnd = mManagerArray + mNumManagers;
+    AreaObjMgr* const* pFound = std::find_if(mManagerArray, pEnd, std::binder2nd< IsManagerName, const char* >(IsManagerName(), pName));
+    size_t nameLen = strlen(pName);
+    if (pFound != pEnd && nameLen < sizeof(rSlot.mCopy)) {
+        memcpy(rSlot.mCopy, pName, nameLen + 1);
+        rSlot.mManager = *pFound;
+        rSlot.mName = pName;
+    }
+    return *pFound;
+#else
     return *std::find_if(mManagerArray, mManagerArray + mNumManagers, std::binder2nd< IsManagerName, const char* >(IsManagerName(), pName));
+#endif
 }
 
 AreaObj* AreaObjContainer::getAreaObj(const char* pName, const TVec3f& rVec) const {

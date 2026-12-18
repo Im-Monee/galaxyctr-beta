@@ -570,12 +570,48 @@ namespace {
             u32 dummy = 0;
 
             u32 msg;
+            // #################################################################################
+            // # 3DS: a late game catches up                                                   #
+            // #                                                                               #
+            // # JUTVideo's retrace queue holds one message, so after a slow loop only one     #
+            // # loop starts at once and every later one waits for a retrace, even while       #
+            // # the game is still behind. The Observatory's undrawn loops (about 10 ms        #
+            // # each, one drawn loop in four) each lost 4-5 ms that way: the game ran at      #
+            // # 80% of its speed (CIA 0.24.9, 4 loops in 5 retraces). Here the retrace        #
+            // # count is read from VIGetRetraceCount: a loop on time waits as on the Wii,     #
+            // # a late one starts at once and the next loop is due one retrace later, at      #
+            // # most kMaxLateRetraces behind (after a load the game does not fast-forward).   #
+            // # A late loop does not sleep, as on the Wii, where the waiting message made the #
+            // # late loop's receive return at once. (CIA 0.24.10 slept 0.25 ms there through  #
+            // # an alarm and hung at boot, inside an interrupt handler.)                      #
+            // #################################################################################
+#ifdef __3DS__
+            const s32 kMaxLateRetraces = 4;
+            OSMessageQueue* queue = JUTVideo::getManager()->getMessageQueue();
+            while (OSReceiveMessage(queue, (OSMessage*)&msg, OS_MESSAGE_NOBLOCK)) {
+            }
+            u32 now = VIGetRetraceCount();
+            if ((s32)(now - nextCount) < 0) {
+                do {
+                    if (!OSReceiveMessage(queue, (OSMessage*)&msg, OS_MESSAGE_BLOCK)) {
+                        msg = dummy;
+                    }
+                } while ((s32)(msg - nextCount) < 0);
+                nextCount = msg + count;
+            } else {
+                nextCount += count;
+                if ((s32)(now - nextCount) > kMaxLateRetraces) {
+                    nextCount = now - kMaxLateRetraces;
+                }
+            }
+#else
             do {
                 if (!OSReceiveMessage(JUTVideo::getManager()->getMessageQueue(), (OSMessage*)&msg, OS_MESSAGE_BLOCK)) {
                     msg = dummy;
                 }
             } while ((s32)(msg - nextCount) < 0);
             nextCount = msg + count;
+#endif
         }
     }
 

@@ -28,8 +28,11 @@ u8 SCGetAspectRatio(void) {
     return SC_ASPECT_RATIO_16x9;
 }
 
+// Mono on a console set to mono, so the game mixes for one channel (AudSystem::updateOutputMode).
+// Surround stays the Wii's stereo: the Wii's surround is Dolby Pro Logic II matrixed for a TV
+// receiver, while the 3DS's own surround is the DSP's virtual surround (host/audio.c).
 u8 SCGetSoundMode(void) {
-    return SC_SOUND_MODE_STEREO;
+    return hostGetSoundMode() == HOST_SOUND_MONO ? SC_SOUND_MODE_MONO : SC_SOUND_MODE_STEREO;
 }
 
 u8 SCGetProgressiveMode(void) {

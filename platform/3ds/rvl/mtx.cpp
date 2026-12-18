@@ -39,18 +39,28 @@ void PSMTXCopy(const Mtx src, Mtx dst) {
     }
 }
 
-// ab = a * b, treating both as 4x4 matrices with an implicit last row of (0, 0, 0, 1).
+// ##############################################################################################
+// # PSMTXConcat without a temporary matrix                                                     #
+// #                                                                                            #
+// # ab = a * b, treating both as 4x4 matrices with an implicit last row of (0, 0, 0, 1). The   #
+// # animations and the draw call it thousands of times a frame (J3DPSMtxArrayConcat, the       #
+// # native.cpp packet matrices). Until CIA 0.24.14 it wrote a temporary matrix and copied it   #
+// # to ab; now all of b sits in registers and each row of a is read before the same row of ab  #
+// # is written, so ab may still be a or b. The sums are the same, in the same order: identical #
+// # results.                                                                                   #
+// ##############################################################################################
 void PSMTXConcat(const Mtx a, const Mtx b, Mtx ab) {
-    Mtx tmp;
+    const f32 b00 = b[0][0], b01 = b[0][1], b02 = b[0][2], b03 = b[0][3];
+    const f32 b10 = b[1][0], b11 = b[1][1], b12 = b[1][2], b13 = b[1][3];
+    const f32 b20 = b[2][0], b21 = b[2][1], b22 = b[2][2], b23 = b[2][3];
 
     for (int i = 0; i < 3; i++) {
-        tmp[i][0] = a[i][0] * b[0][0] + a[i][1] * b[1][0] + a[i][2] * b[2][0];
-        tmp[i][1] = a[i][0] * b[0][1] + a[i][1] * b[1][1] + a[i][2] * b[2][1];
-        tmp[i][2] = a[i][0] * b[0][2] + a[i][1] * b[1][2] + a[i][2] * b[2][2];
-        tmp[i][3] = a[i][0] * b[0][3] + a[i][1] * b[1][3] + a[i][2] * b[2][3] + a[i][3];
+        const f32 a0 = a[i][0], a1 = a[i][1], a2 = a[i][2], a3 = a[i][3];
+        ab[i][0] = a0 * b00 + a1 * b10 + a2 * b20;
+        ab[i][1] = a0 * b01 + a1 * b11 + a2 * b21;
+        ab[i][2] = a0 * b02 + a1 * b12 + a2 * b22;
+        ab[i][3] = a0 * b03 + a1 * b13 + a2 * b23 + a3;
     }
-
-    PSMTXCopy(tmp, ab);
 }
 
 u32 PSMTXInverse(const Mtx src, Mtx inv) {

@@ -159,7 +159,10 @@ static void logFlushThread(void* arg) {
 // faults (Luma crash dump after START+SELECT in CIA 0.11.15). Game threads are all blocked.
 static void stopHostThreads(void) {
     hostInterruptShutdown();
+    hostStreamShutdown();  // before ndsp stops (stream.c)
+    hostNw4cShutdown();    // the NW4C loader thread (nw4c_io.c)
     hostAudioShutdown();
+    hostGfxStopWorker();
     if (sLogThread != NULL) {
         sLogThreadRunning = false;
         threadJoin(sLogThread, U64_MAX);

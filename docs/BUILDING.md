@@ -24,9 +24,12 @@ The game files are not part of the build. The builder converts them from the use
 | [`platform/3ds/host/`](../platform/3ds/host/) | the host world: startup (`main.c`), graphics state (`gfx.c`), CPU clipping (`clip.c`), audio, movies, files, threads, the diagnostics log (`debug.c`) |
 | [`platform/3ds/gx/`](../platform/3ds/gx/) | the native renderer: models, draw submission, clipping, particles, layouts |
 | [`platform/3ds/rvl/`](../platform/3ds/rvl/) | the Wii SDK replacements |
+| [`platform/3ds/host/nw4c/`](../platform/3ds/host/nw4c/) | the NW4C sound engine: the sound archive, banks, waves and sequences, with no 3DS calls |
+| [`platform/3ds/snd/`](../platform/3ds/snd/) | the game's sound code (JAudio2) joined to the NW4C engine, in place of some of its files |
 | [`platform/3ds/include/`](../platform/3ds/include/) | headers shared by the game and the renderer |
 | [`tools/3ds/configure.py`](../tools/3ds/configure.py) | the build configuration (writes `build/3ds/build.ninja`) |
 | [`tools/3ds/convert_smg_files.py`](../tools/3ds/convert_smg_files.py) | the PC converter of the game files |
+| [`tools/3ds/nw4c_audio.py`](../tools/3ds/nw4c_audio.py) | the converter of the game's sounds into the NW4C formats, with pysar-core |
 | [`tools/3ds/builder/`](../tools/3ds/builder/), [`tools/3ds/native/`](../tools/3ds/native/) | the converter's format modules and the material compiler |
 | [`tools/beta/`](../tools/beta/) | the builder, its launcher and its packer |
 | [`docs/`](README.md) | this documentation |

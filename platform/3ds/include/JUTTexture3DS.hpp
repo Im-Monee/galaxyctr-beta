@@ -34,6 +34,8 @@ void rvl3DSCaptureJUTTexture(JUTTexture* texture);
 void rvl3DSCaptureJUTTextureRegion(JUTTexture* texture, f32 x0, f32 y0, f32 x1, f32 y1);
 // The same into an RGB565 copy, as GXCopyTex into a GX_TF_RGB565 texture (host/gfx.c).
 void rvl3DSCaptureJUTTextureRegionRgb565(JUTTexture* texture, f32 x0, f32 y0, f32 x1, f32 y1);
+// Saves the texture's last capture to the SD card (hostGfxDumpTexture), for diagnostics.
+void rvl3DSDumpJUTTextureCapture(const JUTTexture* texture, const char* path);
 // Whether the last capture above really copied the screen. In a frame the renderer skips
 // (host/gfx.c, sSkipFrame) nothing is copied and the texture keeps its old image: a one-time
 // capture request (CaptureScreenDirector, GalaxyMapController) must then stay pending.

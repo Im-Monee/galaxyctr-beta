@@ -92,9 +92,11 @@ namespace {
     }
 
     // The lights of an ActorLightInfo the control word enables (lights 0 and 1, and light 2's
-    // alpha), in view space, and GX_LIGHT4, the point light (rvlNativePointLight), with its
-    // distance attenuation.
-    void setLightList(LightList& list, u32 control, const ActorLightInfo& info, bool alpha) {
+    // alpha), in view space (view: the camera's view matrix), and GX_LIGHT4, the point light
+    // (rvlNativePointLight, or null), with its distance attenuation. On the render worker: the
+    // native job's copies (NativeJob).
+    void setLightList(LightList& list, u32 control, const ActorLightInfo& info, bool alpha, const f32 (*view)[4],
+                      const RvlNativePointLight* point) {
         // Only the lights used are cleared: the whole list is about 0.5 KB, twice a draw.
         list.count = 0;
         const u32 mask = ((control >> 2) & 0xF) | (((control >> 11) & 0xF) << 4);
@@ -109,13 +111,10 @@ namespace {
             light.angular[0] = light.distance[0] = 1.0f;
             if (id < 2) {
                 const LightInfo& source = id == 0 ? info.mInfo0 : info.mInfo1;
-                TVec3f position(source.mPos);
-                if (!source.mIsFollowCamera) {
-                    MR::getCameraViewMtx().mult(position, position);
+                const f32 p[3] = {source.mPos.x, source.mPos.y, source.mPos.z};
+                for (u32 r = 0; r < 3; r++) {
+                    light.pos[r] = source.mIsFollowCamera ? p[r] : view[r][0] * p[0] + view[r][1] * p[1] + view[r][2] * p[2] + view[r][3];
                 }
-                light.pos[0] = position.x;
-                light.pos[1] = position.y;
-                light.pos[2] = position.z;
                 const u8* color = reinterpret_cast< const u8* >(&source.mColor);
                 for (u32 c = 0; c < 4; c++) {
                     light.color[c] = color[c];
@@ -124,7 +123,6 @@ namespace {
                 light.color[3] = info.mAlpha2;
             }
         }
-        const RvlNativePointLight* point = rvlNativePointLight();
         if ((mask & (1u << 4)) != 0 && point != nullptr) {
             LightTerm& light = list.lights[list.count++];
             memset(&light, 0, sizeof(light));
@@ -137,6 +135,12 @@ namespace {
                 light.color[c] = point->color[c];
             }
         }
+    }
+
+    // The lights setLightList gathers for a control word, counted without gathering them.
+    u32 countLights(u32 control, const RvlNativePointLight* point) {
+        const u32 mask = ((control >> 2) & 0xF) | (((control >> 11) & 0xF) << 4);
+        return (mask & 1) + ((mask >> 1) & 1) + ((mask >> 2) & 1) + ((mask & (1u << 4)) != 0 && point != nullptr ? 1 : 0);
     }
 
     // rvlNativeSetViewport: a projection already folded with its viewport, and a scissor.
@@ -154,13 +158,13 @@ namespace {
 
     // View space to the 3DS clip space: the camera projection (or rvlNativeSetViewport's), turned
     // for the top screen's portrait frame buffer (rows y, -x, z, w).
-    void setViewToClip(HostGfxTransform& t) {
+    void setViewToClip(f32 (*clip)[4]) {
         const f32(*projection)[4] = sViewportSet ? sViewportProjection : *MR::getCameraProjectionMtx().toCMtx44();
         for (u32 k = 0; k < 4; k++) {
-            t.clip[0][k] = projection[1][k];
-            t.clip[1][k] = -projection[0][k];
-            t.clip[2][k] = projection[2][k];
-            t.clip[3][k] = projection[3][k];
+            clip[0][k] = projection[1][k];
+            clip[1][k] = -projection[0][k];
+            clip[2][k] = projection[2][k];
+            clip[3][k] = projection[3][k];
         }
     }
 
@@ -171,6 +175,7 @@ namespace {
             return false;
         }
 
+        t.unitCount = static_cast< u8 >(d.unitCount < 3 ? d.unitCount : 3);
         for (u32 u = 0; u < 3; u++) {
             f32(*m)[4] = &t.texmtx[u * 3];
             f32(*post)[4] = &t.texpost[u * 3];
@@ -442,30 +447,163 @@ namespace {
         sSwappedDraws++;
     }
 
+    // The render worker's (runJob): the transform being built, the last one and its version.
     HostGfxTransform sTransform;
     HostGfxTransform sPreviousTransform;
     bool sPreviousTransformValid;
     u32 sPreviousTransformVersion;
     u32 sSerial = 0x80000000u;  // transform versions
-    u32 sFrameDraws;
+    // Native draws sent, counted by the render worker only; core 0 takes differences
+    // (rvl3DSEndFrame).
+    volatile u32 sDrawsSent;
+    u32 sFrameDrawsMark, sLogDrawsMark, sFrameDraws;
     u64 sVisibilityTicks;  // rvlNativeClipNeeded, since the last log
-    // rvlNativeDrawSubmit before the visibility test (state copy, matrices) and after it (lights,
-    // transform, version), since the last log.
+    // rvlNativeDrawSubmit's copies (core 0) and, on the worker, the lights and transform, since
+    // the last log.
     u64 sPrepareTicks, sBuildTicks;
+    // Also on core 0, since the last log: the sound mixed from rvlNativeDrawSubmit (its
+    // rvlPollAudioInterrupts), the waits for a free job slot, and the hand over itself. Split out
+    // for the CIA 0.25.5 log, where the hand over cost about 15 us a draw with its copies at 7.
+    u64 sAudioPollTicks, sSlotWaitTicks, sHandoverTicks;
+
+    // ##########################################################################################
+    // # A native draw handed over                                                              #
+    // #                                                                                        #
+    // # The draw and copies of everything it points at that the game changes once              #
+    // # rvlNativeDrawSubmit returns: the pixel state (with the distortion stages and the       #
+    // # scissor), the position and texture matrices, the bounding spheres, the actor's lights, #
+    // # the point light, the camera's view matrix and the view-to-clip matrix. The indices,    #
+    // # the vertices and the runs (chunks) stay pointers: they change only when the arena is   #
+    // # emptied, at a frame start with the worker idle, or when the runs grow (native.cpp      #
+    // # waits for the worker then). kJobs places, each reused once the worker has run the job  #
+    // # that had it (hostGfxWaitForJob).                                                       #
+    // ##########################################################################################
+    struct NativeJob {
+        RvlNativeDraw d;
+        HostGfxState state;
+        f32 matrices[10][3][4];
+        f32 genMatrices[3][12];
+        f32 spheres[10][4];
+        alignas(ActorLightInfo) u8 actorLight[sizeof(ActorLightInfo)];
+        RvlNativePointLight point;
+        bool hasPoint;
+        f32 view[3][4];
+        f32 clip[4][4];
+    };
+    const u32 kJobs = 128;
+    NativeJob sJobs[kJobs];
+    unsigned long sJobNumbers[kJobs];
+    u32 sNextJob;
+    static_assert(sizeof(TPos3f) == sizeof(f32) * 12, "the camera view matrix is copied as 3x4 floats");
+
+    // ##########################################################################################
+    // # Working a draw out, on the render worker                                               #
+    // #                                                                                        #
+    // # The draw is culled when every slot's bounding sphere is outside the view               #
+    // # (native_clip.cpp decides). Otherwise its lighting channel and lights are planned and   #
+    // # its transform built; then it is clipped on the CPU when a sphere may reach behind the  #
+    // # near plane or past the guard band, subdivided when a projected texture needs it, or    #
+    // # sent as it is. A transform equal to the previous draw's keeps its version, so host.h   #
+    // # does not compare it again. The draw calls run on the worker at once (gfx.c, native     #
+    // # jobs).                                                                                 #
+    // ##########################################################################################
+    void runJob(void* arg) {
+        NativeJob& job = *static_cast< NativeJob* >(arg);
+        const RvlNativeDraw& d = job.d;
+        u64 start = gGXProfileOn ? hostGetTick() : 0;
+        // The view-to-clip matrix and the palette first: draws wholly outside the view (or too
+        // small, native_clip.cpp) are dropped before their lights and material are built.
+        HostGfxTransform& t = sTransform;
+        memset(&t, 0, sizeof(t));
+        memcpy(t.clip, job.clip, sizeof(t.clip));
+        const u32 matrices = d.matrixCount < 10 ? d.matrixCount : 10;
+        for (u32 m = 0; m < matrices; m++) {
+            const f32(*rows)[4] = d.matrices[m];
+            for (u32 r = 0; r < 3; r++) {
+                setVec4(t.palette[m * 3 + r], rows[r][0], rows[r][1], rows[r][2], rows[r][3]);
+            }
+        }
+        // Only the rows the draw's vertices use are compared and sent (gfx.c uploadTransform).
+        t.paletteRows = static_cast< u8 >(matrices != 0 ? matrices * 3 : 3);
+
+        // Draws that may reach behind the camera or far off screen are clipped first
+        // (native_clip.cpp): the GPU clips only against near and far, and such triangles stall it.
+        // Draws wholly outside the view are not sent at all.
+        const int clip = rvlNativeClipNeeded(d, t);
+        if (gGXProfileOn) {
+            sVisibilityTicks += hostGetTick() - start;
+        }
+        if (clip == NATIVE_CLIP_CULL) {
+            return;
+        }
+
+        const u64 buildStart = gGXProfileOn ? hostGetTick() : 0;
+        const u32 ch = d.rasChannel & 1;
+        u8 material[4], ambient[4];
+        unpackColor(d.matColor[ch], material);
+        unpackColor(d.ambColor[ch], ambient);
+        if (d.actorLight != nullptr && ch == 0 && !d.ownAmbient) {
+            memcpy(ambient, &d.actorLight->mColor, sizeof(ambient));
+        }
+        ChannelPlan c;
+        planChannel(d.colorCtrl[ch], d.alphaCtrl[ch], material, ambient, c);
+        if (d.actorLight != nullptr) {
+            const RvlNativePointLight* point = job.hasPoint ? &job.point : nullptr;
+            setLightList(c.colorLights, d.colorCtrl[ch], *d.actorLight, false, job.view, point);
+            setLightList(c.alphaLights, d.alphaCtrl[ch], *d.actorLight, true, job.view, point);
+        }
+        if (!buildTransform(d, c, t)) {
+            return;  // counted by core 0 already (countLights): not reached
+        }
+        t.nrmpalette = d.normals && t.lit;
+        t.nrmcofactor = t.nrmpalette;
+        // The CPU clipper reads the vertices' inputs in their own order: only GPU draws swap.
+        if (clip != NATIVE_CLIP_CPU) {
+            swapProjectedUnit(d, t, job.state);
+        }
+
+        u32 version;
+        if (sPreviousTransformValid && memcmp(&t, &sPreviousTransform, sizeof(t)) == 0) {
+            version = sPreviousTransformVersion;
+        } else {
+            version = sSerial++;
+            sPreviousTransform = t;
+            sPreviousTransformVersion = version;
+            sPreviousTransformValid = true;
+        }
+        start = gGXProfileOn ? hostGetTick() : 0;
+        if (gGXProfileOn) {
+            sBuildTicks += start - buildStart;
+        }
+        bool submitted = false;
+        if (clip == NATIVE_CLIP_CPU) {
+            submitted = rvlNativeClipSubmit(d, &job.state, t, version);
+        } else if (rvlNativeSubdivideNeeded(t)) {
+            submitted = rvlNativeSubdivideSubmit(d, &job.state, t, version);
+        } else if (!rvlNativeRunCullSubmit(d, &job.state, t, version, &submitted)) {
+            submitted = hostGfxDrawNativeIndexed(d.first, d.indices, d.indexCount, &job.state, &t, version) != 0;
+        }
+        if (gGXProfileOn) {
+            gGXProfile.host += hostGetTick() - start;
+        }
+        if (submitted) {
+            sDrawsSent = sDrawsSent + 1;
+        }
+    }
 
 }  // namespace
 
 // ##############################################################################################
 // # Submitting a draw                                                                          #
 // #                                                                                            #
-// # The draw is culled when every slot's bounding sphere is outside the view (native_clip.cpp  #
-// # decides). Otherwise its lighting channel and lights are planned and its transform built;   #
-// # then it is clipped on the CPU when a sphere may reach behind the near plane or past the    #
-// # guard band, subdivided when a projected texture needs it, or sent as it is. A transform    #
-// # equal to the previous draw's keeps its version, so host.h does not compare it again.       #
+// # Core 0 decides what native.cpp needs at once (whether the draw is refused: too many lights #
+// # for the shader, a dropped frame, the frame's native budget spent) and hands the draw over  #
+// # with its copies (NativeJob); the render worker works it out and draws it (runJob). Plan:   #
+// # _workspace/plans/velocita_piu_core.md, stage A. A draw the worker then drops (no room for  #
+// # its clipped vertices) is lost, not drawn another way: the log counts it.                   #
 // ##############################################################################################
 void rvlNativeViewToClip(HostGfxTransform& t) {
-    setViewToClip(t);
+    setViewToClip(t.clip);
 }
 
 // os_thread.cpp: the audio interrupts alone, so the sound goes on through long frames.
@@ -474,102 +612,84 @@ extern "C" void rvlPollAudioInterrupts();
 bool rvlNativeDrawSubmit(const RvlNativeDraw& d) {
     // Before this draw touches the renderer's state: JAudio's threads mix the next sound if the
     // output asks for it (a frame here took up to 100 ms in the full Comet Observatory).
+    const u64 audioStart = gGXProfileOn ? hostGetTick() : 0;
     rvlPollAudioInterrupts();
     const u64 prepareStart = gGXProfileOn ? hostGetTick() : 0;
-    sState = *d.state;
-    if (d.distort == RVL_DISTORT_ONE_DRAW) {
-        addDistortionStages(sState, d);
-    } else if (d.distort == RVL_DISTORT_TWO_DRAWS && d.distortDraw != 0) {
-        setSecondDistortionDraw(sState, d);
+    if (gGXProfileOn) {
+        sAudioPollTicks += prepareStart - audioStart;
     }
-    sState.scissor[0] = sViewportSet ? sViewportScissor[0] : 0;
-    sState.scissor[1] = sViewportSet ? sViewportScissor[1] : 0;
-    sState.scissor[2] = sViewportSet ? sViewportScissor[2] : 640;
-    sState.scissor[3] = sViewportSet ? sViewportScissor[3] : 456;
-
-    // The view-to-clip matrix and the palette first: draws wholly outside the view (or too small,
-    // native_clip.cpp) are dropped before their lights and material are built.
-    HostGfxTransform& t = sTransform;
-    memset(&t, 0, sizeof(t));
-    setViewToClip(t);
-    const u32 matrices = d.matrixCount < 10 ? d.matrixCount : 10;
-    for (u32 m = 0; m < matrices; m++) {
-        const f32(*rows)[4] = d.matrices[m];
-        for (u32 r = 0; r < 3; r++) {
-            setVec4(t.palette[m * 3 + r], rows[r][0], rows[r][1], rows[r][2], rows[r][3]);
+    const RvlNativePointLight* point = rvlNativePointLight();
+    if (d.actorLight != nullptr) {
+        const u32 ch = d.rasChannel & 1;
+        if (countLights(d.colorCtrl[ch], point) + countLights(d.alphaCtrl[ch], point) > kGpuLightSlots) {
+            gGXProfile.cpuLights++;
+            return false;
         }
     }
-    // Only the rows the draw's vertices use are compared and sent (gfx.c uploadTransform).
-    t.paletteRows = static_cast< u8 >(matrices != 0 ? matrices * 3 : 3);
 
-    u64 start = gGXProfileOn ? hostGetTick() : 0;
+    const u32 slot = sNextJob;
+    sNextJob = (sNextJob + 1) % kJobs;
+    const u64 waitStart = gGXProfileOn ? hostGetTick() : 0;
+    hostGfxWaitForJob(sJobNumbers[slot]);
     if (gGXProfileOn) {
-        sPrepareTicks += start - prepareStart;
+        const u64 waited = hostGetTick() - waitStart;
+        sSlotWaitTicks += waited;
+        sPrepareTicks -= waited;  // added back whole below: the copies alone
     }
-    // Draws that may reach behind the camera or far off screen are clipped first (native_clip.cpp):
-    // the GPU clips only against near and far, and such triangles stall it.
-    // Draws wholly outside the view are not sent at all.
-    const int clip = rvlNativeClipNeeded(d, t);
-    if (gGXProfileOn) {
-        sVisibilityTicks += hostGetTick() - start;
+    sJobNumbers[slot] = 0;
+    NativeJob& job = sJobs[slot];
+    job.d = d;
+    job.state = *d.state;
+    job.d.state = &job.state;
+    HostGfxState& st = job.state;
+    if (d.distort == RVL_DISTORT_ONE_DRAW) {
+        addDistortionStages(st, d);
+    } else if (d.distort == RVL_DISTORT_TWO_DRAWS && d.distortDraw != 0) {
+        setSecondDistortionDraw(st, d);
     }
-    if (clip == NATIVE_CLIP_CULL) {
-        return true;
+    st.scissor[0] = sViewportSet ? sViewportScissor[0] : 0;
+    st.scissor[1] = sViewportSet ? sViewportScissor[1] : 0;
+    st.scissor[2] = sViewportSet ? sViewportScissor[2] : 640;
+    st.scissor[3] = sViewportSet ? sViewportScissor[3] : 456;
+    setViewToClip(job.clip);
+    const u32 matrices = d.matrixCount < 10 ? d.matrixCount : 10;
+    for (u32 m = 0; m < matrices; m++) {
+        memcpy(job.matrices[m], d.matrices[m], sizeof(job.matrices[m]));
+        job.d.matrices[m] = job.matrices[m];
     }
-
-    const u64 buildStart = gGXProfileOn ? hostGetTick() : 0;
-    const u32 ch = d.rasChannel & 1;
-    u8 material[4], ambient[4];
-    unpackColor(d.matColor[ch], material);
-    unpackColor(d.ambColor[ch], ambient);
-    if (d.actorLight != nullptr && ch == 0 && !d.ownAmbient) {
-        memcpy(ambient, &d.actorLight->mColor, sizeof(ambient));
+    for (u32 u = 0; u < 3; u++) {
+        if (d.gen[u].matrix != nullptr && d.gen[u].generated && !d.gen[u].direct) {
+            // Rows s and t, and q with stq (buildTransform reads no more).
+            memcpy(job.genMatrices[u], d.gen[u].matrix, (d.gen[u].stq ? 12 : 8) * sizeof(f32));
+            job.d.gen[u].matrix = job.genMatrices[u];
+        }
     }
-    ChannelPlan c;
-    planChannel(d.colorCtrl[ch], d.alphaCtrl[ch], material, ambient, c);
+    if (d.spheres != nullptr) {
+        for (u32 s = 0; s < 10; s++) {
+            if (d.slotMask & (1u << s)) {
+                memcpy(job.spheres[s], d.spheres[s], sizeof(job.spheres[s]));
+            }
+        }
+        job.d.spheres = job.spheres;
+    }
     if (d.actorLight != nullptr) {
-        setLightList(c.colorLights, d.colorCtrl[ch], *d.actorLight, false);
-        setLightList(c.alphaLights, d.alphaCtrl[ch], *d.actorLight, true);
+        memcpy(job.actorLight, d.actorLight, sizeof(job.actorLight));
+        job.d.actorLight = reinterpret_cast< const ActorLightInfo* >(job.actorLight);
+        memcpy(job.view, &MR::getCameraViewMtx(), sizeof(job.view));
+        job.hasPoint = point != nullptr;
+        if (point != nullptr) {
+            job.point = *point;
+        }
     }
-    if (!buildTransform(d, c, t)) {
-        return false;
-    }
-    t.nrmpalette = d.normals && t.lit;
-    t.nrmcofactor = t.nrmpalette;
-    // The CPU clipper reads the vertices' inputs in their own order: only GPU draws swap.
-    if (clip != NATIVE_CLIP_CPU) {
-        swapProjectedUnit(d, t, sState);
-    }
-
-    u32 version;
-    if (sPreviousTransformValid && memcmp(&t, &sPreviousTransform, sizeof(t)) == 0) {
-        version = sPreviousTransformVersion;
-    } else {
-        version = sSerial++;
-        sPreviousTransform = t;
-        sPreviousTransformVersion = version;
-        sPreviousTransformValid = true;
-    }
-    start = gGXProfileOn ? hostGetTick() : 0;
+    const u64 handoverStart = gGXProfileOn ? hostGetTick() : 0;
     if (gGXProfileOn) {
-        sBuildTicks += start - buildStart;
+        sPrepareTicks += handoverStart - prepareStart;
     }
-    bool submitted = false;
-    if (clip == NATIVE_CLIP_CPU) {
-        submitted = rvlNativeClipSubmit(d, &sState, t, version);
-    } else if (rvlNativeSubdivideNeeded(t)) {
-        submitted = rvlNativeSubdivideSubmit(d, &sState, t, version);
-    } else if (!rvlNativeRunCullSubmit(d, &sState, t, version, &submitted)) {
-        submitted = hostGfxDrawNativeIndexed(d.first, d.indices, d.indexCount, &sState, &t, version) != 0;
-    }
+    sJobNumbers[slot] = hostGfxRunNativeJob(runJob, &job);
     if (gGXProfileOn) {
-        gGXProfile.host += hostGetTick() - start;
+        sHandoverTicks += hostGetTick() - handoverStart;
     }
-    if (submitted) {
-        gGXProfile.nativeDraws++;
-        sFrameDraws++;
-    }
-    return submitted;
+    return sJobNumbers[slot] != 0;
 }
 
 // ##############################################################################################
@@ -645,6 +765,11 @@ namespace {
                 static_cast< u32 >(sCategoryTicks[6][67] / ms), static_cast< u32 >(sCategoryTicks[6][68] / ms),
                 static_cast< u32 >(sCategoryTicks[6][69] / ms), static_cast< u32 >(sCategoryTicks[6][70] / ms),
                 static_cast< u32 >(sCategoryTicks[6][65] / ms));
+        // The audio output's work by part (71-75, SysTimer3DS.hpp).
+        hostLog("Audio ms: tracks %lu, ME notes %lu, streams %lu, output queue %lu, DSP mails %lu\n",
+                static_cast< u32 >(sCategoryTicks[6][71] / ms), static_cast< u32 >(sCategoryTicks[6][72] / ms),
+                static_cast< u32 >(sCategoryTicks[6][73] / ms), static_cast< u32 >(sCategoryTicks[6][74] / ms),
+                static_cast< u32 >(sCategoryTicks[6][75] / ms));
         hostLog("Mario parts ms:");
         for (int t : kMarioParts) {
             hostLog(" %d=%lu", t, static_cast< u32 >(sCategoryTicks[6][t] / ms));
@@ -681,6 +806,49 @@ extern "C" int rvlGXDebugGetFramePhase(void) {
     return sDebugFramePhase;
 }
 
+// ##############################################################################################
+// # Long draw phases, one by one                                                               #
+// #                                                                                            #
+// # The CIA 0.25.9 log showed single draw phases of 450-1900 ms in the middle of levels (the   #
+// # picture stops, the sound goes on), with no card reads or texture decodes in their blocks.  #
+// # The periodic totals cannot tell which category made one frame long: the category times are #
+// # copied when a draw phase begins (phase 0) and, when it ends past kLongDrawMs, the four     #
+// # categories that grew most in it are logged at once, with the frame's time.                 #
+// ##############################################################################################
+namespace {
+    const u32 kLongDrawMs = 200;
+    const int kLongDrawReports = 64;
+    int sLongDrawReports;
+    u64 sCategoryAtDraw[kCategoryKinds][kCategoryTypes];
+
+    void logLongDraw(u64 ticks) {
+        static const char* const kKinds[kCategoryKinds] = {"move", "anim", "draw", "opa", "xlu", "entry", "sys"};
+        const u64 ms = (hostGetTickFrequency() / 1000);
+        hostLog("Long draw phase: %lu ms, grew most:", static_cast< u32 >(ticks / ms));
+        bool used[kCategoryKinds][kCategoryTypes] = {};
+        for (int n = 0; n < 4; n++) {
+            int bestK = -1, bestT = 0;
+            u64 best = 0;
+            for (int k = 0; k < kCategoryKinds; k++) {
+                for (int t = 0; t < kCategoryTypes; t++) {
+                    const u64 grew = sCategoryTicks[k][t] - sCategoryAtDraw[k][t];
+                    if (!used[k][t] && grew > best) {
+                        best = grew;
+                        bestK = k;
+                        bestT = t;
+                    }
+                }
+            }
+            if (bestK < 0) {
+                break;
+            }
+            used[bestK][bestT] = true;
+            hostLog(" %s:%d=%lu", kKinds[bestK], bestT, static_cast< u32 >(best / ms));
+        }
+        hostLog("%s", "\n");
+    }
+}  // namespace
+
 extern "C" void rvlGXFramePhase(int phase) {
     u64 now = hostGetTick();
     if (phase > 0 && phase < kFramePhases) {
@@ -688,6 +856,12 @@ extern "C" void rvlGXFramePhase(int phase) {
         if (phase == 1 && now - sPhaseStart > sLongestDrawTicks) {
             sLongestDrawTicks = now - sPhaseStart;
         }
+        if (phase == 1 && sLongDrawReports < kLongDrawReports && now - sPhaseStart > kLongDrawMs * (hostGetTickFrequency() / 1000)) {
+            sLongDrawReports++;
+            logLongDraw(now - sPhaseStart);
+        }
+    } else if (phase == 0 && sLongDrawReports < kLongDrawReports) {
+        memcpy(sCategoryAtDraw, sCategoryTicks, sizeof(sCategoryTicks));
     }
     sPhaseStart = now;
 }
@@ -705,9 +879,17 @@ namespace {
     };
     // 1024: with 256 the full Comet Observatory left 327 objects out of the table (CIA 0.23.3).
     const int kObjectTimes = 1024;
-    // Timing every object of every frame cost the game about a millisecond a frame (two system
-    // tick reads per object, about a thousand objects): one frame in kObjectSampleFrames is timed.
-    const u32 kObjectSampleFrames = 8;
+    // ##############################################################################################
+    // # Which frames are timed                                                                     #
+    // #                                                                                            #
+    // # Timing every object of every frame cost the game about a millisecond a frame (two system   #
+    // # tick reads per object, about a thousand objects): one loop in seven is timed, and the time #
+    // # is scaled back. Seven shares no factor with the pacing's one drawn loop in two, three or   #
+    // # four. With eight, while one loop in four was drawn, every timed loop was a drawn one or    #
+    // # none was: drawing objects showed twice their time or none (log of CIA 0.25.4, the 3D       #
+    // # particles at 432 ms per 100 loops with all the draw categories together at 300).           #
+    // ##############################################################################################
+    const u32 kObjectSampleFrames = 7;
     u32 sObjectSampleFrame;
     ObjectTime sObjectTimes[kObjectTimes];
     u32 sObjectTimesLost;
@@ -798,6 +980,11 @@ void rvl3DSEndFrame() {
     sObjectSampleFrame++;
     rvlNativeEndFrame();
     hostDebugFrameDrawn();
+    // The render worker counts the draws it sends (runJob): a few of this frame's may still be
+    // on their way and count in the next one.
+    const u32 drawsSent = sDrawsSent;
+    sFrameDraws = drawsSent - sFrameDrawsMark;
+    sFrameDrawsMark = drawsSent;
     if (sFrameDraws >= 100) {
         hostDebugTevSeen();  // a scene with models is up (debug.txt capture=tev / shot=tev)
     }
@@ -813,6 +1000,8 @@ void rvl3DSEndFrame() {
         hostGfxTakeGpuTime(&gpuAverage, &gpuMax);
         hostLog("GPU time from frame end to finish: %lu.%lu ms average, %lu.%lu ms longest\n", static_cast< u32 >(gpuAverage),
                 static_cast< u32 >(gpuAverage * 10.0f) % 10, static_cast< u32 >(gpuMax), static_cast< u32 >(gpuMax * 10.0f) % 10);
+        gGXProfile.nativeDraws = drawsSent - sLogDrawsMark;
+        sLogDrawsMark = drawsSent;
         hostLog("Native draws: %lu since last log\n", gGXProfile.nativeDraws);
         unsigned long submitCalls, submitVectors, submitBinds;
         unsigned long long stateTicks, drawTicks;
@@ -822,8 +1011,11 @@ void rvl3DSEndFrame() {
                     "C3D_DrawElements %lu ms, visibility test %lu ms, before it %lu ms, lights and transform %lu ms\n",
                     submitCalls, static_cast< u32 >(stateTicks / ms), submitVectors, submitBinds, static_cast< u32 >(drawTicks / ms),
                     static_cast< u32 >(sVisibilityTicks / ms), static_cast< u32 >(sPrepareTicks / ms), static_cast< u32 >(sBuildTicks / ms));
+            hostLog("Native hand over ms: sound mixed %lu, copies %lu, waits for a job slot %lu, hand over %lu\n", static_cast< u32 >(sAudioPollTicks / ms),
+                    static_cast< u32 >(sPrepareTicks / ms), static_cast< u32 >(sSlotWaitTicks / ms), static_cast< u32 >(sHandoverTicks / ms));
         }
         sVisibilityTicks = sPrepareTicks = sBuildTicks = 0;
+        sAudioPollTicks = sSlotWaitTicks = sHandoverTicks = 0;
         u32 particleBatches, particleQuads, particleCulled;
         JPA3DS::takeStats(particleBatches, particleQuads, particleCulled);
         hostLog("Particles: %lu draws, %lu quads drawn, %lu off screen\n", static_cast< unsigned long >(particleBatches),
@@ -866,5 +1058,4 @@ void rvl3DSEndFrame() {
         gGXProfileOn = hostDebugProfile() != 0 && sLogCount % 4 == 0;
         hostGfxSetProfile(gGXProfileOn);
     }
-    sFrameDraws = 0;
 }

@@ -30,6 +30,17 @@ public:
 private:
     /* 0x00C */ AreaObjMgr* mManagerArray[0x50];
     /* 0x14C */ u32 mNumManagers;
+    // 3DS: remembered answers of getManager (AreaObjContainer.cpp). The Wii scans up to 67
+    // managers with strstr on every query, and Mario asks several times each frame. A slot is used
+    // only when its saved copy of the name equals the asked name, so the answer is always the same.
+#ifdef __3DS__
+    struct ManagerCache3DS {
+        const char* mName;
+        AreaObjMgr* mManager;
+        char mCopy[32];
+    };
+    mutable ManagerCache3DS mManagerCache3DS[16];
+#endif
 };
 
 namespace MR {

@@ -74,15 +74,32 @@ namespace {
                e.paletteFormat == paletteFormat && e.mode == mode;
     }
 
+    // ##############################################################################################
+    // # Probing the index                                                                          #
+    // #                                                                                            #
+    // # Each key has four index slots, from its hash onwards. With one slot, two textures whose    #
+    // # keys met on it took it in turn, and each lookup of the other scanned the whole cache: with #
+    // # some 500 textures in 2048 slots, about 60 such pairs, each scanning 1024 entries for each  #
+    // # material drawn (log of CIA 0.25.3, where applying textures and colours was the largest     #
+    // # part of a material's cost). A slot is taken over when empty, when its entry is gone, or    #
+    // # when that entry's own four slots do not reach it (the entry now holds another image).      #
+    // ##############################################################################################
+    const u32 kCacheProbes = 4;
+    const u32 kCacheIndexMask = sizeof(sCacheIndex) / sizeof(sCacheIndex[0]) - 1;
+
+    void rememberCached(const CacheEntry& e);
+
     CacheEntry* findCached(const void* timg, const void* pixels, const void* palette, u32 format, u32 paletteFormat, u32 mode) {
         const u32 slot = cacheSlot(timg, pixels, mode);
-        const u32 known = sCacheIndex[slot];
-        if (known != 0 && cacheMatches(sCache[known - 1], timg, pixels, palette, format, paletteFormat, mode)) {
-            return &sCache[known - 1];
+        for (u32 k = 0; k < kCacheProbes; k++) {
+            const u32 known = sCacheIndex[(slot + k) & kCacheIndexMask];
+            if (known != 0 && cacheMatches(sCache[known - 1], timg, pixels, palette, format, paletteFormat, mode)) {
+                return &sCache[known - 1];
+            }
         }
         for (u32 i = 0; i < kCacheEntries; i++) {
             if (cacheMatches(sCache[i], timg, pixels, palette, format, paletteFormat, mode)) {
-                sCacheIndex[slot] = static_cast< u16 >(i + 1);
+                rememberCached(sCache[i]);
                 return &sCache[i];
             }
         }
@@ -90,7 +107,24 @@ namespace {
     }
 
     void rememberCached(const CacheEntry& e) {
-        sCacheIndex[cacheSlot(e.timg, e.pixels, e.mode)] = static_cast< u16 >(&e - sCache + 1);
+        const u32 slot = cacheSlot(e.timg, e.pixels, e.mode);
+        const u16 number = static_cast< u16 >(&e - sCache + 1);
+        for (u32 k = 0; k < kCacheProbes; k++) {
+            const u32 position = (slot + k) & kCacheIndexMask;
+            const u16 known = sCacheIndex[position];
+            if (known == 0 || known == number) {
+                sCacheIndex[position] = number;
+                return;
+            }
+            const CacheEntry& other = sCache[known - 1];
+            if (other.handle == nullptr ||
+                ((position - cacheSlot(other.timg, other.pixels, other.mode)) & kCacheIndexMask) >= kCacheProbes) {
+                sCacheIndex[position] = number;
+                return;
+            }
+        }
+        // All four hold live keys of their own: the first is replaced (its key scans once).
+        sCacheIndex[slot] = number;
     }
     // Since the last rvl3DSLogTextureStats: images decoded, the ticks spent, and cached
     // textures replaced to make room (the cache full, not memory).
@@ -893,7 +927,28 @@ static void captureRegion(JUTTexture* texture, f32 x0, f32 y0, f32 x1, f32 y1, b
     for (int c = 0; c < 4; c++) {
         slot->coeffs[c] = coeffs[c];
     }
+    // On the Wii a copy writes the image itself, so the last copy into an image is the one every
+    // texture on it shows. An older entry kept for the same image (another texture, freed with its
+    // scene's heap) came first in the scans and hid this one: the Observatory's map board stayed
+    // blank after a game over and a return to the title (AppleBerries, release 0.24.1).
+    for (CaptureEntry& capture : sCaptures) {
+        if (&capture != slot && capture.image != nullptr && capture.image == slot->image) {
+            if (capture.handle != nullptr) {
+                hostGfxTextureDestroy(capture.handle);
+            }
+            std::memset(&capture, 0, sizeof(capture));
+        }
+    }
     sCaptureEpoch++;
+}
+
+void rvl3DSDumpJUTTextureCapture(const JUTTexture* texture, const char* path) {
+    for (CaptureEntry& capture : sCaptures) {
+        if (captureMatches(capture, texture)) {
+            hostGfxDumpTexture(capture.handle, path);
+            return;
+        }
+    }
 }
 
 void* rvl3DSGetNativeTIMGCapture(const ResTIMG* timg, f32* coeffs) {

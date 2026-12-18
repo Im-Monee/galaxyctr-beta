@@ -20,6 +20,7 @@ Qt (PySide6) and the system can show it, and through the terminal otherwise, or 
 steps, the questions and settings.txt are the same in both.
 """
 
+import filecmp
 import hashlib
 import multiprocessing
 import os
@@ -56,7 +57,7 @@ from pathlib import Path
 # The launcher version this file needs. Raise it when the builder starts using something only a
 # new executable has (a new helper program, a Python module the executable does not carry): the
 # launcher then sends the user to download the new executable instead of running this file.
-LAUNCHER_NEEDED = 1
+LAUNCHER_NEEDED = 3  # 3: pysar-core, for the sounds (convert_audio)
 LAUNCHER_LINES = []  # what the launcher printed before the builder started, for the log
 
 FROZEN = getattr(sys, "frozen", False)
@@ -550,7 +551,8 @@ def find_tool(name):
     exe = name + (".exe" if os.name == "nt" else "")
     candidates = [Path(TOOLS) / exe] if TOOLS else []
     if not TOOLS:
-        candidates += sorted((REPO / "build" / "beta" / "tools").glob(f"*/{name}*"))
+        # This system's folder only: another system's copy cannot start (Windows' on Linux, 18 Dec).
+        candidates.append(REPO / "build" / "beta" / "tools" / system_key() / exe)
         # devkitPro: DEVKITPRO is often an msys path (/opt/devkitpro) on Windows, so try the usual folder too.
         for root in (os.environ.get("DEVKITPRO_WIN"), os.environ.get("DEVKITPRO"), "C:/devkitPro", "/opt/devkitpro"):
             if root:
@@ -792,6 +794,45 @@ class ConverterOutput:
         return getattr(self.stream, name)
 
 
+# ############################################################################
+# # Step 4, first: the sounds in the 3DS formats (NW4C)                     #
+# #                                                                         #
+# # tools/3ds/nw4c_audio.py, with pysar-core, converts the disc's original  #
+# # AudioRes (before the converter rewrites it) into files/NW4C, which the  #
+# # console's NW4C audio reads. It takes about ten minutes; a folder made   #
+# # by the same script and pysar-core version is kept (its converted.txt), #
+# # so with the kept files it runs once.                                    #
+# ############################################################################
+
+def convert_audio(original_files, files):
+    try:
+        import nw4c_audio
+    except ImportError as error:
+        raise BuildError(f"The sound converter could not start ({error}). Download the newest builder; "
+                         "run from the source, pip install pysar-core.") from error
+
+    def progress(done, total, name):
+        UI.progress("Converting the sounds", 100.0 * done / total, f"{done} of {total}: {name}")
+
+    out = files / "NW4C"
+    if nw4c_audio.up_to_date(out):
+        say("  The sounds are already in the 3DS formats (converted in an earlier build).")
+        return
+    say("  Converting the sounds to the 3DS formats (about 10 minutes).")
+    saved_out = sys.stdout
+    sys.stdout = ConverterOutput(saved_out)
+    log("The sound converter's report:")
+    try:
+        nw4c_audio.convert_into(original_files / "AudioRes", out, progress)
+    except Exception as error:
+        log(traceback.format_exc())
+        raise BuildError(f"The sound conversion stopped with an error ({error}). The details are in the log.") from error
+    finally:
+        sys.stdout = saved_out
+    end_progress()
+    say("  The sounds are ready for the 3DS.")
+
+
 def convert_files(disc, originals=None):
     """Converts disc/files in place, or, with the kept original extraction, fills and updates the
     kept converted tree from it: only the files a new release converts differently are redone."""
@@ -916,8 +957,12 @@ def make_cia(work):
              "-p", "GalaxyCTR", "-i", meta / "icon.png", "-o", meta / "icon.smdh")
     run_tool("bannertool", "makebanner", "-i", meta / "banner.png", "-a", meta / "banner.wav", "-o", meta / "banner.bnr")
     cia = work / CIA_NAME
+    # makerom's micro has 4 bits (0 to 15): 0.25.27 goes in as 0.26.11, the same title version
+    # (minor * 16 + micro), as the port's own test CIAs do.
+    title_minor, title_micro = divmod(minor * 16 + micro, 16)
     run_tool("makerom", "-f", "cia", "-o", cia, "-rsf", rsf, "-target", "t", "-elf", elf,
-             "-icon", meta / "icon.smdh", "-banner", meta / "banner.bnr", "-major", major, "-minor", minor, "-micro", micro)
+             "-icon", meta / "icon.smdh", "-banner", meta / "banner.bnr",
+             "-major", major, "-minor", title_minor, "-micro", title_micro)
     say(f"  {CIA_NAME} built (version {major}.{minor}.{micro}).")
     return cia
 
@@ -1011,24 +1056,31 @@ def copy_to_sd(disc, cia, card):
                          f"it has {free_space(card) >> 20} MB.")
     smg = card / "smg"
     smg.mkdir(exist_ok=True)
-    # An update removes the old converted files first (saves are in smg/nand and stay), with its
-    # progress; a first copy says so instead (owner, 26 Nov 2026).
+    # An update deletes only the files this build no longer has, as over FTP: every other file is
+    # written over below (owner, 18 Dec 2026). Saves are in smg/nand and stay.
     (smg / SENT_LIST).unlink(missing_ok=True)  # written again at the end (SENT_LIST)
     old_folders = [smg / item for item in SD_ITEMS[:-1] if (smg / item).is_dir()]
     if old_folders:
-        say("  Updating the game on the SD card: its old files are removed first. Your saves stay.")
-        old_files = [f for folder in old_folders for f in folder.rglob("*") if f.is_file()]
-        for number, path in enumerate(old_files, 1):
+        say("  Updating the game on the SD card: only the files it no longer uses are deleted.")
+        say("  Your saves stay.")
+        new_files = {p.relative_to(disc) for item in SD_ITEMS[:-1] if (disc / item).is_dir()
+                     for p in (disc / item).rglob("*") if p.is_file()}
+        unused = [f for folder in old_folders for f in folder.rglob("*")
+                  if f.is_file() and f.relative_to(smg) not in new_files]
+        for number, path in enumerate(unused, 1):
             path.unlink(missing_ok=True)
-            if number % 25 == 0 or number == len(old_files):
-                progress("Deleting the old files", 100 * number / len(old_files), f"{number}/{len(old_files)} files")
-        for folder in old_folders:
-            shutil.rmtree(folder, ignore_errors=True)
+            if number % 25 == 0 or number == len(unused):
+                progress("Deleting the files no longer used", 100 * number / len(unused),
+                         f"{number}/{len(unused)} files")
+        folders = {p for f in old_folders for p in [f, *f.rglob("*")] if p.is_dir()}
+        for folder in sorted(folders, reverse=True):
+            if not any(folder.iterdir()):  # folders left empty, each after what it held
+                folder.rmdir()
         end_progress()
     else:
         say("  First copy to this SD card.")
     files = sum(1 for item in SD_ITEMS if (disc / item).is_dir() for f in (disc / item).rglob("*") if f.is_file())
-    copied, sent, started = 0, 0, time.monotonic()
+    copied, kept, sent, same, started = 0, 0, 0, 0, time.monotonic()
     for item in SD_ITEMS:
         source, target = disc / item, smg / item
         if source.is_file():
@@ -1039,13 +1091,25 @@ def copy_to_sd(disc, cia, card):
             if path.is_dir():
                 destination.mkdir(parents=True, exist_ok=True)
                 continue
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(path, destination)
-            copied += path.stat().st_size
+            size = path.stat().st_size
             sent += 1
-            progress("Copying", 100 * copied / needed,
-                     ", ".join(filter(None, (f"{sent}/{files} files", speed_text(copied, time.monotonic() - started, needed)))))
+            # A file already on the card with the same bytes is not written again: reading the
+            # card is much faster than writing it (owner, 18 Dec 2026). Each build makes its
+            # files anew, so their dates say nothing and the bytes are compared.
+            if destination.is_file() and destination.stat().st_size == size \
+                    and filecmp.cmp(path, destination, shallow=False):
+                kept += size
+                same += 1
+            else:
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, destination)
+                copied += size
+            speed = speed_text(copied, time.monotonic() - started, needed - kept)
+            progress("Copying", 100 * (copied + kept) / needed,
+                     ", ".join(filter(None, (f"{sent}/{files} files", speed))))
     end_progress()
+    if same:
+        say(f"  {same}/{files} files were already on the card as they are: not copied again.")
     (card / "cias").mkdir(exist_ok=True)
     shutil.copyfile(cia, card / "cias" / CIA_NAME)
     sent_files = {"/smg/" + path.relative_to(disc).as_posix(): path.stat().st_size for item in SD_ITEMS
@@ -1069,8 +1133,8 @@ def check_dsp_firmware(card):
 # #                                                                         #
 # # The same files sent to an FTP server app running on the 3DS (ftpd and   #
 # # the like), at the address it shows (ip:port). As on a card in this      #
-# # computer, the old smg folders (SD_ITEMS) are deleted first            #
-# # and smg/nand (the saves) is left alone.                                 #
+# # computer, only the old files this build no longer has are deleted, the  #
+# # rest written over, and smg/nand (the saves) is left alone.              #
 # #                                                                         #
 # # The game is thousands of files, and over Wi-Fi each one costs a pause   #
 # # (opening it on the 3DS's SD card, the server's answers), so several     #
@@ -1738,6 +1802,62 @@ def copy_now(disc, cia, settings):
     return True, check_dsp_firmware(card)
 
 
+# ############################################################################
+# # The Save File Converter (Settings > Save data)                          #
+# #                                                                         #
+# # A Wii save of the game (GameData.bin, from Dolphin or a save manager)   #
+# # becomes a GalaxyCTR save (builder_save.py) and goes where the game      #
+# # keeps it, on the SD card in this computer or over FTP. A save already   #
+# # there is renamed GameData_backup_<date>.bin first, never overwritten.   #
+# ############################################################################
+
+SAVE_FOLDER = "smg/nand/title/00010000/524d4745/data"  # rvl/nand.cpp: the game's home on the Wii
+
+
+def send_wii_save(path):
+    """Converts the Wii save at path and sends it to the 3DS. Returns where it went."""
+    import builder_save
+
+    saved = builder_save.convert(Path(path).read_bytes())  # SaveError says what is wrong
+    settings = Settings()
+    backup = time.strftime("GameData_backup_%Y-%m-%d_%H-%M-%S.bin")
+    question = ("Send the save over Wi-Fi with FTP? "
+                "Answer n to write it to the SD card in this computer.")
+    if ask_yes(question):
+        import ftplib
+        import io
+
+        address, _ = choose_ftp_address(settings)
+        ftp = ftp_connect(ftplib, address)
+        try:
+            folder = ""
+            for part in SAVE_FOLDER.split("/"):
+                folder += "/" + part
+                ftp_make_folder(ftp, ftplib, folder)
+            try:
+                ftp.rename(f"{folder}/GameData.bin", f"{folder}/{backup}")
+                say(f"  The save already on the 3DS is kept as {backup}.")
+            except ftplib.error_perm:
+                pass  # no save there yet
+            ftp.storbinary(f"STOR {folder}/GameData.bin", io.BytesIO(saved))
+        finally:
+            ftp_close(ftp)
+        where = f"sdmc:/{SAVE_FOLDER}/GameData.bin"
+    else:
+        card = choose_sd_card(settings)
+        folder = card / SAVE_FOLDER
+        folder.mkdir(parents=True, exist_ok=True)
+        target = folder / "GameData.bin"
+        if target.exists():
+            target.rename(folder / backup)
+            say(f"  The save already on the card is kept as {backup}.")
+        target.write_bytes(saved)
+        where = str(target)
+    log(f"Wii save {path} converted and sent to {where}")
+    say(f"  The Wii save is now GalaxyCTR's: {where}.")
+    return where
+
+
 # How the last build ended, for the window's last page: copied (bool), sound (the DSP firmware was
 # found), work (the folder of the files), guide (install_guide.txt when written), keep.
 RESULT = {}
@@ -1791,6 +1911,7 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             make_loading_screen(originals / "files", disc)
             refresh_look_disc(originals / "files", image)
             step(3, total, "Converting the game files for the 3DS (only what changed)")
+            convert_audio(originals / "files", disc / "files")
             convert_files(disc, originals)
         else:
             step(2, total, "Extracting the disc (about a minute)")
@@ -1800,6 +1921,7 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             make_loading_screen(disc / "files", disc)
             refresh_look_disc(disc / "files", image)
             step(3, total, "Converting the game files for the 3DS (this takes a while)")
+            convert_audio(disc / "files", disc / "files")  # before the converter rewrites AudioRes
             convert_files(disc)
         step(4, total, "Building the CIA")
         cia = make_cia(work)

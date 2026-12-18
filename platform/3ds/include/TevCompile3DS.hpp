@@ -46,3 +46,7 @@ void rvlTevDefaultSwapTables(RvlTevDesc& rDesc);
 // False when no texture unit or combiner stage was available for part of the TEV; the program
 // then holds the stages that fitted.
 bool rvlTevCompile(const RvlTevDesc& rDesc, RvlTevProgram& rProgram);
+
+// As rvlTevCompile, reusing the program last compiled for pKey (a layout material) when the
+// description is the same; single-threaded callers only (the layouts' draw).
+bool rvlTevCompileCached(const RvlTevDesc& rDesc, RvlTevProgram& rProgram, const void* pKey);

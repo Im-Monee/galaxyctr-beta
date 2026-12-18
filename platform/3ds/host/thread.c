@@ -85,8 +85,55 @@ int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackS
     return 1;
 }
 
+// ##############################################################################################
+// # A thread on the third core                                                                 #
+// #                                                                                            #
+// # Only the New 3DS has a third core (core 2). Unlike the second core it is not shared with   #
+// # the system, so there is no time limit to ask for: the RSF only needs CanAccessCore2.       #
+// # Returns 0 on an Old 3DS or when the system refuses. A thread there must never touch game   #
+// # state.                                                                                     #
+// ##############################################################################################
+static Thread core2Thread(HostThreadEntry entry, void* arg, unsigned long stackSize, int priority, bool detached) {
+    bool isNew = false;
+    if (R_FAILED(APT_CheckNew3DS(&isNew)) || !isNew) {
+        return NULL;
+    }
+    ThreadStart* start = malloc(sizeof(ThreadStart));
+    start->entry = entry;
+    start->arg = arg;
+    Thread thread = threadCreate(threadTrampoline, start, stackSize, priority, 2, detached);
+    if (thread == NULL) {
+        hostLog("core 2: thread refused\n");
+        free(start);
+    }
+    return thread;
+}
+
+int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    return core2Thread(entry, arg, stackSize, IRQ_THREAD_PRIORITY, true) != NULL;
+}
+
+// The render worker (gfx.c): below the sound mixer and the loading screen on the same core, so
+// a frame's long run of draws never makes the sound wait (the mixer has about 50 ms of margin).
+#define CORE2_WORKER_PRIORITY 0x31
+
+// Joinable: it wakes up on its own (a timed wait), so at quit it must be stopped and waited for
+// before exit frees the heap its stack is on (stopHostThreads, main.c).
+void* hostCore2WorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    return core2Thread(entry, arg, stackSize, CORE2_WORKER_PRIORITY, false);
+}
+
+void hostThreadJoin(void* thread) {
+    threadJoin((Thread)thread, U64_MAX);
+    threadFree((Thread)thread);
+}
+
 void hostThreadExit(void) {
     threadExit(0);
+}
+
+void hostSleepMicroseconds(unsigned long microseconds) {
+    svcSleepThread((s64)microseconds * 1000);
 }
 
 // ##############################################################################################

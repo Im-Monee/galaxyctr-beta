@@ -167,14 +167,15 @@ void J2DGrafContext::fillBox(JGeometry::TBox2< f32 > const& rBox) {
         TVec3f(rBox.f.x, rBox.f.y, 0.0f),
         TVec3f(rBox.i.x, rBox.f.y, 0.0f),
     };
-    const u32 colors[6] = {
-        static_cast<u32>(mColorTL),
-        static_cast<u32>(mColorTR),
-        static_cast<u32>(mColorBR),
-        static_cast<u32>(mColorTL),
-        static_cast<u32>(mColorBR),
-        static_cast<u32>(mColorBL),
+    // As 0xRRGGBBAA for DirectDraw. TColor's u32 has its bytes reversed on the 3DS.
+    const JUtility::TColor* corners[6] = {
+        &mColorTL, &mColorTR, &mColorBR, &mColorTL, &mColorBR, &mColorBL,
     };
+    u32 colors[6];
+    for (int i = 0; i < 6; i++) {
+        const JUtility::TColor& c = *corners[i];
+        colors[i] = (static_cast< u32 >(c.r) << 24) | (c.g << 16) | (c.b << 8) | c.a;
+    }
     u8 equation, source, destination;
     int logic;
     GXToCitro3D::blendMode(mBoxPart.mType, mBoxPart.mSrcFactor, mBoxPart.mDestFactor, GX_LO_SET, equation, source, destination,

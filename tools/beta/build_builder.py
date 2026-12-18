@@ -54,8 +54,10 @@ SOURCE_FILES = (
     "tools/beta/builder_halo.py",
     "tools/beta/builder_loading.py",
     "tools/beta/builder_exeicon.py",
+    "tools/beta/builder_save.py",
     "branding/title.png",
     "tools/3ds/convert_smg_files.py",
+    "tools/3ds/nw4c_audio.py",
     "tools/3ds/cia_showcase.rsf",
     "tools/3ds/builder/*.py",
     "tools/3ds/native/*.py",  # the model readers builder_assets.py uses for the window's sky
@@ -74,7 +76,7 @@ SOURCE_FILES = (
 # # in galaxyctr_builder.py. Tkinter (the converter's own window) is left out: the builder     #
 # # never opens it.                                                                            #
 # ##############################################################################################
-SCANNED = ("tools/beta/*.py", "tools/3ds/convert_smg_files.py", "tools/3ds/builder/*.py", "tools/3ds/native/*.py")
+SCANNED = ("tools/beta/*.py", "tools/3ds/convert_smg_files.py", "tools/3ds/nw4c_audio.py", "tools/3ds/builder/*.py", "tools/3ds/native/*.py")
 EXTRA_MODULES = (
     "argparse", "array", "base64", "bisect", "bz2", "collections", "concurrent.futures", "contextlib",
     "copy", "csv", "ctypes", "dataclasses", "datetime", "decimal", "difflib", "enum", "fnmatch",
@@ -221,12 +223,12 @@ def main():
     if args.app:
         return pack_app(added, qt, key)
     terminal = "--windowed" if os.name == "nt" and qt else "--console"
-    command = [sys.executable, "-m", "PyInstaller", "--onefile", terminal, "--clean", "--noconfirm",
-               "--name", f"GalaxyCTR-Builder-{key}",
-               "--distpath", str(REPO / "build" / "beta" / "dist"),
-               "--workpath", str(REPO / "build" / "beta" / "pyinstaller"),
-               "--specpath", str(REPO / "build" / "beta")]
-    return pyinstaller(command, added, qt)
+    spec = ["--onefile", terminal, "--name", f"GalaxyCTR-Builder-{key}",
+            "--specpath", str(REPO / "build" / "beta")]
+    build = ["--clean", "--noconfirm",
+             "--distpath", str(REPO / "build" / "beta" / "dist"),
+             "--workpath", str(REPO / "build" / "beta" / "pyinstaller")]
+    return pyinstaller(spec, build, added, qt)
 
 
 # ##############################################################################################
@@ -248,28 +250,66 @@ def pack_app(added, qt, key):
         sys.exit("--app is for macOS only")
     if not qt:
         sys.exit("--app needs PySide6: an app without a window could not be used")
-    command = [sys.executable, "-m", "PyInstaller", "--onedir", "--windowed", "--clean", "--noconfirm",
-               "--name", APP_NAME, "--osx-bundle-identifier", "io.github.im-monee.galaxyctr-builder",
-               "--distpath", str(REPO / "build" / "beta" / "dist-app" / key),
-               "--workpath", str(REPO / "build" / "beta" / "pyinstaller-app"),
-               "--specpath", str(REPO / "build" / "beta" / "app-spec")]
-    return pyinstaller(command, added, qt)
+    spec = ["--onedir", "--windowed", "--name", APP_NAME,
+            "--osx-bundle-identifier", "io.github.im-monee.galaxyctr-builder",
+            "--specpath", str(REPO / "build" / "beta" / "app-spec")]
+    build = ["--clean", "--noconfirm",
+             "--distpath", str(REPO / "build" / "beta" / "dist-app" / key),
+             "--workpath", str(REPO / "build" / "beta" / "pyinstaller-app")]
+    return pyinstaller(spec, build, added, qt)
 
 
-def pyinstaller(command, added, qt):
+# ##############################################################################################
+# # Linux: the C++ library comes from the user's system                                          #
+# #                                                                                              #
+# # PyInstaller packs the runner's libstdc++ and libgcc_s (Ubuntu 22.04). The user's graphics    #
+# # driver is never packed: Mesa and its LLVM come from the user's system, and a newer Mesa      #
+# # needs a newer libstdc++ (Ubuntu 24.04's LLVM 20 asks for GLIBCXX_3.4.32, the packed one has  #
+# # 3.4.30). The older packed copy loads first, the driver does not load, and Qt stops with      #
+# # "Could not initialize GLX" (GitHub issue 7, Linux Mint 22, Mesa 25.2.8). The system's own    #
+# # copy is always at least as new: the program already needs the runner's glibc 2.35, and every #
+# # system with that glibc has a libstdc++ of GCC 12 or later.                                   #
+# ##############################################################################################
+SYSTEM_LIBRARIES = ("libstdc++.so", "libgcc_s.so")
+
+
+def pyinstaller(spec, build, added, qt):
     """Runs PyInstaller with the modules and files every builder program carries."""
     for module in stdlib_imports():
-        command += ["--hidden-import", module]
-    command += qt
+        spec += ["--hidden-import", module]
+    spec += qt
     try:
         import certifi  # noqa: F401 - only checked for: the launcher's HTTPS certificates on macOS
-        command += ["--hidden-import", "certifi", "--collect-data", "certifi"]
+        spec += ["--hidden-import", "certifi", "--collect-data", "certifi"]
     except ImportError:
         print("Note: certifi is not installed (pip install certifi); macOS builders need it for HTTPS.")
+    # pysar-core converts the sounds (tools/3ds/nw4c_audio.py): the library whole, its compiled
+    # parts and their companions, and zstandard, which it uses. Its playback (sounddevice and the
+    # PortAudio library) is never used by the builder and stays out. licenses/README.md: GPL-3.0.
+    try:
+        import pysar_core  # noqa: F401 - only checked for
+    except ImportError:
+        sys.exit("pysar-core is not installed (pip install pysar-core==0.1.0b1): the builder converts the sounds with it.")
+    spec += ["--collect-all", "pysar_core", "--collect-all", "zstandard", "--exclude-module", "sounddevice"]
     for item in added:
-        command += ["--add-data", item]
-    command.append(str(REPO / "tools" / "beta" / "launcher.py"))
-    return subprocess.call(command)
+        spec += ["--add-data", item]
+    script = str(REPO / "tools" / "beta" / "launcher.py")
+    if not sys.platform.startswith("linux"):
+        return subprocess.call([sys.executable, "-m", "PyInstaller", *spec, *build, script])
+    # On Linux the spec file is written first and the system libraries are taken out of it.
+    error = subprocess.call([sys.executable, "-m", "PyInstaller.utils.cliutils.makespec", *spec, script])
+    if error:
+        return error
+    folder = Path(spec[spec.index("--specpath") + 1])
+    spec_file = folder / f"{spec[spec.index('--name') + 1]}.spec"
+    text = spec_file.read_text(encoding="utf-8")
+    if "\npyz = PYZ(" not in text:
+        sys.exit(f"{spec_file}: no 'pyz = PYZ(' line to put the library filter before")
+    text = text.replace("\npyz = PYZ(", "\n# build_builder.py: the system's own C++ library (SYSTEM_LIBRARIES)\n"
+                        f"a.binaries = [b for b in a.binaries if not os.path.basename(b[0]).startswith({SYSTEM_LIBRARIES!r})]"
+                        "\npyz = PYZ(", 1)
+    spec_file.write_text("import os\n" + text, encoding="utf-8")
+    return subprocess.call([sys.executable, "-m", "PyInstaller", *build, str(spec_file)])
 
 
 if __name__ == "__main__":

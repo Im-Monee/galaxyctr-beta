@@ -48,7 +48,8 @@ The game is a **public beta**. It targets 30 FPS, and the busiest areas still ru
    saved in `install_guide.txt`.
 5. Install `cias/GalaxyCTR.cia` with FBI.
 
-Your saves are kept every time you run the builder.
+Your saves are kept every time you run the builder. To bring your Wii save, use *Convert a Wii
+save* in the builder's *Settings* ([details](docs/BUILDER.md#bringing-your-wii-save)).
 
 ## How to Update
 
@@ -63,6 +64,17 @@ If you chose to keep the game files, the update does not need the disc image and
 Ask in the [Discord server](https://discord.gg/Fftp79uaJ7). To report a bug, read
 [CONTRIBUTING.md](docs/CONTRIBUTING.md) first: it says which files to send and where to find them.
 
+## Help Develop GalaxyCTR
+
+The development team is open to new contributors. You do not need to be a programmer: testing,
+research, graphics investigation, tools and documentation all help. AI tools are welcome, as long
+as you test your work on real hardware.
+
+1. Read the [Development Roadmap](docs/ROADMAP.md) for the current priorities.
+2. Read the [documentation](docs/README.md), in particular [DETAILS.md](docs/DETAILS.md).
+3. Apply in the [Discord server](https://discord.gg/Fftp79uaJ7)'s `#development-applications`
+   channel, following its guidelines post.
+
 ## Documentation
 
 Everything else is in [docs/](docs/README.md): what the builder does step by step, how to build
@@ -73,6 +85,8 @@ the port from source, and the design of the port.
 The port stands on the work of [SMGCommunity / Petari](https://github.com/SMGCommunity/Petari),
 devkitPro and many others, listed in [docs/CREDITS.md](docs/CREDITS.md). The port's own code is
 under the [MIT License](LICENSE). Petari's code keeps its CC0 licence
-([LICENSE-Petari](LICENSE-Petari)).
+([LICENSE-Petari](LICENSE-Petari)). The builder executables carry
+[pysar-core](https://github.com/Ogu-99/pysar_backend), which is GPL-3.0, so they are distributed
+under the GPL-3.0 ([licenses/](licenses/README.md)).
 
 Super Mario Galaxy is a trademark of Nintendo. This project is not affiliated with Nintendo.

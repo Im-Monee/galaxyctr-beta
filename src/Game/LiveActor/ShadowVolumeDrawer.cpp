@@ -10,12 +10,39 @@
 // 3DS: GXToCitro3D.hpp, GX values as 3DS GPU values.
 #ifdef __3DS__
 #include "GXToCitro3D.hpp"
+#include "Game/LiveActor/LiveActor.hpp"
+#include "Game/LiveActor/ShadowController.hpp"
+#include "Game/Util/CameraUtil.hpp"
 #endif
 
 namespace {
     static Color8 sShapeColor(0xC0, 0xC0, 0, 4);
     static Color8 sDebugShapeColor(0xFF, 0, 0, 0x80);
 };  // namespace
+
+#ifdef __3DS__
+// ##############################################################################################
+// # Volume shadows of near actors only                                                         #
+// #                                                                                            #
+// # Each volume shadow is drawn twice (back faces, then front faces), and in Honey Bee Kingdom #
+// # the volume shadows took about 2.3 ms of every drawn frame on core 0 (CIA 0.24.4-0.24.6     #
+// # logs, many bees). Only the shadows of actors nearer the camera than kShadowVolumeFar are   #
+// # drawn (owner's choice, speed before far shadows). ShadowVolumeFlatModel draws on its own.  #
+// ##############################################################################################
+namespace {
+    const f32 kShadowVolumeFar = 4000.0f;
+
+    // Drawers made without a shadow controller (the electric rails' and the ring beams' volumes)
+    // have no host to measure: they are always drawn, as on the Wii.
+    bool isNearForShadowVolume(const ShadowController* pController) {
+        if (pController == nullptr) {
+            return true;
+        }
+        const LiveActor* host = pController->getHost();
+        return host == nullptr || MR::calcCameraDistanceZ(host->mPosition) < kShadowVolumeFar;
+    }
+}  // namespace
+#endif
 
 ShadowVolumeDrawInit::ShadowVolumeDrawInit() : NameObj("シャドウボリューム描画初期化") {
     MR::registerPreDrawFunction(MR::Functor(&MR::setupShadowVolumeDraw), MR::DrawType_ShadowVolume);
@@ -87,7 +114,11 @@ bool ShadowVolumeDrawer::isDraw() const {
 }
 
 void ShadowVolumeDrawer::draw() const {
+#ifdef __3DS__
+    if (isDraw() && isNearForShadowVolume(getController())) {
+#else
     if (isDraw()) {
+#endif
         loadModelDrawMtx();
 #ifdef __3DS__
         // The Wii counts in the destination alpha: back faces add the shape colour's 4

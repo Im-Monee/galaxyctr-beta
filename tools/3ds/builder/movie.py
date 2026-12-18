@@ -30,9 +30,15 @@ import tempfile
 VERSION = 0x3D50001  # H.264 + DSP-ADPCM; the Wii's THP is 0x11000
 ENCODED_WIDTH, ENCODED_HEIGHT = 400, 194
 PADDED_WIDTH, PADDED_HEIGHT = 512, 256
-# x264: baseline (what MVD decodes), one reference frame, an IDR every 4 seconds.
+# x264: baseline (what MVD decodes), one reference frame, an IDR at least every 2 seconds.
+# The decoder refused the first P picture after it started (CIA 0.25.9 log, "NAL unit type 1
+# refused") and showed nothing up to the next IDR, four seconds on: the movie stayed blue and its
+# pictures came late. It decodes well from its second IDR on, so the first three pictures are
+# all IDRs (-forced-idr makes the forced key pictures IDRs, not plain I pictures), and a refusal
+# later in the movie costs at most 2 seconds.
 X264 = ["-c:v", "libx264", "-profile:v", "baseline", "-level", "2.1", "-preset", "veryslow", "-crf", "27",
-        "-maxrate", "700k", "-bufsize", "1400k", "-x264-params", "ref=1:keyint=120:min-keyint=30:aud=1:repeat-headers=1"]
+        "-maxrate", "700k", "-bufsize", "1400k", "-force_key_frames", "expr:lt(n,3)", "-forced-idr", "1",
+        "-x264-params", "ref=1:keyint=60:min-keyint=30:aud=1:repeat-headers=1"]
 
 
 # ##############################################################################################

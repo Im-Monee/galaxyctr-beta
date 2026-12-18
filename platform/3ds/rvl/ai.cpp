@@ -12,6 +12,7 @@
 
 #include "host.h"
 #include "rvl_internal.h"
+#include "SysTimer3DS.hpp"
 
 static AIDCallback sCallback;
 static u32 sStart, sLength;
@@ -73,6 +74,8 @@ void AIStopDMA(void) {
 void rvlAIInterrupt() {
     while (sRunning && sOutput && hostAudioSlotFree()) {
         if (sStart != 0 && sLength != 0) {
+            // Profile timing (SysTimer3DS.hpp, type 74).
+            SysTimer3DS timer3DS(74);
             hostAudioQueue(reinterpret_cast< const short* >(sStart), sLength / 4);
         }
         if (sCallback == nullptr) {
