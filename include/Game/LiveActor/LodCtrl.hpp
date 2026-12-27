@@ -53,8 +53,11 @@ public:
     /* 0x28 */ const bool* _28;
     /* 0x2C */ s16 mViewGroupID;
     /* 0x30 */ ActorLightCtrl* mActorLightCtrl;
-#ifdef __3DS__
-    f32 mRadius3DS;  // the high model's bounding radius, scaled (-1 until calculated)
+#ifdef __OLD3DS__
+    bool isChosen3DS();
+
+    u8 mTurn3DS;    // of the 4 loops of a choice
+    u8 mViews3DS;   // the 4 bools above at the last choice, 0xFF for none
 #endif
 };
 

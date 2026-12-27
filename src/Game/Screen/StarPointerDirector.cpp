@@ -64,7 +64,9 @@ void StarPointerDirector::update() {
 
     if (mGuidance != nullptr) {
         mGuidance->movement();
+#ifndef __3DS__  // 3DS port: never drawn (below), so its panes need no matrices
         mGuidance->calcAnim();
+#endif
     }
 }
 

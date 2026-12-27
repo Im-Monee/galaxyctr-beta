@@ -464,12 +464,24 @@ void LayoutManager::unbindPaneCtrlAnimSub(u32& rIndex, nw4r::lyt::AnimTransform*
     }
 }
 
+#ifdef __OLD3DS__
+// Set by GameScene::calcAnim around the scene's list in a loop that will not be drawn.
+bool gRvl3DSSkipLayoutMtx;
+#endif
+
 void LayoutManager::calcAnimWithoutLocationAdjust(const nw4r::lyt::DrawInfo& rDrawInfo) {
     u32 index = 0;
     animateRecursive(index, mLayout->mpRootPane);
     if (mIsScreenHidden) {
         return;
     }
+#ifdef __OLD3DS__
+    // The panes still take the animations' values: the last ones of an animation would be lost
+    // if another one began before the next picture.
+    if (gRvl3DSSkipLayoutMtx) {
+        return;
+    }
+#endif
 
     mLayout->CalculateMtx(rDrawInfo);
     for (u32 i = 0; i < mPaneCount; i++) {

@@ -1867,6 +1867,22 @@ void J3DPEBlockFull::reset(J3DPEBlock* pBlock) {
     }
 }
 
+#ifdef __3DS__
+// The camera x the joint, for the materials of 1 model (J3DModel::calcMaterial): most of them, and
+// all the reflections of a material, have the same joint. 0 when nothing is kept.
+const f32 (*gRvl3DSViewJointOf)[4];
+bool gRvl3DSKeepsViewJoint;
+static Mtx sViewJoint;
+
+static void concatView(const Mtx modelMtx, Mtx viewMtx) {
+    if (gRvl3DSViewJointOf != modelMtx || !gRvl3DSKeepsViewJoint) {
+        PSMTXConcat(j3dSys.getViewMtx(), modelMtx, sViewJoint);
+        gRvl3DSViewJointOf = modelMtx;
+    }
+    PSMTXCopy(sViewJoint, viewMtx);
+}
+#endif
+
 void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
     Mtx viewMtx;
 
@@ -1881,7 +1897,11 @@ void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
             case J3DTexMtxMode_Envmap:
 
                 if (j3dSys.checkFlag(8) == 0) {
+#ifdef __3DS__
+                    concatView(modelMtx, viewMtx);
+#else
                     PSMTXConcat(j3dSys.getViewMtx(), modelMtx, viewMtx);
+#endif
                 } else {
                     PSMTXCopy(j3dSys.getViewMtx(), viewMtx);
                 }
@@ -1901,7 +1921,11 @@ void J3DTexGenBlockPatched::calc(const Mtx modelMtx) {
             case J3DTexMtxMode_ViewProjmapBasic:
             case J3DTexMtxMode_ViewProjmap:
                 if (j3dSys.checkFlag(4) == 0) {
+#ifdef __3DS__
+                    concatView(modelMtx, viewMtx);
+#else
                     PSMTXConcat(j3dSys.getViewMtx(), modelMtx, viewMtx);
+#endif
                     mTexMtx[i]->calc(viewMtx);
                 } else {
                     mTexMtx[i]->calc(j3dSys.getViewMtx());

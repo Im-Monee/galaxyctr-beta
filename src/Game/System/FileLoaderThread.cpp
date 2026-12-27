@@ -2,13 +2,14 @@
 #include "Game/System/FileRipper.hpp"
 #include "Game/Util/FileUtil.hpp"
 // 3DS: headers the 3DS code of this file uses (SingletonHolder.hpp, HeapMemoryWatcher.hpp,
-// MemoryUtil.hpp, JKRSolidHeap.hpp, dvd.h).
+// MemoryUtil.hpp, JKRSolidHeap.hpp, dvd.h, and host.h, the port's host interface).
 #ifdef __3DS__
 #include "Game/Util/SingletonHolder.hpp"
 #include "Game/System/HeapMemoryWatcher.hpp"
 #include "Game/Util/MemoryUtil.hpp"
 #include <JSystem/JKernel/JKRSolidHeap.hpp>
 #include <revolution/dvd.h>
+#include "host.h"
 #endif
 
 namespace {
@@ -40,9 +41,25 @@ namespace {
         if (entry->mContext != nullptr || entry->mHeap != fileCache || fileCache == nullptr) {
             return;
         }
-        const s32 kOverhead = 0x1000;  // the archive's objects, allocated with it
-        const s32 needed = static_cast< s32 >(sizeInMemory(pInfo->mFileName)) + kOverhead;
-        if (needed <= fileCache->getFreeSize()) {
+        const s32 size = static_cast< s32 >(sizeInMemory(pInfo->mFileName));
+        s32 needed = size + 0x1000;  // the archive's objects, allocated with it
+        s32 room = fileCache->getFreeSize();
+        if (hostLowMemory()) {
+            // The models and animations the main thread makes from an archive go to the same
+            // heap later: about 10% of its size, up to all of it for a small one. What the
+            // archives already there still need counts too: this thread loads far ahead of the
+            // main one, and 14 galaxies stopped with a full file cache on an Old 3DS.
+            static s32 sPlanned, sUsed;
+            const s32 all = static_cast< s32 >(fileCache->mSize);
+            if (all - room < sUsed) {
+                sPlanned = 0;  // a new file cache
+            }
+            sUsed = all - room;
+            needed = size + size / 100 * 15 + 0x2000;
+            room = all - sPlanned < room ? all - sPlanned : room;
+            sPlanned += needed <= room ? needed : 0;
+        }
+        if (needed <= room) {
             return;
         }
         JKRHeap* napa = MR::getSceneHeapNapa();

@@ -3,7 +3,14 @@
 #include "Game/Map/LightFunction.hpp"
 #include "Game/Map/LightZoneDataHolder.hpp"
 
+#ifdef __3DS__
+u32 gRvl3DSAreaChanges;
+#endif
+
 LightAreaHolder::LightAreaHolder(s32 maxNum, const char* pName) : AreaObjMgr(maxNum, pName) {
+#ifdef __3DS__  // until the areas of this scene are all there
+    gRvl3DSAreaChanges = 0;
+#endif
     LightFunction::registerLightAreaHolder(this);
 }
 
@@ -58,4 +65,13 @@ void LightAreaHolder::sort() {
             mArray[selected] = pOriginal;
         }
     }
+#ifdef __3DS__
+    static u32 sScene;
+    gRvl3DSAreaChanges = ++sScene << 20;
+    for (s32 i = 0; i < mArray.size(); i++) {
+        if (mArray[i]->getFollowMtx() != nullptr) {
+            gRvl3DSAreaChanges = 0;
+        }
+    }
+#endif
 }

@@ -69,6 +69,9 @@ namespace MR {
         for (u16 i = 0; i < jointNum; i++) {
             pModelData->getJointNodePointer(i)->setCallBack(nullptr);
         }
+#ifdef __3DS__
+        pModelData->mCallBackNum = 0;
+#endif
     }
 
     J3DModel* getJ3DModel(const LiveActor* pActor) {

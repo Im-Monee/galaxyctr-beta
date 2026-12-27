@@ -86,6 +86,9 @@ void hostLoadingFinish(void);
 // # timed screenshots and captures, A/B switches that turn parts of the renderer off to time   #
 // # them. Showcase and beta builds ignore the file (showcase.h).                               #
 // ##############################################################################################
+// SMG_SHOWCASE (showcase.h), read while running. Every build has the same code then, and its
+// functions stay where tools/3ds/hot_functions.ld wants them.
+extern const int gHostShowcase;
 // Debug options from sdmc:/smg/debug.txt (debug.c).
 void hostDebugInit(void);
 // True while the "turbo" retraces run (retraces come as fast as possible, nothing is drawn).
@@ -144,7 +147,7 @@ int hostDebugListCache(void);
 int hostDebugGpuPath(void);  // gpu=0 (or gpu=f<frame>): draws sent without the GPU path, for A/B checks
 unsigned long hostDebugDrawDistance(void);  // drawdist=<units>: 3D draws beyond are dropped (0: off)
 int hostDebugMixCore(void);              // mixcore=0: mixes sound on core 0 (default is core 2)
-int hostDebugRenderThread(void);         // renderthread=0: draws reach the GPU from core 0 (default: core 2)
+int hostDebugRenderThread(void);         // renderthread=0: no render worker, core 0 draws (gfx.c)
 int hostDebugAudio(void);                // audio=0: no sound output (on by default)
 int hostDebugSky(void);                  // sky=0: sky actors not drawn (drawn by default)
 int hostDebugJ3dSkip(void);              // j3dskip=1: J3D model packets not drawn (A/B timing)
@@ -153,7 +156,8 @@ int hostDebugAir(void);                  // air=0: air actors (atmosphere) are n
 unsigned long hostDebugAudioDump(void);  // audiodump=<seconds>: output written to sdmc:/smg/audio.wav
 int hostDebugCpuClip(void);  // cpuclip=1: native draws crossing the guard band or the near plane are clipped on the CPU
 int hostDebugGpuKick(void);  // gpukick=0: the GPU starts on a frame only at its end (C3D_FrameEnd)
-int hostDebugFarClip(void);  // farclip=<m>: actors clip past this many metres (default the Wii's; 96 MB: 300; 0: the Wii distances)
+// farclip=<m>: actors clip past this many metres (default 0: the Wii distances)
+int hostDebugFarClip(void);
 int hostDebugMerge(void);  // merge=0: every draw is its own draw call
 // debug.txt "shot=f350": the frame number when that frame is due, else 0.
 unsigned long hostDebugShotFrameDue(void);
@@ -197,6 +201,7 @@ void hostAudioShutdown(void);
 #define HOST_STREAM_LOADING 0   // blocks still being read ahead
 #define HOST_STREAM_READY 1     // can start (or is playing)
 #define HOST_STREAM_FINISHED 2  // played to the end or stopped: close it
+#define HOST_STREAM_FAILED 3    // its file could not be read: close it
 // The file of the stream sound with this JAudio name; 0 when the archive has none.
 int hostBcsarStreamPath(const char* name, char* pPath, unsigned long size);
 // The archive's index (bcsar.c, built the first time it is asked for), or NULL without one.
@@ -221,9 +226,9 @@ void hostNw4cLogStats(void);
 // Allocates the read-ahead buffers and starts the stream thread; 0 when that fails.
 int hostStreamInit(void);
 void hostStreamShutdown(void);
-// Opens a stream (channels paused, read-ahead starts); returns its id, or -1.
+// Takes a slot for a stream and returns its id, or -1 with none free. The stream thread opens
+// the file and reads ahead (channels paused): hostStreamStatus tells when it can start.
 int hostStreamOpen(const char* path, const char* name);
-int hostStreamChannels(int id);
 void hostStreamStart(int id);
 void hostStreamPause(int id, int paused);
 // Fades out over that many DSP frames (about 5 ms each), then finishes.
@@ -232,6 +237,7 @@ void hostStreamStop(int id, unsigned fadeFrames);
 void hostStreamSetParams(int id, int channel, float volume, float pan, float pitch);
 // One of HOST_STREAM_*; *pPosition is the playing sample, *pLoops the loops completed.
 int hostStreamStatus(int id, unsigned* pPosition, unsigned* pLoops);
+// Only for a finished or failed stream: the stream thread reads the file of any other.
 void hostStreamClose(int id);
 // From the ndsp callback (audio.c) after every DSP frame.
 void hostStreamFrame(void);
@@ -286,15 +292,26 @@ void rvlShutdown(void);
 unsigned long hostGetFreeMemory(void);
 // Deepest use of the main (game) thread's stack so far, in bytes.
 unsigned long hostMainStackUsed(void);
+// Logs where the program and the heaps are, and what a read outside the cache costs (system.c).
+void hostLogMemoryCosts(void);
 // True in the 96 MB of an Old 3DS (the New models have 124 MB): smaller arenas, file cache and textures.
 int hostLowMemory(void);
+// Old 3DS light mode: the speed cuts, on only in builds with __OLD3DS__ (tools/3ds/configure.py)
+// and in the 96 MB of an Old 3DS. Cuts that are whole blocks use #ifdef __OLD3DS__ directly.
+// The reductions of 25 Dec 2026 (PENDING_DECOMP_CHANGES.md) no longer ask: every model has them.
+#ifdef __OLD3DS__
+#define OLD3DS_LIGHT_MODE() hostLowMemory()
+#else
+#define OLD3DS_LIGHT_MODE() 0
+#endif
 void* hostAllocAligned(unsigned long size, unsigned long alignment);
 // True if [address, address + size) is memory the game may read (program or heap).
 int hostIsValidRange(unsigned long address, unsigned long size);
 // Bounds of the heap the game memory lives in.
 void hostGetHeapRange(unsigned long* pStart, unsigned long* pEnd);
-// Memory the GPU can read (never freed by its users here).
+// Memory the GPU can read.
 void* hostLinearAlloc(unsigned long size);
+void hostLinearFree(void* memory);
 
 // ##############################################################################################
 // # Clock, Mii data                                                                            #
@@ -327,10 +344,10 @@ void hostSleepMicroseconds(unsigned long microseconds);
 int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
 // The same on the third core (New 3DS only); returns 0 on an Old 3DS or if the system refuses.
 int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
-// The same at a lower priority than the sound's threads there (gfx.c's render worker). Returns
-// the thread for hostThreadJoin, or NULL.
-void* hostCore2WorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
-// Waits until a thread from hostCore2WorkerCreate has returned from its entry, then frees it.
+// gfx.c's render worker, at a lower priority than the sound's threads: on the third core, or on
+// the second with the 96 MB of an Old 3DS. Returns the thread for hostThreadJoin, or NULL.
+void* hostWorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
+// Waits until a thread from hostWorkerCreate has returned from its entry, then frees it.
 void hostThreadJoin(void* thread);
 void* hostSemaphoreCreate(void);
 void hostSemaphoreWait(void* sem);
@@ -358,6 +375,7 @@ int hostInterruptPending(void);
 unsigned hostInterruptPeek(void);
 // Blocks until at least one interrupt is pending (used when no game thread can run).
 void hostInterruptWait(void);
+unsigned long long hostInterruptTakeIdleTicks(void);  // spent in it since the last call
 // Raises HOST_IRQ_TIMER once the system tick reaches the deadline (0 disables the timer).
 void hostInterruptSetTimer(unsigned long long deadlineTick);
 // Number of top-screen vertical blanks so far.
@@ -395,6 +413,8 @@ void* hostDirOpen(const char* path);
 // Returns 0 when the directory has no more entries.
 int hostDirNext(void* dir, char* pName, unsigned long nameSize, int* pIsDir);
 void hostDirClose(void* dir);
+// The game files the file cache's index lists, whole paths (fs.c). NULL with no file cache.
+const char** hostFileCacheGamePaths(unsigned long* pCount);
 void* hostFileOpen(const char* path);
 long hostFileSize(void* file);
 long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offset);
@@ -414,12 +434,15 @@ void hostFileClose(void* file);
 // Plain files on the SD card, by full path (used for the emulated Wii NAND).
 // hostPathType: 0 missing, 1 file, 2 directory. Access: 1 read, 2 write, 3 read/write.
 int hostPathType(const char* path);
+// A FILE to read in large pieces, NULL when missing.
+void* hostFileOpenUnbuffered(const char* path);
 void* hostFileOpenMode(const char* path, int access);
 long hostFileReadNext(void* file, void* pDst, unsigned long size);
 long hostFileWriteNext(void* file, const void* pSrc, unsigned long size);
 // Size and close of a file from hostFileOpenMode (not hostFileSize/hostFileClose, which take disc files).
 long hostFileSizeMode(void* file);
-void hostFileCloseMode(void* file);
+// written: 1 also waits for the card and checks it took everything (0 on success, else -1).
+int hostFileCloseMode(void* file, int written);
 // These create missing parent directories; they return 0 on success.
 int hostFileCreate(const char* path);
 int hostDirCreate(const char* path);
@@ -511,8 +534,10 @@ void hostGfxTextureDestroy(void* texture);
 // Writes a texture as it is in memory (16-byte header "TTEX", format, width, height, then the
 // GPU's tiled data) to the SD card. For one-off checks of what the GPU drew into a capture.
 void hostGfxSaveTexture(void* texture, const char* path);
-// Frees a texture at once. Only for textures no draw of the current frame uses: the GPU has
-// finished the earlier frames when a frame starts.
+// Until the GPU has finished every frame before the one being drawn. A frame starts without
+// waiting for it: this comes before writing over a texture an earlier frame used.
+void hostGfxWaitForGpu(void);
+// Frees a texture at once. Only one last used in a frame up to hostGfxCompletedFrameId.
 void hostGfxTextureDestroyNow(void* texture);
 // Frame ids for texture lifetimes: the frame being recorded now, and the last frame the GPU has
 // finished. A texture last used in a frame up to the finished one can be destroyed at once.
@@ -520,6 +545,12 @@ unsigned long hostGfxFrameId(void);
 unsigned long hostGfxCompletedFrameId(void);
 // Free linear memory (textures, vertex and command buffers), in bytes.
 unsigned long hostGfxLinearFree(void);
+// The same of the video memory. It never looks short where textures do not go there (gfx.c,
+// "Textures in the video memory").
+unsigned long hostGfxVideoFree(void);
+// Which memory a texture takes. One still moving must not be destroyed at once.
+enum { HOST_TEXTURE_MAIN, HOST_TEXTURE_VIDEO, HOST_TEXTURE_MOVING };
+int hostGfxTexturePlace(void* texture);
 // A texture from texels already in the GPU's layout (the converter's texreduce.py): power-of-two
 // size, nativeFormat 0 ETC1, 1 ETC1A4, 2 LA4.
 void* hostGfxTextureCreateNative(const void* pData, int nativeFormat, unsigned width, unsigned height, int wrapS, int wrapT, int linear,
@@ -538,8 +569,11 @@ void* hostGfxTextureCreateMipmap(const unsigned long* pPixels, unsigned width, u
 // # and the Wii frame buffer reads (EFB peeks).                                                #
 // ##############################################################################################
 void hostGfxInit(void);
-// Stops gfx.c's render worker on core 2 once its draws have run (at quit).
+// Starts gfx.c's render worker, once debug.txt is read (renderthread=0: none).
+void hostGfxStartWorker(void);
+// Stops gfx.c's render worker once its draws have run (at quit).
 void hostGfxStopWorker(void);
+void hostGfxRetrace(void);  // every retrace, game side: ends a frame that waited for it
 // Draws a triangle list.
 #define HOST_GFX_TRIANGLES 0
 #define HOST_GFX_STRIP 1
@@ -552,6 +586,10 @@ void hostGfxDraw(const HostGfxVertex* pVertices, unsigned long count, const unsi
 // The vertices of the last hostGfxDraw again, with other indices or material: no copy of them.
 // Zero when that draw left none to use (clipped, none left this frame): call hostGfxDraw then.
 int hostGfxDrawAgain(const unsigned short* pIndices, unsigned long indexCount, int primitive, const HostGfxState* pState);
+// The same for vertices the caller put in the arena itself (hostGfxArenaAlloc, for this frame),
+// turned to the 3DS target already (WaterRender3DS::putVertex). Nothing with HOST_GFX_NO_ARENA.
+void hostGfxDrawFilled(unsigned long first, const unsigned short* pIndices,
+                       unsigned long indexCount, int primitive, const HostGfxState* pState);
 // Non-zero holds the GPU kicks between draws (a 2D layout drawn whole, gfx.c); nested calls count.
 void hostGfxHoldKicks(int hold);
 // Reads one emulated Wii framebuffer pixel. Returns nonzero when the coordinate is valid.
@@ -579,8 +617,7 @@ typedef struct {
     float clip[4][4];
     float palette[30][4];
     float texmtx[9][4];
-    float texpost[9][4];
-    float texfinal[6][4];
+    float texfinal[6][4];  // finalMask's units: s and t after the divide, as rows for (s, t, 1, 0)
     float material[4], ambient[4], maskmat[4], maskamb[4], masklit[4];
     float srtg[4];         // 1 where the unit's coordinates are the lit colour's red and green (GX_TG_SRTG)
     float lights[30][4];
@@ -595,30 +632,43 @@ typedef struct {
     // combiner sources are swapped to match (native_submit.cpp, swapProjectedUnit).
     unsigned char inputSwap;
     // Texture units the draw uses (0-3): picks the shader's entry point (gfx.c beginDraw), and
-    // the matrices of the units past it are neither sent nor read.
+    // the matrices of the units past it are neither filled in, sent nor read.
     unsigned char unitCount;
+    // Units with rows in texfinal (bit u): a screen capture, a displaced sample. The others keep
+    // their s and t.
+    unsigned char finalMask;
 } HostGfxTransform;
 
-// Model vertices live in the vertex arena (linear memory the GPU reads directly). Persistent
-// allocations stay until the arena is emptied, which bumps hostGfxArenaEpoch (at a frame start,
-// after an allocation failed for lack of room); the others last for the current frame. Returns
-// the first vertex's arena index and sets *ppOut, or HOST_GFX_NO_ARENA (no room, or the frame
-// is dropped). The caller fills the vertices before drawing them in this frame.
+// Model vertices live in the vertex arena (linear memory the GPU reads directly). Returns the
+// first vertex's arena index and sets *ppOut, or HOST_GFX_NO_ARENA (no room, or the frame is
+// dropped). The caller fills the vertices before drawing them in this frame.
 #define HOST_GFX_NO_ARENA 0xFFFFFFFFul
-// persistent: HOST_GFX_ARENA_FRAME (this frame), HOST_GFX_ARENA_KEEP (kept), or
-// HOST_GFX_ARENA_MODEL_FRAME: this frame's, for a model, which leaves the last vertices of the
-// frame's room to the 2D draws (layouts and their text come last in a frame).
+// kind: HOST_GFX_ARENA_FRAME (this frame), or HOST_GFX_ARENA_MODEL_FRAME: this frame's, for a
+// model, which leaves the last vertices of the frame's room to the 2D draws (layouts and their
+// text come last in a frame). A native job has vertices of its own: HOST_GFX_ARENA_KEEP, only
+// there, means until hostGfxJobVertexEpoch changes, at a frame's start.
 #define HOST_GFX_ARENA_FRAME 0
 #define HOST_GFX_ARENA_KEEP 1
 #define HOST_GFX_ARENA_MODEL_FRAME 2
-unsigned long hostGfxArenaAlloc(unsigned long count, int persistent, HostGfxModelVertex** ppOut);
-// Persistent vertices in the compact form: the first HOST_GFX_COMPACT_VERTEX bytes of a
-// HostGfxModelVertex (position, normal, colour, rows, unit 0's input), for vertices whose units 1
-// and 2 take no input (tex[1] and tex[2] are 0, 0, 1: the GPU reads them as fixed values). Sets
-// *ppOut to the first vertex's bytes, the next at HOST_GFX_COMPACT_VERTEX bytes on.
+unsigned long hostGfxArenaAlloc(unsigned long count, int kind, HostGfxModelVertex** ppOut);
+// Vertices kept across frames, with room for the indices that draw them (relative to the arena
+// index % 65536 = 0). They stay while hostGfxArenaHolds(first, epoch), with the number
+// hostGfxArenaEpochOf(first) gives now: when room is needed those not drawn lately go (gfx.c,
+// "The pieces of the kept models"). hostGfxArenaUse is the same question before a draw, and
+// keeps them from going. compact: the first HOST_GFX_COMPACT_VERTEX bytes of a
+// HostGfxModelVertex each (position, normal, colour, rows, unit 0's input), for vertices whose
+// units 1 and 2 take no input (tex[1] and tex[2] are 0, 0, 1: the GPU reads them as fixed
+// values). ppOut: the first vertex's bytes.
 #define HOST_GFX_COMPACT_VERTEX 44
-unsigned long hostGfxArenaAllocCompact(unsigned long count, unsigned char** ppOut);
-unsigned long hostGfxArenaEpoch(void);
+unsigned long hostGfxArenaAllocKept(unsigned long count, unsigned long indexCount, int compact,
+                                    unsigned char** ppOut, unsigned short** ppIndices);
+unsigned long hostGfxArenaEpochOf(unsigned long index);  // 0 for a frame's vertices
+int hostGfxArenaHolds(unsigned long index, unsigned long epoch);
+int hostGfxArenaUse(unsigned long index, unsigned long epoch);
+unsigned long hostGfxArenaEpoch(void);  // times all of them went
+unsigned long hostGfxArenaFreed(void);  // times some of them went
+int hostGfxArenaIsKept(unsigned long index);  // persistent vertices, not this frame's
+unsigned long hostGfxJobVertexEpoch(void);
 // Empties the persistent arena at the next drawn frame's start (a scene ends: its models go).
 void hostGfxArenaReset(void);
 // The bytes of the vertex at an arena index (valid while the allocation is), and the size of a
@@ -668,9 +718,6 @@ int hostClipPolygon(unsigned char* pPolygon, int count, unsigned size, HostClipL
 void hostGfxDrawArena(unsigned long first, const unsigned short* pIndices, unsigned long count, int primitive, const HostGfxState* pState,
                       const HostGfxTransform* pTransform, unsigned long transformVersion);
 
-// Persistent triangle list indices (emptied with the persistent vertices), relative to the
-// arena window (65536 vertices) their vertices are in; NULL when there is no room.
-unsigned short* hostGfxIndexAlloc(unsigned long count);
 // Triangle indices for vertices in the current frame's transient arena window.
 unsigned short* hostGfxIndexAllocTransient(unsigned long count);
 // Draws a triangle list of persistent indices whose vertices are in the window of arena index first.
@@ -681,9 +728,10 @@ void hostGfxDrawIndexed(unsigned long first, const unsigned short* pIndices, uns
 int hostGfxDrawNativeIndexed(unsigned long first, const unsigned short* pIndices, unsigned long count, const HostGfxState* pState,
                              const HostGfxTransform* pTransform, unsigned long transformVersion);
 // A native draw worked out and drawn by the render worker (gx/native_submit.cpp): job(arg) runs
-// there after the draws handed over before it, or at once on core 0 without the worker. Takes one
-// native draw of the frame's budget. Returns the job's number for hostGfxWaitForJob, or 0 when the
-// frame is dropped or the budget spent (the job never runs). While a job runs, hostGfxDrawArena,
+// there after the draws handed over before it. Without the worker core 0 runs it later, before
+// the next draw of another kind (gfx.c, "Native jobs together"). Takes one native draw of the
+// frame's budget. Returns the job's number for hostGfxWaitForJob, or 0 when the frame is dropped
+// or the budget spent (the job never runs). While a job runs, hostGfxDrawArena,
 // hostGfxDrawNativeIndexed, hostGfxArenaAlloc (frame vertices) and hostGfxIndexAllocTransient
 // work on the worker's own part of the frame's buffers.
 unsigned long hostGfxRunNativeJob(void (*job)(void*), void* arg);
@@ -724,6 +772,8 @@ float hostPerfDetail(void);
 // Logs the loops and frames drawn since the last call, the late loops and the detail level.
 void hostGfxLogPacing(void);
 int hostGfxFallingBehind(void);  // the game is drawing one loop in three: draws worth less go first
+// Logs and resets the time of each part of a draw's state setup (profile=1, gfx.c).
+void hostGfxLogDrawParts(void);
 // Native draw submissions since the last call: calls, ticks setting up state and uniforms, ticks
 // in C3D_DrawElements, uniform vectors sent and texture binds.
 void hostGfxTakeSubmitStats(unsigned long* pCalls, unsigned long long* pStateTicks, unsigned long long* pDrawTicks,

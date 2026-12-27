@@ -40,6 +40,7 @@ void rvlVIRetraceInterrupt() {
     }
 
     sRetraceCount++;
+    hostGfxRetrace();
 
     if (sPreRetraceCallback != nullptr) {
         sPreRetraceCallback(sRetraceCount);

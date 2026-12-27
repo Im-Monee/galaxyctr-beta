@@ -17,6 +17,9 @@ bool JointController::calcJointMatrixAfterChild(TPos3f* pMtx, const JointControl
 }
 
 void JointController::registerCallBack() {
+#ifdef __3DS__
+    mModel->getModelData()->mCallBackNum += mJoint->getCallBack() == nullptr;
+#endif
     mJoint->setCallBack(staticCallBack);
     mJoint->mCallBackUserData = this;
 }
@@ -60,6 +63,9 @@ int JointController::staticCallBack(J3DJoint* pJoint, int timing) {
 
     if (timing == 1) {
         pController->calcJointMatrixAfterChildAndSetSystem(pJoint);
+#ifdef __3DS__
+        pController->mModel->getModelData()->mCallBackNum -= pJoint->getCallBack() != nullptr;
+#endif
         pJoint->setCallBack(nullptr);
         pJoint->mCallBackUserData = nullptr;
     }

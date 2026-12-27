@@ -321,7 +321,7 @@ bool rvlTevCompile(const RvlTevDesc& rDesc, RvlTevProgram& rProgram) {
 // # chosen by the caller's key (the material), each with the whole description it was         #
 // # compiled from. The program is reused only when the new description is the same byte for   #
 // # byte; an animated colour or another material in the slot compiles again. The comparison   #
-// # skips the padding byte before registers, which nothing writes.                             #
+// # skips the padding before registers, which nothing writes.                                  #
 // ##############################################################################################
 namespace {
     struct CachedProgram {

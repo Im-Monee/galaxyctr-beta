@@ -14,6 +14,11 @@
 void rvlNativeSnapshot(J3DModel* pModel, u16 material);
 #endif
 
+#ifdef __OLD3DS__
+bool rvlNativeSnapshotKept(const J3DModel* pModel, u16 material);
+extern const bool* gRvl3DSStillMaterials;  // J3DModel.cpp
+#endif
+
 void DisplayListMaker_FORCE_MATCH_INLINE(J3DTexture* pTexture, const ResTIMG& rTexture) {
     pTexture->setResTIMG(0, rTexture);
 }
@@ -25,6 +30,10 @@ DisplayListMaker::DisplayListMaker(J3DModel* pModel, const ResourceHolder* pResH
     MR::zeroMemory(mPrgFlag, materialNum * sizeof(u32));
     MR::zeroMemory(mCurFlag, materialNum * sizeof(u32));
     mMaterialCtrl.init(materialNum * 4);
+#ifdef __OLD3DS__
+    mMaterialsChecked = false;
+    mAnimationStarted = true;
+#endif
 }
 
 void DisplayListMaker::update() {
@@ -32,9 +41,19 @@ void DisplayListMaker::update() {
 }
 
 void DisplayListMaker::diff() {
+#ifdef __3DS__  // once for the whole model: each one lets the other threads in
+    MR::ProhibitSchedulerAndInterrupts prohibit(false);
+#endif
     for (u16 i = 0; i < mModel->getModelData()->getMaterialNum(); i++) {
+#ifdef __OLD3DS__
+        if (gRvl3DSStillMaterials != nullptr && gRvl3DSStillMaterials[i]) {
+            continue;
+        }
+#endif
         if (mCurFlag[i]) {
+#ifndef __3DS__
             MR::ProhibitSchedulerAndInterrupts prohibit(false);
+#endif
             j3dSys.setMatPacket(mModel->getMatPacket(i));
             mModel->getModelData()->getMaterialNodePointer(i)->diff(getDiffFlag(i));
 #ifdef __3DS__
@@ -43,6 +62,39 @@ void DisplayListMaker::diff() {
         }
     }
 }
+
+#ifdef __OLD3DS__
+// ##############################################################################################
+// # Materials that would come out the same                                                     #
+// #                                                                                            #
+// # movingFlags are the kinds of animation that gave new values since this instance's last     #
+// # calculation (ModelManager::findMovingFlags). A material changed only by the other kinds    #
+// # keeps its snapshot, which holds exactly what the calculation would give. Not a material a  #
+// # MaterialCtrl or the camera changes (mPrgFlag), and none when an animation has started: a   #
+// # stopped one is calculated without a snapshot. Only for a model alone with its data (the    #
+// # castle garden, not the Toads): copies share the materials, and a copy without one of the   #
+// # animations draws with what the last calculated copy left there.                            #
+// ##############################################################################################
+const bool* DisplayListMaker::findStillMaterials(u32 movingFlags) {
+    static bool sStill[256];
+    const bool isStarted = mAnimationStarted;
+    mAnimationStarted = false;
+    // The kinds of animation: bpk, btk, btp and brk.
+    const u32 animationFlags = J3DDiffFlag_MatColor | 0x200 | 0x20000 | J3DDiffFlag_TevReg;
+    const J3DModelData* pData = mModel->getModelData();
+    const u16 materialNum = pData->getMaterialNum();
+    if (isStarted || !mMaterialsChecked || pData->mModelNum != 1 || materialNum > ARRAY_SIZE(sStill)) {
+        return nullptr;
+    }
+    for (u16 i = 0; i < materialNum; i++) {
+        const u32 flag = mCurFlag[i];
+        sStill[i] = flag != 0 && mPrgFlag[i] == 0 && (flag & ~animationFlags) == 0 &&
+                    (getDiffFlag(i) & movingFlags) == 0 &&
+                    rvlNativeSnapshotKept(mModel, i);
+    }
+    return sStill;
+}
+#endif
 
 void DisplayListMaker::newDifferedDisplayList() {
     checkMaterial();
@@ -117,6 +169,9 @@ void DisplayListMaker::offCurFlagBpk(const J3DAnmBase* pAnm) {
 }
 
 void DisplayListMaker::onCurFlagBtp(const J3DAnmBase* pAnm) {
+#ifdef __OLD3DS__
+    mAnimationStarted = true;
+#endif
     MR::onDiffFlagBtp(mCurFlag, static_cast< const J3DAnmTexPattern* >(pAnm), "");
 }
 
@@ -125,6 +180,9 @@ void DisplayListMaker::offCurFlagBtp(const J3DAnmBase* pAnm) {
 }
 
 void DisplayListMaker::onCurFlagBtk(const J3DAnmBase* pAnm) {
+#ifdef __OLD3DS__
+    mAnimationStarted = true;
+#endif
     MR::onDiffFlagBtk(mCurFlag, static_cast< const J3DAnmTextureSRTKey* >(pAnm), "");
 }
 
@@ -133,6 +191,9 @@ void DisplayListMaker::offCurFlagBtk(const J3DAnmBase* pAnm) {
 }
 
 void DisplayListMaker::onCurFlagBrk(const J3DAnmBase* pAnm) {
+#ifdef __OLD3DS__
+    mAnimationStarted = true;
+#endif
     MR::onDiffFlagBrk(mCurFlag, static_cast< const J3DAnmTevRegKey* >(pAnm), "");
 }
 
@@ -156,6 +217,9 @@ void DisplayListMaker::onBothFlagAll(u32 flag) {
 }
 
 void DisplayListMaker::checkMaterial() {
+#ifdef __OLD3DS__
+    mMaterialsChecked = true;
+#endif
     checkTexture();
 
     for (u16 i = 0; i < mModel->getModelData()->getMaterialNum(); i++) {
@@ -194,6 +258,9 @@ MarioShadowProjmapMtxSetter* DisplayListMaker::addMarioShadowProjmapMtxSetter() 
 }
 
 void DisplayListMaker::onCurFlagBpk(const J3DAnmBase* pAnm) {
+#ifdef __OLD3DS__
+    mAnimationStarted = true;
+#endif
     MR::onDiffFlagBpk(mCurFlag, static_cast< const J3DAnmColorKey* >(pAnm), "");
 }
 

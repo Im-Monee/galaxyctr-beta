@@ -9,6 +9,7 @@ class BtkPlayer;
 class BtpPlayer;
 class BvaPlayer;
 class DisplayListMaker;
+class J3DAnmBase;
 class J3DFrameCtrl;
 class J3DModel;
 class J3DModelData;
@@ -28,6 +29,10 @@ public:
 #ifdef __3DS__
     bool calcAnimSkipped();
     bool isPoseUnchanged();
+    void writeMaterialAnms(const bool*);
+#endif
+#ifdef __OLD3DS__
+    u32 findMovingFlags();
 #endif
     void calcView();
     void entry();
@@ -90,5 +95,14 @@ public:
     bool mCalculatedOnce;
     Mtx mCalculatedBaseMtx;  // isPoseUnchanged
     Vec mCalculatedBaseScale;
+#endif
+#ifdef __OLD3DS__
+    // The material animations of the last calculation: bpk, btk, btp and brk (findMovingFlags).
+    struct CalculatedAnm {
+        J3DAnmBase* mAnmRes;
+        f32 mFrame;
+        bool mIsConstant;
+    };
+    CalculatedAnm mCalculatedAnm[4];
 #endif
 };

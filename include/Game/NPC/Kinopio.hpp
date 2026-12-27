@@ -12,6 +12,9 @@ public:
     Kinopio(const char* pName);
 
     virtual void init(const JMapInfoIter& rIter);
+#ifdef __OLD3DS__
+    virtual void movement();
+#endif
     virtual void calcAndSetBaseMtx();
     virtual bool receiveMsgPlayerAttack(u32, HitSensor*, HitSensor*);
     virtual bool receiveOtherMsg(u32, HitSensor*, HitSensor*);
@@ -49,4 +52,10 @@ public:
     /* 0x180 */ TakeOutStar* mTakeOutStar;
     /* 0x184 */ bool mIsSpawnPowerStarMode;
     /* 0x185 */ bool _185;
+#ifdef __OLD3DS__
+    bool isRestingFar3DS() const;
+
+    s32 mRestLoops3DS;  // Loops at rest in a row (Kinopio::movement).
+    u32 mRestPhase3DS;  // Spreads the Toads' full updates over the loops.
+#endif
 };

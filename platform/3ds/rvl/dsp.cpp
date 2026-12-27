@@ -249,14 +249,21 @@ static bool claimMixing(u32 owner) {
 
 static void mixJob(const MixJob& job) {
     const unsigned long long start = hostGetTick();
-    static s32 sBuffers[BUF_COUNT][kSubframeSamples];
-    memset(sBuffers, 0, sizeof(sBuffers));
     const JASDsp::FxBuf* lines = job.reverb ? job.lines : nullptr;
     // The NW4C engine's sub-frame (host/nw4c): its sequences step, its voices take their mix
     // and their echo sends, which are mixed just below. The game's core only passes the mix of
     // its tracks and notes on (snd/JASTrack.cpp, seqMain).
     hostVoiceSubframe();  // the DSP voices take this step's calls at its time (host/voice.c)
     nw4cTick();
+    // With the 96 MB of an Old 3DS there is no echo, for speed (owner, 21 Dec 2026), so nothing
+    // is mixed here: the game's buffers stay the zeros JASDriver::initAI wrote. The movies'
+    // sound is added later (JASDriver::updateDac).
+    if (OLD3DS_LIGHT_MODE()) {
+        sMixTicks += hostGetTick() - start;
+        return;
+    }
+    static s32 sBuffers[BUF_COUNT][kSubframeSamples];
+    memset(sBuffers, 0, sizeof(sBuffers));
     reverbBeforeSends(sBuffers, lines);
     echoSends(sBuffers, lines);
     // Mixer level (DSP_MIXERLEVEL = 4096 * the DSP level, dspproc.cpp): 0x1000 is unity gain.
@@ -362,8 +369,9 @@ static void logMixing(u32 index) {
         return;
     }
     const unsigned long long ms = hostGetTickFrequency() / 1000;
-    hostLog("dsp: %lu ms of echo mixing on %s, %lu waits for it, %lu ms (longest %lu)\n", static_cast< unsigned long >(sMixTicks / ms),
-            sMixCoreName, static_cast< unsigned long >(sMixWaits), static_cast< unsigned long >(sWaitTicks / ms),
+    hostLog("dsp: %lu ms of sound engine and echo on %s, %lu waits for it, %lu ms (longest %lu)\n",
+            static_cast< unsigned long >(sMixTicks / ms), sMixCoreName,
+            static_cast< unsigned long >(sMixWaits), static_cast< unsigned long >(sWaitTicks / ms),
             static_cast< unsigned long >(sLongestWait / ms));
     hostLog("dsp: %lu frames, %lu subframes, level %04lX\n", static_cast< unsigned long >(sFrames),
             static_cast< unsigned long >(sFrameSubframes), static_cast< unsigned long >(sFrameLevel));
@@ -378,7 +386,7 @@ static void requestSubframe(u32 index) {
     job.right = sFrameRight + index * kSubframeSamples * sizeof(s16);
     job.frame = sFrameLeft;
     job.level = sFrameLevel;
-    job.reverb = JASDsp::FX_BUF != nullptr;
+    job.reverb = JASDsp::FX_BUF != nullptr && !OLD3DS_LIGHT_MODE();  // light mode: no echo
     if (job.reverb) {
         memcpy(job.lines, JASDsp::FX_BUF, sizeof(job.lines));
     }
@@ -399,7 +407,7 @@ static void requestSubframe(u32 index) {
 }
 
 extern "C" void rvlDSPWaitMixed(const void* pLeft) {
-    if (!sMixReady) {
+    if (!sMixReady || OLD3DS_LIGHT_MODE()) {  // light mode: always silent (mixJob)
         return;
     }
     const u32 frame = reinterpret_cast< u32 >(pLeft);

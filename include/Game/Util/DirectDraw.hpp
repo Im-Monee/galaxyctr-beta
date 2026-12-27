@@ -53,9 +53,10 @@ namespace TDDraw {
     void drawStageTriangles(const TVec3f*, const TVec2f*, u32, JUTTexture*, u32, const HostGfxStage*, u32, const u32* = nullptr,
                             JUTTexture* = nullptr, const TVec2f* = nullptr);
     // drawStageTriangles for an indexed triangle list (up to kStageIndexedVertices vertices): shared
-    // vertices are transformed once and the whole list is one draw.
+    // vertices are transformed once and the whole list is one draw. One colour or one per vertex.
     enum { kStageIndexedVertices = 512 };
-    void drawStageIndexed(const TVec3f*, const TVec2f*, u32, const u16*, u32, JUTTexture*, u32, const HostGfxStage*, u32);
+    void drawStageIndexed(const TVec3f*, const TVec2f*, u32, const u16*, u32, JUTTexture*, u32, const HostGfxStage*, u32,
+                          const u32* = nullptr);
     // A 0xRRGGBBAA colour as a stage constant (0xAABBGGRR).
     u32 stageConstant(u32);
     void drawTexturedColorLerpTriangles(const TVec3f*, const TVec2f*, const u32*, JUTTexture*, u32, u32, u32);
@@ -105,6 +106,13 @@ namespace TDDraw {
     void setDirectStageConstant(u32, u32);
     void setDirectStagesFromState(const HostGfxState&);
     void setDirectVertexColor(u32);
+    // Strips that do not move, kept for the object they belong to. drawKeptStrips draws them
+    // with the state of setDirectStagesFromState, and is false when there are none yet: then the
+    // strips between startKeptStrips and endKeptStrips are kept and drawn. That is false without
+    // room.
+    bool drawKeptStrips(const void*);
+    void startKeptStrips();
+    bool endKeptStrips(const void*);
     void drawDirectSimpleModel(J3DModelData*);
     void drawDirectSimpleModelSlots(J3DModelData*, const f32 (*const*)[4]);
     // The GX material of an immediate draw, with its GX values: camera view and projection, the

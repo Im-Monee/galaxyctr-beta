@@ -92,6 +92,9 @@ void ShootingStar::control() {
 
 void ShootingStar::exePreShooting() {
     if (MR::isFirstStep(this)) {
+#ifdef __3DS__
+        MR::onBind(this);  // off since exeWaitForNextShoot
+#endif
         MR::calcGravityVector(this, &mGravityPreShoot, nullptr, 0);
         MR::showModel(this);
         MR::emitEffect(this, "ShootingStarAppear");
@@ -149,6 +152,10 @@ void ShootingStar::exeWaitForNextShoot() {
 
         MR::offCalcAnim(this);
         MR::invalidateShadow(this, nullptr);
+#ifdef __3DS__
+        // 3DS: hidden and still until the next fall, so it looks for no collision meanwhile.
+        MR::offBind(this);
+#endif
     }
 
     if (!MR::getDeclareRemnantStarPieceCount(this)) {

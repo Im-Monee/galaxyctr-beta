@@ -91,7 +91,14 @@ void ElectricRailMoving::draw() const {
         // _9C. The TEV register C1 (the fade alpha _CC) stays the material's own.
         TDDraw::setDirectTexGen(1, TDDraw::DIRECT_TEXGEN_TEX0, _9C.toMtxPtr(), false);
         if (isNerve(GET_NERVE(ElectricRailMoving, ElectricRailMovingNrvWait))) {
-            drawRailGX(30.0f);  // initDisplayList's planes
+            // initDisplayList's planes: made for the first picture, then the GPU has them.
+            if (!TDDraw::drawKeptStrips(this)) {
+                TDDraw::startKeptStrips();
+                drawRailGX(30.0f);
+                if (!TDDraw::endKeptStrips(this)) {
+                    drawRailGX(30.0f);
+                }
+            }
         } else {
             drawRailGX(_F0);
         }

@@ -258,6 +258,11 @@ void PowerStarList::init(const JMapInfoIter& rIter) {
 }
 
 void PowerStarList::calcAnim() {
+#ifdef __3DS__  // a closed list looks for its panes by name at every loop. appear calls this again
+    if (MR::isDead(this)) {
+        return;
+    }
+#endif
     LayoutActor::calcAnim();
     setSeparatorPaneSize();
 }

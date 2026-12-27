@@ -350,7 +350,50 @@ def texture_maxima(data, tex1):
     return get
 
 
-def convert_model(data, stats, animated=None, patterned=None, source_positions=True):
+# ##############################################################################################
+# # Fewer draws for one-material models                                                        #
+# #                                                                                            #
+# # The native renderer pays about 0.3 ms of the Old 3DS's CPU for every draw, whatever its    #
+# # size (CIA 0.25.36 log). The shapes of a model in MERGED_MODELS whose materials are all     #
+# # equal become one shape (merge_shapes): the others are left with no groups, and the        #
+# # runtime skips them before their material is begun (platform/3ds/gx/native.cpp). Mario's    #
+# # shadow: 6 shapes in 7 draws, now 3 draws.                                                  #
+# ##############################################################################################
+# Models whose shapes all share one material, merged (owner's choice for the Old 3DS, 21 Dec 2026).
+MERGED_MODELS = ("marioshadow", "luigishadow")
+
+
+def merge_shapes(shapes):
+    """Every shape's groups in the first shape, packed into groups of up to 10 matrices, and the
+    other shapes left with no groups. Shapes with different vertex formats or billboards stay as they are."""
+    mask = shapes[0][1]
+    if len(shapes) < 2 or any(s[1] != mask or s[0] in (1, 2) for s in shapes):
+        return shapes
+    merged = []  # [matrices, vertices, indices]
+    for _, _, _, _, groups in shapes:
+        for matrices, (verts, tris) in groups:
+            target = None
+            for m in merged:
+                union = m[0] + [x for x in matrices if x not in m[0]]
+                if len(union) <= 10 and len(m[1]) + len(verts) < 0x10000:
+                    target = m
+                    break
+            if target is None:
+                target = [[], [], []]
+                merged.append(target)
+            target[0] += [x for x in matrices if x not in target[0]]
+            slots = [target[0].index(x) for x in matrices]
+            base = len(target[1])
+            target[1] += [dict(v, slot=slots[v["slot"]]) for v in verts]
+            target[2] += [base + i for i in tris]
+    mode = 3 if any(len(m[0]) > 1 for m in merged) else 0
+    radius = max(s[2] for s in shapes)
+    box = [min(s[3][k] for s in shapes) for k in range(3)] + [max(s[3][k] for s in shapes) for k in range(3, 6)]
+    first = (mode, mask, radius, box, [(m[0], (m[1], m[2])) for m in merged])
+    return [first] + [(mode, mask, 0.0, box, [])] * (len(shapes) - 1)
+
+
+def convert_model(data, stats, animated=None, patterned=None, source_positions=True, merge=False):
     """source_positions: keep each vertex's source VTX1 position index (ATTR_SOURCE_POS); False for
     the models of archives without animations that move them (has_moving_animations). A model with
     fur keeps it anyway:
@@ -437,6 +480,8 @@ def convert_model(data, stats, animated=None, patterned=None, source_positions=T
             stats.materials += 1
             stats.inexact += inexact
             stats.multipass += bool(extra)
+    if merge and len(set(materials)) == 1 and not passes:
+        shapes = merge_shapes(shapes)
     stats.models += 1
     stats.no_source += not source_positions
     return write(shapes, materials, passes, stats)
@@ -615,3 +660,55 @@ def write(shapes, materials, passes, stats=None):
     for m in materials + passes:
         out += m
     return bytes(out)
+
+
+# ##############################################################################################
+# # A model in the SD card's pack                                                              #
+# #                                                                                            #
+# # write() scatters a model's tables: each shape's groups before its vertices, the materials  #
+# # at the end, and the far model (far.py) is a file of its own. The game read them with 3 or  #
+# # 4 requests to the card for each model, about 7 ms each, and 94 models load at every start. #
+# # In the pack (convert_smg_files.build_file_pack) they come first, one after the other: the  #
+# # read-ahead of 16 KB (platform/3ds/host/fs.c) holds them all for 1748 of the game's 1758    #
+# # models. The game follows the offsets, so it loads both layouts.                            #
+# ##############################################################################################
+def tables_first(data, far):
+    """The .n3d with its tables first, then far's bytes, then the vertices and indices, and where
+    far starts in it. Raises N3DError when data is not a whole .n3d of this version."""
+    if len(data) < 0x1C or data[:4] != b"N3D1":
+        raise N3DError("not an .n3d")
+    version, shape_count, shape_table, material_count, material_table, record_count = struct.unpack_from("<6I", data, 4)
+    if version != VERSION:
+        raise N3DError("another version of the format")
+
+    def part(offset, size):
+        if offset + size > len(data):
+            raise N3DError("the file is cut")
+        return data[offset : offset + size]
+
+    shapes = bytearray(part(shape_table, 0x34 * shape_count))
+    materials = part(material_table, mat.MATERIAL_SIZE * record_count)
+    group_table = 0x1C + len(shapes)
+    groups, strides = bytearray(), []
+    for s in range(shape_count):
+        count, _, stride = struct.unpack_from("<HIH", shapes, s * 0x34 + 2)
+        table, = struct.unpack_from("<I", shapes, s * 0x34 + 0x28)
+        struct.pack_into("<I", shapes, s * 0x34 + 0x28, group_table + len(groups))
+        groups += part(table, 0x2C * count)
+        strides += [stride] * count
+    out = bytearray(struct.pack("<4sIIIIII", b"N3D1", version, shape_count, 0x1C, material_count, group_table + len(groups), record_count))
+    out += shapes + groups + materials
+    far_start = len(out)
+    out += far
+    align4(out)
+    for g, stride in enumerate(strides):
+        record = group_table + g * 0x2C + 0x18
+        vertex_count, vertex_offset, index_count, index_offset = struct.unpack_from("<4I", out, record)
+        vertices, indices = part(vertex_offset, vertex_count * stride), part(index_offset, index_count * 2)
+        vertex_offset = len(out)
+        out += vertices
+        align4(out)
+        struct.pack_into("<4I", out, record, vertex_count, vertex_offset, index_count, len(out))
+        out += indices
+        align4(out)
+    return bytes(out), far_start

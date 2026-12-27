@@ -5,9 +5,10 @@
 #include "Game/Util/CameraUtil.hpp"
 #include "Game/Util/Color.hpp"
 #include "Game/Util/DemoUtil.hpp"
-// 3DS: DirectDraw, TDDraw's Citro3D draws.
+// 3DS: DirectDraw, TDDraw's Citro3D draws; host.h, the port's host interface.
 #ifdef __3DS__
 #include "Game/Util/DirectDraw.hpp"
+#include <host.h>
 #endif
 #include "Game/Util/JMapUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
@@ -250,6 +251,14 @@ void Flag::movement() {
     }
 
     mWavePhase += ::sWindTimeSpeed;
+#ifdef __OLD3DS__
+    // 3DS: a flag that follows nothing and does not fade stops waving after 2 seconds, for speed.
+    // By then the cloth has settled into a natural shape.
+    if (mBasePos == nullptr && mBaseMtx == nullptr && !mUseAlpha &&
+        mWavePhase > 120 * ::sWindTimeSpeed) {
+        return;
+    }
+#endif
     updateFlag();
 }
 
@@ -390,64 +399,146 @@ void Flag::updateFlag() {
 }
 #pragma pop
 
+#ifdef __OLD3DS__
+// ##############################################################################################
+// # The flag with shared vertices, for Old 3DS speed                                           #
+// #                                                                                            #
+// # The same triangles as Flag::draw's 3DS part, in the same order, but each point of the      #
+// # cloth is colored and transformed once instead of up to 6 times: 35 vertices instead of 144 #
+// # for the festival's flags. False, with nothing drawn, for a flag too large for the arrays.  #
+// ##############################################################################################
+static bool drawFlagShared(const Flag& rFlag) {
+    const u32 kVertices = 192;
+    const s32 stride = rFlag.mNumPointsU + 1;
+    const u32 cloth = rFlag.mNumPointsV * stride;
+    if (cloth + 8 > kVertices) {
+        return false;
+    }
+
+    TVec3f positions[kVertices];
+    TVec2f texcoords[kVertices];
+    u32 colors[kVertices];
+    u16 indices[kVertices * 6];
+    u32 count = 0;
+    u32 vertex = 0;
+    for (s32 row = 0; row < rFlag.mNumPointsV; row++) {
+        const Flag::FixPoints& fixed = rFlag.mFixPoints[row];
+        for (s32 coord = 0; coord < stride; coord++, vertex++) {
+            const Color8& c = rFlag.mColors[vertex];
+            const u32 alpha = (static_cast< u32 >(c.a) * rFlag.mAlpha + 127) / 255;
+            positions[vertex] = coord == 0 ? fixed.mPos : fixed.mPoints[coord - 1]->mPosition;
+            texcoords[vertex].set(rFlag.mTexST[vertex * 2], rFlag.mTexST[vertex * 2 + 1]);
+            colors[vertex] = (c.r << 24) | (c.g << 16) | (c.b << 8) | alpha;
+            if (row + 1 < rFlag.mNumPointsV && coord + 1 < stride) {
+                const u16 top = vertex;
+                const u16 bottom = vertex + stride;
+                const u16 quad[6] = {bottom, top, u16(bottom + 1), u16(bottom + 1), top, u16(top + 1)};
+                for (u32 i = 0; i < 6; i++) {
+                    indices[count++] = quad[i];
+                }
+            }
+        }
+    }
+
+    if (rFlag.mStickLength > 0.0f) {
+        const f32 side[4][2] = {{1.0f, 0.0f}, {0.0f, 1.0f}, {-1.0f, 0.0f}, {1.0f, 0.0f}};
+        const u8 green[4] = {0xC8, 0xDC, 0xB4, 0xC8};
+        const f32 width = 2.0f * ::sStickWidth;
+        const TVec3f top = rFlag.mUp * (rFlag.mStickLength + rFlag.mPointIntervalV * (rFlag.mNumPointsV - 1));
+        for (u32 i = 0; i < 8; i++, vertex++) {
+            const TVec3f base = rFlag.mPosition + TVec3f(side[i / 2][0] * width, 0.0f, side[i / 2][1] * width);
+            positions[vertex] = i % 2 == 0 ? base + top : base;
+            texcoords[vertex].set(0.0f, 0.0f);
+            colors[vertex] = (green[i / 2] << 16) | rFlag.mAlpha;
+            if (i >= 2) {
+                indices[count++] = vertex - (i % 2 != 0 ? 1 : 2);
+                indices[count++] = vertex - (i % 2 != 0 ? 2 : 1);
+                indices[count++] = vertex;
+            }
+        }
+    }
+
+    TDDraw::setupDirect(1, 1, 0);
+    TDDraw::setDirectDepthMode(true, 7, rFlag.mAlpha == 0xFF);  // as Flag::draw
+    TDDraw::setDirectAlphaTest(6, 0);
+    TDDraw::setDirectPixelWriteMask(0x0F);
+    HostGfxStage stage = {};  // the texture times the vertex colour
+    stage.colorSrc[0] = stage.alphaSrc[0] = 0x03;
+    stage.colorFunc = stage.alphaFunc = 1;
+    TDDraw::drawStageIndexed(positions, texcoords, vertex, indices, count, rFlag.mTexture, 0, &stage, 1, colors);
+    TDDraw::closeDirect();
+    return true;
+}
+#endif
+
 void Flag::draw() const {
     if (!MR::isValidDraw(this)) {
         return;
     }
 
+#ifdef __OLD3DS__
+    if (hostLowMemory() && drawFlagShared(*this)) {
+        return;
+    }
+#endif
 #ifdef __3DS__
     TDDraw::setupDirect(1, 1, 0);
     TDDraw::setDirectDepthMode(true, 7, mAlpha == 0xFF);  // GX_LEQUAL with reversed depth.
     TDDraw::setDirectAlphaTest(6, 0);                     // GX_GREATER, reference 0.
     TDDraw::setDirectPixelWriteMask(0x0F);
 
+    // The cloth and the stick have one texture and one state: they fill the same batch, sent when
+    // it is full (192 vertices, drawColoredTexturedTriangles' limit) and at the end.
+    const u32 kBatch = 192;
+    TVec3f positions[kBatch];
+    TVec2f texcoords[kBatch];
+    u32 colors[kBatch];
+    u32 count = 0;
+    const auto makeRoom = [&](u32 vertices) {
+        if (count + vertices > kBatch) {
+            TDDraw::drawColoredTexturedTriangles(positions, texcoords, colors, mTexture, count);
+            count = 0;
+        }
+    };
+
     const s32 stride = mNumPointsU + 1;
     for (s32 row = 0; row < mNumPointsV - 1; row++) {
-        s32 segment = 0;
-        while (segment < mNumPointsU) {
-            TVec3f positions[192];
-            TVec2f texcoords[192];
-            u32 colors[192];
-            u32 count = 0;
-            const s32 end = segment + 32 < mNumPointsU ? segment + 32 : mNumPointsU;
+        for (s32 segment = 0; segment < mNumPointsU; segment++) {
+            const auto pointPosition = [&](s32 pointRow, s32 coord) -> TVec3f {
+                return coord == 0 ? mFixPoints[pointRow].mPos : mFixPoints[pointRow].mPoints[coord - 1]->mPosition;
+            };
+            const auto vertexColor = [&](s32 pointRow, s32 coord) -> u32 {
+                const Color8& c = mColors[pointRow * stride + coord];
+                const u32 alpha = (static_cast< u32 >(c.a) * mAlpha + 127) / 255;
+                return (static_cast< u32 >(c.r) << 24) | (static_cast< u32 >(c.g) << 16) | (static_cast< u32 >(c.b) << 8) | alpha;
+            };
+            const auto vertexUv = [&](s32 pointRow, s32 coord) -> TVec2f {
+                const s32 texIndex = pointRow * stride + coord;
+                return TVec2f(mTexST[texIndex * 2], mTexST[texIndex * 2 + 1]);
+            };
 
-            for (; segment < end; segment++) {
-                const auto pointPosition = [&](s32 pointRow, s32 coord) -> TVec3f {
-                    return coord == 0 ? mFixPoints[pointRow].mPos : mFixPoints[pointRow].mPoints[coord - 1]->mPosition;
-                };
-                const auto vertexColor = [&](s32 pointRow, s32 coord) -> u32 {
-                    const Color8& c = mColors[pointRow * stride + coord];
-                    const u32 alpha = (static_cast< u32 >(c.a) * mAlpha + 127) / 255;
-                    return (static_cast< u32 >(c.r) << 24) | (static_cast< u32 >(c.g) << 16) | (static_cast< u32 >(c.b) << 8) | alpha;
-                };
-                const auto vertexUv = [&](s32 pointRow, s32 coord) -> TVec2f {
-                    const s32 texIndex = pointRow * stride + coord;
-                    return TVec2f(mTexST[texIndex * 2], mTexST[texIndex * 2 + 1]);
-                };
-
-                const TVec3f topStart = pointPosition(row, segment);
-                const TVec3f bottomStart = pointPosition(row + 1, segment);
-                const TVec3f topEnd = pointPosition(row, segment + 1);
-                const TVec3f bottomEnd = pointPosition(row + 1, segment + 1);
-                const TVec2f topStartUv = vertexUv(row, segment);
-                const TVec2f bottomStartUv = vertexUv(row + 1, segment);
-                const TVec2f topEndUv = vertexUv(row, segment + 1);
-                const TVec2f bottomEndUv = vertexUv(row + 1, segment + 1);
-                const u32 topStartColor = vertexColor(row, segment);
-                const u32 bottomStartColor = vertexColor(row + 1, segment);
-                const u32 topEndColor = vertexColor(row, segment + 1);
-                const u32 bottomEndColor = vertexColor(row + 1, segment + 1);
-                const TVec3f triPos[6] = {bottomStart, topStart, bottomEnd, bottomEnd, topStart, topEnd};
-                const TVec2f triUv[6] = {bottomStartUv, topStartUv, bottomEndUv, bottomEndUv, topStartUv, topEndUv};
-                const u32 triColor[6] = {bottomStartColor, topStartColor, bottomEndColor,
-                                         bottomEndColor, topStartColor, topEndColor};
-                for (u32 i = 0; i < 6; i++) {
-                    positions[count] = triPos[i];
-                    texcoords[count] = triUv[i];
-                    colors[count++] = triColor[i];
-                }
+            const TVec3f topStart = pointPosition(row, segment);
+            const TVec3f bottomStart = pointPosition(row + 1, segment);
+            const TVec3f topEnd = pointPosition(row, segment + 1);
+            const TVec3f bottomEnd = pointPosition(row + 1, segment + 1);
+            const TVec2f topStartUv = vertexUv(row, segment);
+            const TVec2f bottomStartUv = vertexUv(row + 1, segment);
+            const TVec2f topEndUv = vertexUv(row, segment + 1);
+            const TVec2f bottomEndUv = vertexUv(row + 1, segment + 1);
+            const u32 topStartColor = vertexColor(row, segment);
+            const u32 bottomStartColor = vertexColor(row + 1, segment);
+            const u32 topEndColor = vertexColor(row, segment + 1);
+            const u32 bottomEndColor = vertexColor(row + 1, segment + 1);
+            const TVec3f triPos[6] = {bottomStart, topStart, bottomEnd, bottomEnd, topStart, topEnd};
+            const TVec2f triUv[6] = {bottomStartUv, topStartUv, bottomEndUv, bottomEndUv, topStartUv, topEndUv};
+            const u32 triColor[6] = {bottomStartColor, topStartColor, bottomEndColor,
+                                     bottomEndColor, topStartColor, topEndColor};
+            makeRoom(6);
+            for (u32 i = 0; i < 6; i++) {
+                positions[count] = triPos[i];
+                texcoords[count] = triUv[i];
+                colors[count++] = triColor[i];
             }
-            TDDraw::drawColoredTexturedTriangles(positions, texcoords, colors, mTexture, count);
         }
     }
 
@@ -467,22 +558,19 @@ void Flag::draw() const {
             stripColors[idx * 2] = stripColors[idx * 2 + 1] = color;
         }
 
-        TVec3f positions[18];
-        TVec2f texcoords[18];
-        u32 colors[18];
-        u32 out = 0;
+        makeRoom(18);
         for (u32 vertex = 2; vertex < 8; vertex++) {
             const u32 a = vertex % 2 ? vertex - 1 : vertex - 2;
             const u32 b = vertex % 2 ? vertex - 2 : vertex - 1;
             const u32 tri[3] = {a, b, vertex};
             for (u32 i = 0; i < 3; i++) {
-                positions[out] = stripPositions[tri[i]];
-                texcoords[out] = TVec2f(0.0f, 0.0f);
-                colors[out++] = stripColors[tri[i]];
+                positions[count] = stripPositions[tri[i]];
+                texcoords[count] = TVec2f(0.0f, 0.0f);
+                colors[count++] = stripColors[tri[i]];
             }
         }
-        TDDraw::drawColoredTexturedTriangles(positions, texcoords, colors, mTexture, out);
     }
+    TDDraw::drawColoredTexturedTriangles(positions, texcoords, colors, mTexture, count);
     TDDraw::closeDirect();
 #else
     loadMaterial();

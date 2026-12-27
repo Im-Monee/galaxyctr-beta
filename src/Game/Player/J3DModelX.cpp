@@ -231,6 +231,7 @@ void J3DModelX::viewCalcRefPos(u32 view, J3DModel* model, const TVec3f& pos, con
 }
 
 void J3DMtxBuffer2::calcNrmMtx2() {
+#ifndef __3DS__  // only GX read them (J3DModel::viewCalc)
     u16 count = mJointTree->getDrawMtxNum();
 
     for (u16 i = 0; i < count; i++) {
@@ -238,6 +239,7 @@ void J3DMtxBuffer2::calcNrmMtx2() {
     }
 
     DCStoreRange(getNrmMtxPtr(), count * sizeof(Mtx33));
+#endif
 }
 
 void J3DMtxBuffer2::calcDrawMtx2(u32 mode, const Vec& scale, const Mtx& base, J3DMtxBuffer* buffer) {

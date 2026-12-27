@@ -12,6 +12,9 @@ ClippingActorInfo::ClippingActorInfo(LiveActor* pActor) {
     mFarClipLevel = 6;
     _12 = -1;
     _14 = 0;
+#ifdef __3DS__
+    mLastPlane = 5;
+#endif
     setTypeToSphere(300.0f, 0);
 }
 
@@ -37,7 +40,7 @@ bool ClippingActorInfo::isJudgedToClip() const {
     ClippingJudge* judge = MR::getClippingJudge();
     // 3DS: the clipping test with the frustums scaled for the lowered detail (hostPerfDetail).
 #ifdef __3DS__
-    return judge->isJudgedToClipActor(*_4, val, farClipLevel);
+    return judge->isJudgedToClipActor(*_4, val, farClipLevel, &mLastPlane);
 #else
     return judge->isJudgedToClipFrustum(*_4, val, farClipLevel);
 #endif

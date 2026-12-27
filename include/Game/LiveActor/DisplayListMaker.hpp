@@ -50,6 +50,9 @@ public:
     MarioShadowProjmapMtxSetter* addMarioShadowProjmapMtxSetter();
     void checkTexture();
     static bool isExistDiffMaterial(const J3DModelData*);
+#ifdef __OLD3DS__
+    const bool* findStillMaterials(u32 movingFlags);
+#endif
 
     /* 0x00 */ MR::Vector< MR::AssignableArray< MaterialCtrl* > > mMaterialCtrl;
     /* 0x0C */ u32* mPrgFlag;
@@ -57,4 +60,8 @@ public:
     /* 0x14 */ J3DModel* mModel;
     /* 0x18 */ FogCtrl* mFogCtrl;
     /* 0x1C */ const ResourceHolder* mResHolder;
+#ifdef __OLD3DS__
+    bool mMaterialsChecked;  // checkMaterial has run
+    bool mAnimationStarted;  // since the last findStillMaterials
+#endif
 };

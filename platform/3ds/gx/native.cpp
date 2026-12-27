@@ -19,6 +19,7 @@
 #include "gx_state.h"
 #include "host.h"
 #include "JUTTexture3DS.hpp"
+#include <Game/Map/LightDataHolder.hpp>
 #include <Game/Map/LightPointCtrl.hpp>
 #include <Game/Util/CameraUtil.hpp>
 #include <Game/Util/ModelUtil.hpp>
@@ -107,7 +108,8 @@ namespace {
     // #                                                                                            #
     // # A group's vertices and indices once in the arena (gfx.c), keyed by what the decoding       #
     // # depended on; a few ways per group, since one group can be drawn with different vertex      #
-    // # colour sets or unit sources. The arena's epoch tells when the upload is gone.              #
+    // # colour sets or unit sources. It is there while the arena holds first with this epoch       #
+    // # (hostGfxArenaUse).                                                                         #
     // ##############################################################################################
     struct Upload {
         u32 epoch;
@@ -146,21 +148,37 @@ namespace {
     // # groups a sphere per run of triangles.                                                      #
     // ##############################################################################################
     // Model-space bounding spheres of an uploaded group's vertices, one per matrix slot, for the
-    // clipping test of native_clip.cpp. Persistent uploads keep theirs until the arena is emptied;
+    // clipping test of native_clip.cpp. Persistent uploads keep theirs while the arena holds them;
     // transient ones (skinned, deferred texture matrices) for the frame.
     struct GroupBounds {
+        u32 first, epoch;  // the upload's
         u32 slotMask;
         f32 spheres[10][4];
+        u8 halves[10][4];  // the box inside each sphere (rvlNativeBoxHalves)
         u32 chunkFirst, chunkCount;  // its runs in sChunks (computeChunks), for large persistent groups
     };
     const u32 kNoBounds = 0xFFFFFFFFu;
     const u32 kTransientBounds = 0x80000000u;
-    const u32 kMaxPersistentBounds = 8192;
+    // In pages: 1 table for all of them had to double in 1 piece, which an Old 3DS's heap (1 MB free,
+    // in small pieces) did not have. In the Comet Observatory after Gateway Galaxy 6 draws a picture
+    // had no bounds, and testing their triangles took 13 ms (CIA 0.25.61).
+    const u32 kBoundsPage = 128;
+    const u32 kBoundsPages = 64;
     const u32 kTransientBoundCount = 512;
-    GroupBounds* sPersistentBounds;
+    GroupBounds* sBoundsPages[kBoundsPages];
     u32 sPersistentBoundCount, sPersistentBoundCapacity, sPersistentBoundEpoch;
+    // The search for entries of uploads gone (newBounds): where it goes on, how many entries it
+    // has not looked at since the last windows went, and how many had gone then.
+    u32 sBoundCursor, sBoundsToSearch, sBoundsFreed;
     GroupBounds sTransientBounds[kTransientBoundCount];
     u32 sTransientBoundCount;
+
+    // Uploads that found no room for their bounds, for the log.
+    u32 sUnbounded;
+
+    GroupBounds& persistentBounds(u32 index) {
+        return sBoundsPages[index / kBoundsPage][index % kBoundsPage];
+    }
 
     const GroupBounds* boundsOf(u32 index) {
         if (index == kNoBounds) {
@@ -170,12 +188,12 @@ namespace {
             index &= ~kTransientBounds;
             return index < sTransientBoundCount ? &sTransientBounds[index] : nullptr;
         }
-        return index < sPersistentBoundCount ? &sPersistentBounds[index] : nullptr;
+        return index < sPersistentBoundCount ? &persistentBounds(index) : nullptr;
     }
 
     // A bounds entry for an upload made now; kNoBounds when there is no room (the draw is then
     // always tested triangle by triangle).
-    u32 newBounds(bool persistent, u32 epoch, GroupBounds*& pOut) {
+    u32 newBounds(bool persistent, u32 first, GroupBounds*& pOut) {
         if (!persistent) {
             if (sTransientBoundCount == kTransientBoundCount) {
                 return kNoBounds;
@@ -183,23 +201,38 @@ namespace {
             pOut = &sTransientBounds[sTransientBoundCount];
             return kTransientBounds | sTransientBoundCount++;
         }
-        if (sPersistentBoundEpoch != epoch) {
-            sPersistentBoundEpoch = epoch;
+        if (sPersistentBoundEpoch != hostGfxArenaEpoch()) {
+            sPersistentBoundEpoch = hostGfxArenaEpoch();
             sPersistentBoundCount = 0;
         }
         if (sPersistentBoundCount == sPersistentBoundCapacity) {
-            u32 capacity = sPersistentBoundCapacity == 0 ? 256 : sPersistentBoundCapacity * 2;
-            if (capacity > kMaxPersistentBounds) {
+            if (sBoundsFreed != hostGfxArenaFreed()) {
+                sBoundsFreed = hostGfxArenaFreed();
+                sBoundsToSearch = sPersistentBoundCount;
+            }
+            for (; sBoundsToSearch != 0; sBoundsToSearch--) {
+                sBoundCursor = sBoundCursor + 1 < sPersistentBoundCount ? sBoundCursor + 1 : 0;
+                GroupBounds& gone = persistentBounds(sBoundCursor);
+                if (!hostGfxArenaHolds(gone.first, gone.epoch)) {
+                    gone.first = first;
+                    gone.epoch = hostGfxArenaEpochOf(first);
+                    pOut = &gone;
+                    return sBoundCursor;
+                }
+            }
+            const u32 page = sPersistentBoundCapacity / kBoundsPage;
+            void* const made = page < kBoundsPages ? malloc(kBoundsPage * sizeof(GroupBounds))
+                                                   : nullptr;
+            if (made == nullptr) {
+                sUnbounded++;
                 return kNoBounds;
             }
-            GroupBounds* grown = static_cast< GroupBounds* >(realloc(sPersistentBounds, capacity * sizeof(GroupBounds)));
-            if (grown == nullptr) {
-                return kNoBounds;
-            }
-            sPersistentBounds = grown;
-            sPersistentBoundCapacity = capacity;
+            sBoundsPages[page] = static_cast< GroupBounds* >(made);
+            sPersistentBoundCapacity += kBoundsPage;
         }
-        pOut = &sPersistentBounds[sPersistentBoundCount];
+        pOut = &persistentBounds(sPersistentBoundCount);
+        pOut->first = first;
+        pOut->epoch = hostGfxArenaEpochOf(first);
         return sPersistentBoundCount++;
     }
 
@@ -208,27 +241,67 @@ namespace {
     // and testing its runs instead of all its vertices keeps the CPU clipper to the few triangles
     // near the edges. The runs wholly off screen are also left out of a group's GPU draw
     // (native_clip.cpp rvlNativeRunCullSubmit): the cells of a large model, as the file keeps its
-    // triangles in places close together. Emptied with the persistent arena, as the bounds.
+    // triangles in places close together. When there is no room, those of uploads gone from the
+    // arena go too (dropOldChunks).
     const u32 kChunkMinTriangles = 512;
     const u32 kMaxChunks = 16384;
     RvlNativeChunk* sChunks;
-    u32 sChunkCount, sChunkCapacity, sChunkEpoch;
+    u32 sChunkCount, sChunkCapacity, sChunkEpoch, sChunksFreed;
 
     // The fields before tex[1] of vertex i of an upload, whole or compact (gfx.c).
     inline const HostGfxModelVertex& frontOf(const u8* vertices, u32 stride, u32 i) {
         return *reinterpret_cast< const HostGfxModelVertex* >(vertices + i * stride);
     }
 
-    void computeChunks(const u8* vertices, u32 stride, u32 base, const u16* indices, u32 indexCount, u32 epoch, GroupBounds& b) {
+    // Moves together the runs of the uploads still in the arena.
+    void dropOldChunks() {
+        sChunksFreed = hostGfxArenaFreed();
+        const u32 size = sChunkCapacity * sizeof(RvlNativeChunk);
+        RvlNativeChunk* kept = static_cast< RvlNativeChunk* >(malloc(size));
+        if (kept == nullptr) {
+            return;
+        }
+        u32 count = 0;
+        for (u32 i = 0; i < sPersistentBoundCount; i++) {
+            GroupBounds& b = persistentBounds(i);
+            if (b.chunkCount == 0) {
+                continue;
+            }
+            if (!hostGfxArenaHolds(b.first, b.epoch)) {
+                b.chunkCount = 0;
+                continue;
+            }
+            memcpy(kept + count, sChunks + b.chunkFirst, b.chunkCount * sizeof(RvlNativeChunk));
+            b.chunkFirst = count;
+            count += b.chunkCount;
+        }
+        free(sChunks);
+        sChunks = kept;
+        sChunkCount = count;
+    }
+
+    // canMove: no draw being set up points to runs (submitOwnUnits). Without it a group that
+    // finds no room has none.
+    void computeChunks(const u8* vertices, u32 stride, u32 base, const u16* indices, u32 indexCount, bool canMove, GroupBounds& b) {
         const u32 triangles = indexCount / 3;
         if (triangles < kChunkMinTriangles) {
             return;
         }
-        if (sChunkEpoch != epoch) {
-            sChunkEpoch = epoch;
+        if (sChunkEpoch != hostGfxArenaEpoch()) {
+            sChunkEpoch = hostGfxArenaEpoch();
             sChunkCount = 0;
         }
         const u32 count = (triangles + RVL_NATIVE_CHUNK_TRIANGLES - 1) / RVL_NATIVE_CHUNK_TRIANGLES;
+        if (sChunkCount + count > sChunkCapacity) {
+            if (!canMove) {
+                return;
+            }
+            // The render worker may still read the runs of a draw handed over (native_submit.cpp).
+            hostGfxRenderIdle();
+            if (sChunksFreed != hostGfxArenaFreed()) {
+                dropOldChunks();
+            }
+        }
         if (sChunkCount + count > sChunkCapacity) {
             u32 capacity = sChunkCapacity == 0 ? 1024 : sChunkCapacity;
             while (capacity < sChunkCount + count) {
@@ -237,8 +310,6 @@ namespace {
             if (capacity > kMaxChunks) {
                 return;
             }
-            // The render worker may still read the runs of a draw handed over (native_submit.cpp).
-            hostGfxRenderIdle();
             RvlNativeChunk* grown = static_cast< RvlNativeChunk* >(realloc(sChunks, capacity * sizeof(RvlNativeChunk)));
             if (grown == nullptr) {
                 return;
@@ -263,13 +334,14 @@ namespace {
                 }
             }
             chunk.row = known ? row : 0xFF;
-            f32 r2 = 0.0f;
+            f32 r2 = 0.0f, half[3] = {0.0f, 0.0f, 0.0f};
             for (u32 i = 0; i < 3 && known; i++) {
                 chunk.sphere[i] = (lo[i] + hi[i]) * 0.5f;
-                const f32 half = (hi[i] - lo[i]) * 0.5f;
-                r2 += half * half;
+                half[i] = (hi[i] - lo[i]) * 0.5f;
+                r2 += half[i] * half[i];
             }
             chunk.sphere[3] = known ? std::sqrt(r2) : 0.0f;
+            rvlNativeBoxHalves(half, chunk.sphere[3], chunk.halves);
         }
         b.chunkFirst = sChunkCount;
         b.chunkCount = count;
@@ -306,13 +378,14 @@ namespace {
             if (!(b.slotMask & (1u << slot))) {
                 continue;
             }
-            f32 r2 = 0.0f;
+            f32 r2 = 0.0f, half[3];
             for (u32 k = 0; k < 3; k++) {
                 b.spheres[slot][k] = (lo[slot][k] + hi[slot][k]) * 0.5f;
-                f32 half = (hi[slot][k] - lo[slot][k]) * 0.5f;
-                r2 += half * half;
+                half[k] = (hi[slot][k] - lo[slot][k]) * 0.5f;
+                r2 += half[k] * half[k];
             }
             b.spheres[slot][3] = std::sqrt(r2);
+            rvlNativeBoxHalves(half, b.spheres[slot][3], b.halves[slot]);
         }
     }
 
@@ -340,10 +413,12 @@ namespace {
         u32 shapeCount;
         const N3DGroup* groups;  // all groups, shape by shape
         u32* firstGroup;         // per shape: index of its first group
+        u32 manyDrawn;  // shapes (bit) with 2 packets in 1 drawer once (rvlNativeBatchPacket)
         Upload* uploads;         // per group two: the first pass's vertices, a later pass's (own units)
         const u8* materials;
         u32 materialCount;
         const char* path;
+        u32 fileSize;  // the .n3d's, for uploadFile
         // The whole .n3d in memory, for models whose vertices are decoded again every frame
         // (skinned, CPU positions, deferred texture matrices): null until first needed.
         u8* raw;
@@ -359,6 +434,10 @@ namespace {
         u32 farColorCtrl, farAmbColor;
         Upload farUpload;
         HostGfxState farState;
+        // A far model that stands for some of the materials only, by distance: simplified
+        // scenery of the Comet Observatory (struct Scenery). Null for the others.
+        struct Scenery* scenery;
+        bool isPlanet;  // of the scenery: a galaxy's planet, seen from farther away
         // A decoration of the Comet Observatory (isObservatoryDecor): not drawn while small on
         // screen (rvlNativeDecorHidden). Its sphere holds every shape, in the space of decorDrw.
         bool decor;
@@ -367,10 +446,16 @@ namespace {
         // A planetarium's miniature galaxy (Mini<name>Galaxy): its first upload may wait for a later
         // frame (uploadGroup); every other model's never does.
         bool miniatureGalaxy;
+        u8 lensCuts;  // its picture is bent by a lens (lensCutsOf), 0 for every other model
         // Profile (profile=1): the native work of this model's materials and packets since the
         // last log (rvlNativeBegin, rvlNativePacket; ModelDrawTimer below).
         u64 drawTicks;
         u32 drawPackets;
+        // Of that work, the time in the submits and their count with the material's later
+        // passes: whether a model costs for its passes or its packets' setup (the festival's
+        // garden planet, about 0.9 ms a packet on an Old 3DS, a flower 0.28, CIA 0.25.30).
+        u64 submitTicks;
+        u32 submitDraws;
     };
 
     // ##############################################################################################
@@ -424,26 +509,47 @@ namespace {
     // (CIA 0.14.7: 247 groups in 4 s entering the Comet Observatory). A whole file is one read.
     // Files over kUploadFileMax read their groups from the card as before. The cache empties
     // after kUploadIdleFrames frames without uploads, giving the memory back.
+    // The memory is the GPU's while it has plenty. The normal heap has about 1 MB free, in pieces:
+    // most files found no room there, and on the way back to the Observatory about 200 groups
+    // were read one at a time, 9 ms each (Old 3DS, CIA 0.25.61).
     const u32 kUploadCacheBudget = 1024 * 1024;
     const u32 kUploadFileMax = 512 * 1024;
     const u32 kUploadIdleFrames = 120;
+    // Left free of the GPU's memory: more than the textures want (jut_texture.cpp
+    // kLinearReserve), so none of them goes for a file.
+    const u32 kUploadLinearLeft = 2 * 1024 * 1024;
     struct UploadFile {
         char path[256];
         u8* data;
         u32 size;
         u32 lastUse;
+        bool isLinear;
     };
     UploadFile sUploadFiles[16];
     u32 sUploadCacheBytes, sUploadCacheClock, sUploadIdle;
     u32 sUploadFileReads, sUploadFileHits;
 
+    void freeUploadData(u8* data, bool isLinear) {
+        if (isLinear) {
+            hostLinearFree(data);
+        } else {
+            free(data);
+        }
+    }
+
+    void releaseUploadFile(UploadFile& f) {
+        freeUploadData(f.data, f.isLinear);
+        sUploadCacheBytes -= f.size;
+        f.data = nullptr;
+        f.size = 0;
+    }
+
     void releaseUploadFiles() {
         for (UploadFile& f : sUploadFiles) {
-            free(f.data);
-            f.data = nullptr;
-            f.size = 0;
+            if (f.data != nullptr) {
+                releaseUploadFile(f);
+            }
         }
-        sUploadCacheBytes = 0;
     }
 
     // The model's file from the cache, read whole on a miss; null when it is too large or there is
@@ -462,12 +568,19 @@ namespace {
         if (strlen(m.path) >= sizeof(sUploadFiles[0].path)) {
             return nullptr;
         }
+        // Too large to keep: not even opened. Opening it only to read its size cost 330 ms a
+        // group for a model outside the pack (over 2 MB): 9.8 s for the festival planet's 29
+        // groups, in the scene's first frame (Old 3DS, CIA 0.25.44).
+        if (m.fileSize > kUploadFileMax) {
+            return nullptr;
+        }
         void* file = hostFileOpen(m.path);
         if (file == nullptr) {
             return nullptr;
         }
         const long fileSize = hostFileSize(file);
         u8* data = nullptr;
+        bool isLinear = false;
         UploadFile* slot = nullptr;
         if (fileSize > 0 && static_cast< u32 >(fileSize) <= kUploadFileMax) {
             // The least recently used files leave until the new one fits the budget and a slot.
@@ -484,14 +597,12 @@ namespace {
                 if (slot != nullptr && sUploadCacheBytes + fileSize <= kUploadCacheBudget) {
                     break;
                 }
-                free(lru->data);
-                sUploadCacheBytes -= lru->size;
-                lru->data = nullptr;
-                lru->size = 0;
+                releaseUploadFile(*lru);
             }
-            data = static_cast< u8* >(malloc(fileSize));
+            isLinear = hostGfxLinearFree() >= kUploadLinearLeft + fileSize;
+            data = static_cast< u8* >(isLinear ? hostLinearAlloc(fileSize) : malloc(fileSize));
             if (data != nullptr && hostFileRead(file, data, fileSize, 0) != fileSize) {
-                free(data);
+                freeUploadData(data, isLinear);
                 data = nullptr;
             }
         }
@@ -503,6 +614,7 @@ namespace {
         slot->data = data;
         slot->size = static_cast< u32 >(fileSize);
         slot->lastUse = sUploadCacheClock;
+        slot->isLinear = isLinear;
         sUploadCacheBytes += slot->size;
         sUploadFileReads++;
         size = slot->size;
@@ -558,6 +670,15 @@ namespace {
         return length > 10 && strncmp(name, "mini", 4) == 0 && strncmp(dot - 6, "galaxy", 6) == 0;
     }
 
+    // The 2 models whose picture moves by up to half of it with a second texture's values
+    // (native_clip.cpp, "Pictures bent by a lens"), and the pieces a side of their triangles is
+    // cut in: with these the picture is 1 or 2 of 255 away from the Wii's, on average.
+    u8 lensCutsOf(const char* path) {
+        return strstr(path, "/BlackHole.arc/") != nullptr     ? 8
+               : strstr(path, "/DimensionAir.arc/") != nullptr ? 4
+                                                                : 0;
+    }
+
     bool uploadReadBudgetSpent() {
         return sFramesSinceScene >= kUploadSettleFrames && sFrameReadTicks >= hostGetTickFrequency() * kUploadReadBudgetMs / 1000;
     }
@@ -605,14 +726,21 @@ namespace {
     u16 sModelIndex[256];
 
     NativeModel* findModel(const J3DModelData* model) {
+        // A drawer asks 3 times for the same one, and so do the materials of a model.
+        static u32 sLast;
+        if (sLast < sModelCount && sModels[sLast].model == model && isLive(sModels[sLast])) {
+            return &sModels[sLast];
+        }
         const u32 h = reinterpret_cast< u32 >(model) * 0x9E3779B1u >> 24;
         const u32 known = sModelIndex[h];
         if (known != 0 && known - 1 < sModelCount && sModels[known - 1].model == model && isLive(sModels[known - 1])) {
-            return &sModels[known - 1];
+            sLast = known - 1;
+            return &sModels[sLast];
         }
         for (u32 i = 0; i < sModelCount; i++) {
             if (sModels[i].model == model && isLive(sModels[i])) {
                 sModelIndex[h] = static_cast< u16 >(i + 1);
+                sLast = i;
                 return &sModels[i];
             }
         }
@@ -636,6 +764,52 @@ namespace {
     bool readAt(void* file, void* dst, u32 size, u32 offset) {
         return hostFileRead(file, dst, size, offset) == static_cast< long >(size);
     }
+
+    // ##############################################################################################
+    // # A group of a large model                                                                   #
+    // #                                                                                            #
+    // # A model over kUploadFileMax is not kept in memory (uploadFile). Its groups' vertices and   #
+    // # indices, one after the other in the file, were read 16 KB at a time, and each request to   #
+    // # the card has a cost of its own: the festival's planet, 2.7 MB in 29 groups, stopped its    #
+    // # first frame for 2.5 s (Old 3DS, CIA 0.25.54). Now they come in pieces of up to 256 KB, in  #
+    // # memory freed with the reader. Without that memory they are read as before.                 #
+    // ##############################################################################################
+    struct GroupReader {
+        void* file;
+        u32 last;        // where the group ends in the file
+        u32 room;        // of the piece
+        u8* piece;       // the file from start to end
+        u32 start, end;
+
+        GroupReader(void* pFile, u32 first, u32 groupEnd)
+            : file(pFile), last(groupEnd), room(groupEnd - first), piece(nullptr), start(0),
+              end(0) {
+            if (room > 256 * 1024) {
+                room = 256 * 1024;
+            }
+            if (file != nullptr && room > 16 * 1024) {
+                piece = static_cast< u8* >(malloc(room));
+            }
+        }
+        ~GroupReader() { free(piece); }
+
+        bool read(void* dst, u32 size, u32 offset) {
+            if (piece == nullptr) {
+                return readAt(file, dst, size, offset);
+            }
+            if (offset < start || offset + size > end) {
+                const u32 want = last - offset < room ? last - offset : room;
+                start = end = 0;
+                if (size > want || !readAt(file, piece, want, offset)) {
+                    return false;
+                }
+                start = offset;
+                end = offset + want;
+            }
+            memcpy(dst, piece + (offset - start), size);
+            return true;
+        }
+    };
 
     u32 alignUp(u32 v) {
         return (v + 3) & ~3u;
@@ -672,7 +846,7 @@ namespace {
         u32 vertexCount, indexCount;
         f32 posScale;
         f32 sphere[4];
-        u8 cullNone, pad[3];
+        u8 cullNone, scenery, pad[2];
         u32 sourceTriangles;
     };
     struct FarVertex {
@@ -700,8 +874,60 @@ namespace {
         return true;
     }
 
+    // Simplified scenery (scenery.py): after the header, which materials are in the far model,
+    // its box, and the colour registers whose values tell if it is asleep or awake. A vertex has
+    // the awake colour in rgba, the asleep one in pad and pad2.
+    struct SceneryRegister {
+        u8 material, reg;  // 0 to 2: a combiner register, 4 to 7: a constant colour
+        s16 ends[2][3];    // asleep, awake
+    };
+    struct Scenery {
+        u64 materials;
+        f32 low[3], high[3];
+        u32 registerCount;
+        s32 end;  // in the file 0. Then the uploaded colours: 0 asleep, 1 awake, -1 none
+    };
+    static_assert(sizeof(SceneryRegister) == 14 && sizeof(Scenery) == 0x28, "scenery.py BLOCK");
+
+    // Bytes of the .far before its vertices.
+    u32 farHeaderSize(const Scenery* scenery) {
+        return sizeof(FarHeader) +
+               (scenery == nullptr ? 0
+                                   : sizeof(Scenery) +
+                                         scenery->registerCount * sizeof(SceneryRegister));
+    }
+
+    // The block of an open .far, in the heap of the model's tables. Null when it is not right.
+    Scenery* readScenery(void* file, const J3DModelData* pModel) {
+        Scenery head;
+        if (!readAt(file, &head, sizeof(head), sizeof(FarHeader)) || head.registerCount > 512) {
+            return nullptr;
+        }
+        const u32 size = head.registerCount * sizeof(SceneryRegister);
+        Scenery* scenery =
+            static_cast< Scenery* >(JKRHeap::alloc(sizeof(Scenery) + size, 8, nullptr));
+        if (scenery == nullptr) {
+            return nullptr;
+        }
+        *scenery = head;
+        scenery->end = -1;
+        SceneryRegister* registers = reinterpret_cast< SceneryRegister* >(scenery + 1);
+        bool ok = size == 0 ||
+                  readAt(file, registers, size, sizeof(FarHeader) + sizeof(Scenery));
+        for (u32 i = 0; ok && i < head.registerCount; i++) {
+            ok = registers[i].material < pModel->getMaterialNum() && registers[i].reg < 8 &&
+                 registers[i].reg != 3;
+        }
+        if (!ok) {
+            JKRHeap::free(scenery, nullptr);
+            return nullptr;
+        }
+        return scenery;
+    }
+
     // Reads the far model's header, checked against the model; no far model when it does not match.
     void loadFarHeader(NativeModel& n, J3DModelData* pModel) {
+        n.scenery = nullptr;
         n.farVertexCount = n.farIndexCount = 0;
         n.farPrepared = 0;
         memset(&n.farUpload, 0, sizeof(n.farUpload));
@@ -715,14 +941,22 @@ namespace {
         }
         FarHeader h;
         const long size = hostFileSize(file);
-        const bool ok = size >= static_cast< long >(sizeof(h)) && readAt(file, &h, sizeof(h), 0);
+        bool ok = size >= static_cast< long >(sizeof(h)) && readAt(file, &h, sizeof(h), 0);
+        Scenery* scenery = ok && h.scenery != 0 ? readScenery(file, pModel) : nullptr;
+        ok = ok && h.scenery <= 2 && (h.scenery != 0) == (scenery != nullptr);
         hostFileClose(file);
         if (!ok || memcmp(h.magic, "N3DF", 4) != 0 || h.version != kFarVersion || h.vertexCount == 0 || h.vertexCount > 65536 ||
             h.indexCount == 0 || h.indexCount % 3 != 0 || h.indexCount > 0x100000 || h.drw >= pModel->getDrawMtxNum() ||
             pModel->getDrawMtxFlag(h.drw) != 0 || h.material >= pModel->getMaterialNum() ||
-            static_cast< u32 >(size) != sizeof(h) + h.vertexCount * sizeof(FarVertex) + h.indexCount * 2) {
+            static_cast< u32 >(size) != farHeaderSize(scenery) + h.indexCount * 2 +
+                                            h.vertexCount * sizeof(FarVertex)) {
+            if (scenery != nullptr) {
+                JKRHeap::free(scenery, nullptr);
+            }
             return;
         }
+        n.scenery = scenery;
+        n.isPlanet = h.scenery == 2;
         n.farDrw = h.drw;
         n.farMaterial = h.material;
         n.farVertexCount = h.vertexCount;
@@ -1001,6 +1235,8 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     n->model = pModel;
     n->drawTicks = 0;
     n->drawPackets = 0;
+    n->submitTicks = 0;
+    n->submitDraws = 0;
     for (FurUpload& entry : sFurUploads) {
         if (entry.model == n) {
             entry.model = nullptr;  // of the model that had this memory
@@ -1011,11 +1247,14 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     n->shapeCount = shapeCount;
     n->groups = groups;
     n->firstGroup = firstGroup;
+    n->manyDrawn = 0;
     n->uploads = uploads;
     n->materials = materials;
     n->materialCount = materialCount;
     n->path = storedPath;
+    n->fileSize = fileSize;
     n->miniatureGalaxy = isMiniatureGalaxyPath(storedPath);
+    n->lensCuts = lensCutsOf(storedPath);
     loadFarHeader(*n, pModel);
     setDecor(*n);
     sLoaded++;
@@ -1030,6 +1269,10 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
 // # (rvlNativeSnapshot) when the game calculates them, since on the Wii each instance records  #
 // # its own display list.                                                                      #
 // ##############################################################################################
+// The tables of functions of the classes the game's materials have (fillValues).
+extern "C" const u32 _ZTV13J3DTevBlock16[], _ZTV21J3DColorBlockLightOff[],
+    _ZTV20J3DColorBlockLightOn[], _ZTV19J3DTexGenBlockBasic[], _ZTV15J3DTexGenBlock4[];
+
 namespace {
 
     // The values of a material that change from one model instance to another (colour, texture
@@ -1037,24 +1280,46 @@ namespace {
     // shared J3DMaterial just before writing that instance's display list (DisplayListMaker::diff):
     // rvlNativeSnapshot keeps a copy then, and the packets of that instance draw with it.
     struct MatValues {
-        s16 tev[3][4];      // TEV registers C0-C2 (RGBA, signed)
-        s16 konst[4][4];    // konst colours
-        u32 matColor[2], ambColor[2];
         u16 texNo[8];
-        f32 texMtx[8][3][4];  // J3D's eight material texture matrices (TEXMTX0-7)
         u16 tevValid, konstValid, colorValid, texMtxValid;
+        u16 _18;            // so that the colours lie as in the material's block (fillValues)
+        s16 tev[4][4];      // TEV registers C0-C2 (RGBA, signed); the 4th is not used
+        u8 konst[4][4];     // konst colours
+        u32 matColor[2], ambColor[2];
+        f32 texMtx[8][3][4];  // J3D's eight material texture matrices (TEXMTX0-7)
     };
 
-#ifdef __3DS__
     // J3D exposes eight texture-matrix slots.  The native material format already
     // carries all eight; keeping the snapshot in sync lets animated slots 4-7 use
     // the same Citro3D path instead of silently reverting to identity.
     static const u32 kNativeTexMtxSlots = 8;
-#else
-    static const u32 kNativeTexMtxSlots = 4;
-#endif
 
-    void fillValues(J3DMaterial* mat, MatValues& v) {
+    // ##########################################################################################
+    // # Reading a material                                                                     #
+    // #                                                                                        #
+    // # J3D gives each colour, texture number and matrix through a virtual call, 34 of them    #
+    // # for a material. Every model of the game has the same classes of blocks (its loader     #
+    // # asks for the largest), and those hold the values at fixed places: they are copied from  #
+    // # there.                                                                                 #
+    // # A block of another class is read through the calls (fillValuesByCalls).                #
+    // ##########################################################################################
+    // Whether a block is of the class with that table of functions.
+    inline bool isOfClass(const void* block, const u32* table) {
+        return *static_cast< const u32* const* >(block) == table + 2;
+    }
+
+    typedef u32 __attribute__((may_alias)) AnyWord;
+    template < u32 kWords >
+    struct __attribute__((may_alias)) Words {
+        u32 words[kWords];
+    };
+    // Copies whole words. Both addresses are multiples of 4.
+    template < u32 kWords >
+    inline void copyWords(void* to, const void* from) {
+        *static_cast< Words< kWords >* >(to) = *static_cast< const Words< kWords >* >(from);
+    }
+
+    __attribute__((noinline, cold)) void fillValuesByCalls(J3DMaterial* mat, MatValues& v) {
         v.tevValid = v.konstValid = v.colorValid = v.texMtxValid = 0;
         J3DTevBlock* tev = mat->getTevBlock();
         if (tev == nullptr) {
@@ -1067,7 +1332,7 @@ namespace {
                 v.tevValid |= 1 << i;
             }
         }
-        for (u32 i = 0; i < 8; i++) {
+        for (u32 i = 0; i < 4; i++) {  // the game's material has 4, and so does konst
             const J3DGXColor* c = tev->getTevKColor(i);
             if (c != nullptr) {
                 v.konst[i][0] = c->r, v.konst[i][1] = c->g, v.konst[i][2] = c->b, v.konst[i][3] = c->a;
@@ -1100,6 +1365,69 @@ namespace {
                 v.texMtxValid |= 1 << i;
             }
         }
+    }
+
+    // What the copies rely on: whole words, and the konst colours after the TEV colours.
+    static_assert(offsetof(MatValues, tev) % 4 == 2 &&
+                      offsetof(J3DTevBlock16, mTevColor) % 4 == 2 &&
+                      offsetof(MatValues, konst) == offsetof(MatValues, tev) + 32 &&
+                      offsetof(J3DTevBlock16, mTevKColor) ==
+                          offsetof(J3DTevBlock16, mTevColor) + 32 &&
+                      offsetof(J3DTevBlock16, mTexNo) % 4 == 0 &&
+                      offsetof(J3DColorBlockLightOff, mMatColor) % 4 == 0 &&
+                      offsetof(J3DColorBlockLightOn, mMatColor) % 4 == 0 &&
+                      offsetof(J3DColorBlockLightOn, mAmbColor) % 4 == 0,
+                  "fillValues");
+
+    void fillValues(J3DMaterial* mat, MatValues& v) {
+        const J3DTevBlock16* tev = static_cast< const J3DTevBlock16* >(mat->mTevBlock);
+        const J3DColorBlock* colors = mat->mColorBlock;
+        const J3DTexGenBlockPatched* gens =
+            static_cast< const J3DTexGenBlockPatched* >(mat->mTexGenBlock);
+        if (tev == nullptr || colors == nullptr || !isOfClass(tev, _ZTV13J3DTevBlock16) ||
+            (!isOfClass(gens, _ZTV19J3DTexGenBlockBasic) &&
+             !isOfClass(gens, _ZTV15J3DTexGenBlock4))) {
+            fillValuesByCalls(mat, v);
+            return;
+        }
+        const J3DGXColor *color, *ambient;
+        if (isOfClass(colors, _ZTV21J3DColorBlockLightOff)) {
+            color = static_cast< const J3DColorBlockLightOff* >(colors)->mMatColor;
+            ambient = nullptr;
+        } else if (isOfClass(colors, _ZTV20J3DColorBlockLightOn)) {
+            color = static_cast< const J3DColorBlockLightOn* >(colors)->mMatColor;
+            ambient = static_cast< const J3DColorBlockLightOn* >(colors)->mAmbColor;
+        } else {
+            fillValuesByCalls(mat, v);
+            return;
+        }
+        copyWords< 4 >(v.texNo, tev->mTexNo);
+        // The 4 TEV colours and the 4 konst colours, one after the other, 2 bytes past a word in
+        // the block as in MatValues.
+        const u16* from = reinterpret_cast< const u16* >(tev->mTevColor);
+        u16* to = reinterpret_cast< u16* >(v.tev);
+        to[0] = from[0];
+        copyWords< 11 >(to + 1, from + 1);
+        to[23] = from[23];
+        v.matColor[0] = __builtin_bswap32(reinterpret_cast< const AnyWord* >(color)[0]);
+        v.matColor[1] = __builtin_bswap32(reinterpret_cast< const AnyWord* >(color)[1]);
+        v.colorValid = 3;
+        if (ambient != nullptr) {
+            v.ambColor[0] = __builtin_bswap32(reinterpret_cast< const AnyWord* >(ambient)[0]);
+            v.ambColor[1] = __builtin_bswap32(reinterpret_cast< const AnyWord* >(ambient)[1]);
+            v.colorValid = 15;
+        }
+        v.tevValid = 7;
+        v.konstValid = 15;
+        u32 valid = 0;
+        for (u32 i = 0; i < kNativeTexMtxSlots; i++) {
+            J3DTexMtx* matrix = gens->mTexMtx[i];
+            if (matrix != nullptr) {
+                copyWords< 12 >(v.texMtx[i], matrix->getMtx());
+                valid |= 1 << i;
+            }
+        }
+        v.texMtxValid = valid;
     }
 
     // Snapshots by (model instance, material), open addressing; an instance draws with its last
@@ -1161,14 +1489,24 @@ namespace {
         const J3DModel* model;
         const J3DModel* source;
     };
-    SnapshotSource sSnapshotSources[256];  // power of two
+    // Searched to the first free place. With 8 tries the ninth model of a cluster took another's
+    // place: at the Star Festival a far Toad drew with another one's texture and colours, which
+    // one depending on where the models were in memory (world test, "littlevideo").
+    const u32 kFollowed = 512;  // power of two, more than the models of a scene
+    SnapshotSource sSnapshotSources[kFollowed];
+
+    u32 followedSlot(const J3DModel* model, u32 k) {
+        return ((reinterpret_cast< u32 >(model) * 2654435761u >> 23) + k) & (kFollowed - 1);
+    }
 
     const J3DModel* snapshotOwner(const J3DModel* model) {
-        const u32 h = reinterpret_cast< u32 >(model) * 2654435761u >> 24;
-        for (u32 k = 0; k < 8; k++) {
-            const SnapshotSource& e = sSnapshotSources[(h + k) & 255];
+        for (u32 k = 0; k < kFollowed; k++) {
+            const SnapshotSource& e = sSnapshotSources[followedSlot(model, k)];
             if (e.model == model) {
                 return e.source;
+            }
+            if (e.model == nullptr) {
+                break;
             }
         }
         return model;
@@ -1187,21 +1525,20 @@ namespace {
         u16 material;
         u16 tevValid, konstValid, colorValid;
         s16 tev[3][4];
-        s16 konst[4][4];
+        u8 konst[4][4];
         u32 matColor[2], ambColor[2];
     };
     const u32 kOwnerColors = 1024;  // power of two
     OwnerColors* sOwnerColors;
-    const J3DModel* sOwnerModels[256];  // the models lower detail models follow (power of two)
+    const J3DModel* sOwnerModels[kFollowed];  // the models lower detail models follow
 
     u32 ownerSlot(const J3DModel* model, u16 material) {
         return ((reinterpret_cast< u32 >(model) * 2654435761u ^ material * 40503u) >> 6) & (kOwnerColors - 1);
     }
 
     bool isOwnerModel(const J3DModel* model) {
-        const u32 h = reinterpret_cast< u32 >(model) * 2654435761u >> 24;
-        for (u32 k = 0; k < 8; k++) {
-            const J3DModel* e = sOwnerModels[(h + k) & 255];
+        for (u32 k = 0; k < kFollowed; k++) {
+            const J3DModel* e = sOwnerModels[followedSlot(model, k)];
             if (e == model) {
                 return true;
             }
@@ -1258,19 +1595,17 @@ namespace {
 }  // namespace
 
 void rvlNativeSyncMaterials(const J3DModel* pModel, const J3DModel* pSource) {
-    const u32 h = reinterpret_cast< u32 >(pModel) * 2654435761u >> 24;
-    for (u32 k = 0; k < 8; k++) {
-        SnapshotSource& e = sSnapshotSources[(h + k) & 255];
-        if (e.model == nullptr || e.model == pModel || k == 7) {
+    for (u32 k = 0; k < kFollowed; k++) {
+        SnapshotSource& e = sSnapshotSources[followedSlot(pModel, k)];
+        if (e.model == nullptr || e.model == pModel) {
             e.model = pModel;
             e.source = pSource;
             break;
         }
     }
-    const u32 s = reinterpret_cast< u32 >(pSource) * 2654435761u >> 24;
-    for (u32 k = 0; k < 8; k++) {
-        const J3DModel*& e = sOwnerModels[(s + k) & 255];
-        if (e == nullptr || e == pSource || k == 7) {
+    for (u32 k = 0; k < kFollowed; k++) {
+        const J3DModel*& e = sOwnerModels[followedSlot(pSource, k)];
+        if (e == nullptr || e == pSource) {
             e = pSource;
             break;
         }
@@ -1361,6 +1696,30 @@ void rvlNativeSnapshot(J3DModel* pModel, u16 material) {
     if (isOwnerModel(pModel)) {
         keepOwnerColors(pModel, material, target->values);
     }
+}
+
+// True when rvlNativeSnapshot has nothing to do for a material whose values are still those of its
+// last call (DisplayListMaker::findStillMaterials). Marks the snapshot as used in this frame, as
+// rvlNativeSnapshot does, so no other instance takes its place.
+bool rvlNativeSnapshotKept(const J3DModel* pModel, u16 material) {
+    if (sSnapshots == nullptr) {
+        return false;
+    }
+    const u32 slot = snapshotSlot(pModel, material);
+    for (u32 k = 0; k < kSnapshotProbes; k++) {
+        Snapshot& e = sSnapshots[(slot + k) & (kSnapshots - 1)];
+        if (e.model == pModel && e.material == material) {
+            if (isOwnerModel(pModel) && findOwnerColors(pModel, material) == nullptr) {
+                return false;
+            }
+            e.frame = sFrame;
+            return true;
+        }
+        if (e.model == nullptr) {
+            return false;
+        }
+    }
+    return false;
 }
 
 // A shape of a model drawn with one view matrix for all its matrix slots: the Wii's
@@ -1498,6 +1857,7 @@ namespace {
     u8 sPassCaptureMask[kMaxPasses];        // captureMask and captureMap of a pass with units of its own
     f32 sPassCaptureMap[kMaxPasses][3][4];
     HostGfxState sPassStates[kMaxPasses];
+    bool sPassIdle[kMaxPasses];  // changes no pixel with the constants it has now (isIdlePass)
     // GXSetZCompLoc(GX_TRUE) of the material (record byte 0x0D): with an alpha test and depth
     // writes, the Wii writes the depth of the pixels the test then discards. Such a draw goes as a
     // depth-only draw without the test, then the material on the depths it left (depthFirst).
@@ -1570,11 +1930,13 @@ namespace {
     // A combiner constant half from its reference (mat.py): the material's current colours.
     bool refValue(const MatValues& v, const u8* ref, s32* rgba) {
         u8 kind = ref[0], index = ref[1], part = ref[2], negate = ref[3];
-        const s16* c;
+        s32 c[4];
         if (kind == REF_TEVREG && index >= 1 && index <= 3 && (v.tevValid & (1 << (index - 1)))) {
-            c = v.tev[index - 1];
+            const s16* color = v.tev[index - 1];
+            c[0] = color[0], c[1] = color[1], c[2] = color[2], c[3] = color[3];
         } else if (kind == REF_KONST && index <= 3 && (v.konstValid & (1 << index))) {
-            c = v.konst[index];
+            const u8* color = v.konst[index];
+            c[0] = color[0], c[1] = color[1], c[2] = color[2], c[3] = color[3];
         } else {
             return false;
         }
@@ -1846,9 +2208,9 @@ namespace {
     // # Uploading a group                                                                          #
     // #                                                                                            #
     // # A group's vertices decoded into the arena: persistent for static groups, for the frame     #
-    // # when they depend on per-frame data (skinning, deferred texture matrices). When the arena   #
-    // # is full the upload fails, the arena is emptied at the next frame, and the group uploads    #
-    // # again then.                                                                                #
+    // # when they depend on per-frame data (skinning, deferred texture matrices). When every part  #
+    // # of the arena is in use the upload fails, the arena is emptied at the next frame, and the   #
+    // # group uploads again then.                                                                  #
     // ##############################################################################################
     // Whether an upload's vertices serve the current draw although its key differs: they differ
     // only in the colour set and the units' sources (decodeVertex), so the draw must not read
@@ -1880,8 +2242,9 @@ namespace {
     // data than the first pass's (sPassOwnUnits).
     bool uploadGroup(NativeModel& n, u32 shapeIndex, u32 g, Upload*& pOut, u32 slot = 0) {
         Upload* ways = &n.uploads[((n.firstGroup[shapeIndex] + g) * 2 + slot) * kUploadWays];
-        u32 epoch = hostGfxArenaEpoch();
-        auto current = [&](const Upload& w) { return w.indices != nullptr && w.epoch == epoch; };
+        auto current = [](const Upload& w) {
+            return w.indices != nullptr && hostGfxArenaHolds(w.first, w.epoch) != 0;
+        };
         // A fur layer's positions are made once (FurCtrl::calcLayerForm): it stays with the static
         // groups, under its own entry, as a model's groups have room for one set of vertices. Ten
         // layers a frame in the transient vertices (11130 on Dino Piranha's planet) left the HUD,
@@ -1892,6 +2255,7 @@ namespace {
             FurUpload* stale = nullptr;
             for (FurUpload& entry : sFurUploads) {
                 if (entry.model == &n && entry.positions == positions && entry.shape == shapeIndex && entry.group == g && current(entry.up)) {
+                    hostGfxArenaUse(entry.up.first, entry.up.epoch);
                     pOut = &entry.up;
                     return true;
                 }
@@ -1911,13 +2275,15 @@ namespace {
         const bool persistent = !sDeferredTexMtx && !cpuVertices && fur == nullptr;
         if (persistent) {
             for (u32 w = 0; w < kUploadWays; w++) {
-                if (current(ways[w]) && ways[w].key == sUploadKey) {
+                if (ways[w].key == sUploadKey && ways[w].indices != nullptr &&
+                    hostGfxArenaUse(ways[w].first, ways[w].epoch)) {
                     pOut = &ways[w];
                     return true;
                 }
             }
             for (u32 w = 0; w < kUploadWays; w++) {
                 if (current(ways[w]) && uploadCompatible(ways[w], n.shapes[shapeIndex])) {
+                    hostGfxArenaUse(ways[w].first, ways[w].epoch);
                     pOut = &ways[w];
                     sCompatibleUploads++;
                     return true;
@@ -1944,7 +2310,7 @@ namespace {
             }
         }
         Upload& up = fur != nullptr ? fur->up : ways[way];
-        // Uploaded before the arena was emptied (stale epoch): read below whatever the budget.
+        // Uploaded before and gone from the arena: read below whatever the budget.
         const bool uploadedBefore = persistent && up.indices != nullptr;
         pOut = &up;
         up.epoch = 0;
@@ -1988,9 +2354,13 @@ namespace {
         if (raw == nullptr && file == nullptr) {
             return false;
         }
+        const u32 verticesEnd = grp.vertexOffset + grp.vertexCount * s.stride;
+        const u32 indicesEnd = grp.indexOffset + grp.indexCount * 2;
+        const u32 groupEnd = indicesEnd > verticesEnd ? indicesEnd : verticesEnd;
+        GroupReader reader(file, grp.vertexOffset, groupEnd);
         auto read = [&](void* dst, u32 size, u32 offset) {
             if (raw == nullptr) {
-                return readAt(file, dst, size, offset);
+                return reader.read(dst, size, offset);
             }
             if (offset > rawSize || size > rawSize - offset) {
                 return false;
@@ -2001,20 +2371,25 @@ namespace {
         // Persistent vertices whose units 1 and 2 take no input (decodeVertex writes 0, 0, 1 there)
         // go compact (gfx.c): 44 bytes instead of 68, most of the game's.
         const bool compact = persistent && sUnitRow[1] == 0xFF && sUnitRow[2] == 0xFF;
-        HostGfxModelVertex* out = nullptr;
+        const bool kept = !sDeferredTexMtx && !cpuVertices;
         u8* outBytes = nullptr;
+        u16* indices = nullptr;
         u32 first;
-        if (compact) {
-            first = hostGfxArenaAllocCompact(grp.vertexCount, &outBytes);
+        if (kept) {
+            first = hostGfxArenaAllocKept(grp.vertexCount, grp.indexCount, compact, &outBytes,
+                                          &indices);
         } else {
-            first = hostGfxArenaAlloc(grp.vertexCount, sDeferredTexMtx || cpuVertices ? HOST_GFX_ARENA_MODEL_FRAME : HOST_GFX_ARENA_KEEP, &out);
-            outBytes = reinterpret_cast< u8* >(out);
+            HostGfxModelVertex* frames = nullptr;
+            first = hostGfxArenaAlloc(grp.vertexCount, HOST_GFX_ARENA_MODEL_FRAME, &frames);
+            outBytes = reinterpret_cast< u8* >(frames);
+            indices = first != HOST_GFX_NO_ARENA ? hostGfxIndexAllocTransient(grp.indexCount)
+                                                 : nullptr;
         }
+        HostGfxModelVertex* const out = reinterpret_cast< HostGfxModelVertex* >(outBytes);
         if (first == HOST_GFX_NO_ARENA) {
             return false;
         }
         const u32 outStride = compact ? HOST_GFX_COMPACT_VERTEX : sizeof(HostGfxModelVertex);
-        u16* indices = sDeferredTexMtx || cpuVertices ? hostGfxIndexAllocTransient(grp.indexCount) : hostGfxIndexAlloc(grp.indexCount);
         if (indices == nullptr) {
             return false;
         }
@@ -2056,14 +2431,16 @@ namespace {
             return false;
         }
         GroupBounds* bounds = nullptr;
-        up.bounds = newBounds(!(sDeferredTexMtx || cpuVertices), epoch, bounds);
+        up.bounds = newBounds(kept, first, bounds);
         if (bounds != nullptr) {
             computeBounds(outBytes, outStride, grp.vertexCount, *bounds);
-            if (!(sDeferredTexMtx || cpuVertices)) {
-                computeChunks(outBytes, outStride, base, indices, grp.indexCount, epoch, *bounds);
+            // Only the New 3DS's draws read the runs (runJob in native_submit.cpp).
+            if (kept && !OLD3DS_LIGHT_MODE()) {
+                computeChunks(outBytes, outStride, base, indices, grp.indexCount, slot == 0,
+                              *bounds);
             }
         }
-        up.epoch = epoch;
+        up.epoch = hostGfxArenaEpochOf(first);
         up.key = sUploadKey;
         up.ras = static_cast< u8 >(sDraw.rasChannel);
         memcpy(up.row, sUnitRow, 3);
@@ -2101,7 +2478,8 @@ namespace {
 
 namespace {
 
-    MatValues sLive;               // the shared material's values (rvlNativeBegin)
+    MatValues sLive;               // the shared material's values (liveValues)
+    bool sIsLiveRead;
     const J3DMaterial* sBegunMaterial;  // that material
     const MatValues* sApplied;     // the values the state holds now
     J3DTexture* sTextures;
@@ -2114,6 +2492,17 @@ namespace {
     // # record becomes the draw's HostGfxState, with the run-time values of the material laid over #
     // # it (applyValues). A material with more stages than the PICA has draws in several passes.   #
     // ##############################################################################################
+    // The shared material's values, read when the first draw asks for them. Most packets have
+    // values of their own (findSnapshot): reading and applying these before each material was
+    // half of the work on values (the Comet Observatory, 1/20 of a picture's time).
+    const MatValues& liveValues() {
+        if (!sIsLiveRead) {
+            fillValues(sBegunMaterial, sLive);
+            sIsLiveRead = true;
+        }
+        return sLive;
+    }
+
     // The combiner stages of a material record (mat.py), without their constants.
     void loadStages(const u8* m, HostGfxState& st) {
         st.stageCount = m[0] > HOST_GFX_STAGES ? HOST_GFX_STAGES : m[0];
@@ -2140,13 +2529,54 @@ namespace {
         for (u32 i = 0; i < st.stageCount; i++) {
             const u8* s = m + 0x1C + i * kStageSize;
             s32 rgba[4] = {s[24], s[25], s[26], s[27]};
-            refValue(v, s + 16, rgba);
+            // Most of the constants come from the file: no reference, or one refValue refuses.
+            if (s[16] == REF_TEVREG || s[16] == REF_KONST) {
+                refValue(v, s + 16, rgba);
+            }
             s32 alpha[4];
-            if (refValue(v, s + 20, alpha)) {
+            if ((s[20] == REF_TEVREG || s[20] == REF_KONST) && refValue(v, s + 20, alpha)) {
                 rgba[3] = alpha[0];
             }
             st.stages[i].constant = static_cast< u32 >(rgba[0]) | (rgba[1] << 8) | (rgba[2] << 16) | (static_cast< u32 >(rgba[3]) << 24);
         }
+    }
+
+    // ##########################################################################################
+    // # Passes that change nothing                                                             #
+    // #                                                                                        #
+    // # A material that fades to a texture ends in 2 passes: the picture times a constant k,   #
+    // # then plus the texture times 1 - k. Rosalina's k is 255 but while she dissolves, and    #
+    // # her idle passes were 1/3 of her draws (0.25.61 log: 38 a picture, 16% of the time next #
+    // # to her). A later pass writes colours only: with an output of 255 in the first form, or #
+    // # 0 in an added or subtracted one, it leaves every pixel as it was.                      #
+    // ##########################################################################################
+    // Whether input k of a combiner stage is this value in red, green and blue: a constant's.
+    bool isInput(const HostGfxStage& h, u32 k, u32 value) {
+        const u32 kConstant = 0x0E;  // GPU_CONSTANT
+        if (h.colorSrc[k] != kConstant || h.colorOp[k] > 3) {
+            return false;
+        }
+        const u32 alpha = h.constant >> 24;
+        const u32 rgb = h.colorOp[k] & 2 ? alpha * 0x010101u : h.constant & 0xFFFFFF;
+        return (h.colorOp[k] & 1 ? rgb ^ 0xFFFFFF : rgb) == value * 0x010101u;
+    }
+
+    bool isIdlePass(const HostGfxState& st) {
+        const u32 kReplace = 0, kModulate = 1;                 // GPU_COMBINEFUNC
+        const u32 kAdd = 0, kReverseSubtract = 2;              // GPU_BLENDEQUATION
+        const u32 kZero = 0, kOne = 1, kSourceColor = 2;       // GPU_BLENDFACTOR
+        const HostGfxStage& h = st.stages[0];
+        if (st.stageCount != 1 || (st.writeMask & ~7u) != 0 ||
+            (h.colorFunc != kReplace && h.colorFunc != kModulate)) {
+            return false;
+        }
+        const bool isProduct = h.colorFunc == kModulate;
+        if (st.blendEquation == kAdd && st.blendSrc == kZero && st.blendDst == kSourceColor) {
+            return isInput(h, 0, 255) && (!isProduct || isInput(h, 1, 255));
+        }
+        return (st.blendEquation == kAdd || st.blendEquation == kReverseSubtract) &&
+               st.blendSrc == kOne && st.blendDst == kOne &&
+               (isInput(h, 0, 0) || (isProduct && isInput(h, 1, 0)));
     }
 
     // The texture matrices of the units setupUnits set up, from a set of values.
@@ -2216,6 +2646,10 @@ namespace {
         for (u32 p = 0; p < sPassCount; p++) {
             const u8* r = sPassRecords[p];
             loadConstants(*constants, r, sPassStates[p]);
+            sPassIdle[p] = isIdlePass(sPassStates[p]);
+            if (sPassIdle[p]) {
+                continue;
+            }
             sPassCaptureMask[p] = 0;
             for (u32 u = 0; u < 3; u++) {
                 sPassStates[p].textures[u] = st.textures[u];
@@ -2582,14 +3016,18 @@ namespace {
     // # The approximation of indirect texturing (gx_state.h, RvlDistortion): which units take the  #
     // # samples, and rvlDistortionPlan, where they sit.                                            #
     // ##############################################################################################
+    RvlLens sLens;  // the begun material's, for its packets (rvlNativePacket)
+
     // A material whose stages displace its textures by an indirect texture (the game's 975 indirect
     // materials: water, crystals, ice, metal, lava), for native_submit.cpp: the indirect textures are
     // intensities, so the three inputs are one value. Two samples where they fit, else the
     // displacement of the middle of the values alone.
-    void setupDistortion(J3DMaterial* pMat, u8* coords) {
+    void setupDistortion(J3DMaterial* pMat, u8* coords, u32 lensCuts) {
         RvlNativeDraw& d = sDraw;
         d.distort = RVL_DISTORT_NONE;
         d.distortDraw = 0;
+        d.lens = 0.0f;
+        sLens.image = nullptr;
         J3DIndBlock* ind = pMat->getIndBlock();
         J3DTevBlock* tev = pMat->getTevBlock();
         const HostGfxState& st = sState;
@@ -2628,7 +3066,8 @@ namespace {
             }
         }
         const J3DIndTexMtx* mtx = mtxSel != 0 ? ind->getIndTexMtx(mtxSel - 1) : nullptr;
-        const u16 indNo = sLive.texNo[order->mMap];
+        const MatValues& live = liveValues();
+        const u16 indNo = live.texNo[order->mMap];
         if (mtx == nullptr || displaced == 0 || indNo >= sTextures->getNum()) {
             return;
         }
@@ -2657,7 +3096,7 @@ namespace {
             if ((displaced & (1u << u)) == 0) {
                 continue;
             }
-            const u16 texNo = sLive.texNo[sUnitMap[u]];
+            const u16 texNo = live.texNo[sUnitMap[u]];
             if (texNo >= sTextures->getNum()) {
                 return;
             }
@@ -2670,12 +3109,20 @@ namespace {
             d.distortMean[u][1] = plan.mean[1];
             d.distortStep[u][0] = plan.step[0];
             d.distortStep[u][1] = plan.step[1];
+            sLens.move = 255.0f * rowS / static_cast< f32 >(timg->mWidth << (timg->_19 & 7));
         }
         d.distortLow = plan.low;
         d.distortScale = plan.scale;
         d.distortSamples = plan.samples;
         d.distortUnits = static_cast< u8 >(displaced);
         d.distort = RVL_DISTORT_MEAN;
+        if (lensCuts != 0) {  // 1 displaced unit, and the same move for s and t in both models
+            sLens.image = indirect;
+            sLens.cuts = lensCuts;
+            const s32 matrix = pMat->getTexCoord(order->mCoord)->getTexGenMtx();
+            sLens.matrix = matrix == GX_IDENTITY ? -1 : (matrix - GX_TEXMTX0) / 3 & 7;
+            return;
+        }
         if (meanOnly) {
             return;
         }
@@ -2821,14 +3268,17 @@ namespace {
             }
             const char* name = best->path != nullptr ? strrchr(best->path, '/') : nullptr;
             name = name != nullptr ? name + 1 : (best->path != nullptr ? best->path : "?");
-            hostLog(" %.*s=%lu/%lu", static_cast< int >(strcspn(name, ".")), name, static_cast< u32 >(best->drawTicks / ms),
-                    best->drawPackets);
+            hostLog(" %.*s=%lu/%lu/%lu/%lu", static_cast< int >(strcspn(name, ".")), name,
+                    static_cast< u32 >(best->drawTicks / ms), best->drawPackets,
+                    static_cast< u32 >(best->submitTicks / ms), best->submitDraws);
             best->drawTicks = 0;
         }
-        hostLog("%s", " (ms/packets)\n");
+        hostLog("%s", " (ms/packets/submit ms/submits with passes)\n");
         for (u32 i = 0; i < sModelCount; i++) {
             sModels[i].drawTicks = 0;
             sModels[i].drawPackets = 0;
+            sModels[i].submitTicks = 0;
+            sModels[i].submitDraws = 0;
         }
     }
 }  // namespace
@@ -2871,15 +3321,20 @@ namespace {
 }  // namespace
 
 static bool beginMaterial(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData);
+namespace {
+    void forgetPlaced();
+}
 
 bool rvlNativeBegin(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userData) {
-    if (!gGXProfileOn) {
-        return beginMaterial(pMat, pFirst, userData);
-    }
-    const u64 start = hostGetTick();
+    const u64 start = gGXProfileOn ? hostGetTick() : 0;
     const bool begun = beginMaterial(pMat, pFirst, userData);
-    sBeginTicks += hostGetTick() - start;
-    sBeginCalls++;
+    if (gGXProfileOn) {
+        sBeginTicks += hostGetTick() - start;
+        sBeginCalls++;
+    }
+    if (!begun) {
+        forgetPlaced();  // none of its packets comes
+    }
     return begun;
 }
 
@@ -2906,6 +3361,13 @@ static bool beginMaterial(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userDa
             hostLog("native: draw skipped: no matching .n3d for model %p (material %u)\n", data, pMat->getIndex());
         }
         return fallback(FB_NO_FILE);
+    }
+    // The material of a shape merged into another (n3d.py merge_shapes) is not begun: its
+    // packets are all of that shape, and draw nothing.
+    const J3DShape* firstShape = pFirst->mpShape;
+    const u32 first = firstShape != nullptr ? firstShape->getIndex() : n->shapeCount;
+    if (first < n->shapeCount && n->shapes[first].groupCount == 0) {
+        return false;
     }
     // LOD selection is resolved by the J3D model before the packet reaches this
     // renderer. The converted model contains the same shape/material tables, so
@@ -3051,24 +3513,21 @@ static bool beginMaterial(J3DMaterial* pMat, J3DShapePacket* pFirst, bool userDa
         coords[u] = m[0x13 + u * 4] & 7;
     }
     partLap(mark, PART_STATE);
-    fillValues(pMat, sLive);
-    partLap(mark, PART_VALUES);
     sBegunMaterial = pMat;
+    sIsLiveRead = false;
+    sApplied = nullptr;  // the first packet applies its values
     sDeltaStages = false;
     sDeltaAlpha = -1;
     if (sDelta != nullptr) {
+        liveValues();
         applyDeltaPixel(*sDelta, st);
         applyDeltaStages(*sDelta, st, d, coords);
     }
-    setupDistortion(pMat, coords);
+    setupDistortion(pMat, coords, n->lensCuts);
     if (!setupUnits(m, d.unitCount, coords)) {
         return fallback(FB_TEXTURE);
     }
     partLap(mark, PART_UNITS);
-    if (!applyValues(sLive)) {
-        return fallback(FB_TEXTURE);
-    }
-    partLap(mark, PART_APPLY);
     sModel = n;
     return true;
 }
@@ -3245,7 +3704,624 @@ namespace {
         d.state = ok ? &sDepthEqualState : &sState;
         return ok;
     }
+
+    // ##########################################################################################
+    // # The values a packet draws with                                                         #
+    // #                                                                                        #
+    // # An instance's own values (rvlNativeSnapshot), or those of the model it follows: a      #
+    // # lower detail model (MR::syncMaterialAnimation) draws on the Wii with the whole display #
+    // # list of that model, not only its animated values. Without a snapshot of that model's   #
+    // # material (it takes one only while an animation changes it) come the colours that       #
+    // # instance had last (keepOwnerColors), else its material's, over the live values, with   #
+    // # the drawn model's own texture numbers and matrices. Its own file's differ              #
+    // # (RosettaMiddle's hair and face: A1 0, where Rosetta's is 255, and each Luma's colour,  #
+    // # CIA 0.19.10). The followed model itself, without a snapshot: its last colours too.     #
+    // #                                                                                        #
+    // # textures is the table the texture numbers name. The numbers of a followed model's      #
+    // # snapshot are that model's: Penguin's body is texture 9 (Penguin_gray) and its white    #
+    // # part 7 (Penguin_color), while PenguinLow has no texture 9 and its 7 is Penguin_gray.   #
+    // # Read from the low model's own table, the far penguins of Loopdeeloop lost their body   #
+    // # and showed only the white parts (owner, CIA 0.21.8).                                   #
+    // ##########################################################################################
+    struct ValueSource {
+        const MatValues* snapshot;  // all the values, or null: the live values with
+        const OwnerColors* colors;  // these colours, or with
+        J3DMaterial* colorsOf;      // the colours of this material, or as they are
+        J3DTexture* textures;
+    };
+
+    // For a packet of the begun material.
+    ValueSource valueSource(const J3DModel* model) {
+        const J3DModel* owner = snapshotOwner(model);
+        const u16 material = sBegunMaterial->getIndex();
+        ValueSource v = {findSnapshot(owner, material), nullptr, nullptr, sTextures};
+        J3DModelData* data = const_cast< J3DModel* >(owner)->getModelData();
+        if (v.snapshot != nullptr) {
+            if (owner != model && data != nullptr) {
+                v.textures = data->getTexture();
+            }
+        } else if ((owner != model || isOwnerModel(owner)) && data != nullptr &&
+                   material < data->getMaterialNum()) {
+            v.colors = findOwnerColors(owner, material);
+            if (v.colors == nullptr) {
+                v.colorsOf = data->getMaterialNodePointer(material);
+            }
+        }
+        return v;
+    }
+
+    bool sameValues(const ValueSource& a, const ValueSource& b) {
+        if (a.textures != b.textures || a.colorsOf != b.colorsOf) {
+            return false;
+        }
+        if (a.snapshot != b.snapshot &&
+            (a.snapshot == nullptr || b.snapshot == nullptr ||
+             memcmp(a.snapshot, b.snapshot, sizeof(MatValues)) != 0)) {
+            return false;
+        }
+        const u32 size = sizeof(OwnerColors) - offsetof(OwnerColors, tevValid);  // the colours
+        return a.colors == b.colors ||
+               (a.colors != nullptr && b.colors != nullptr &&
+                memcmp(&a.colors->tevValid, &b.colors->tevValid, size) == 0);
+    }
+
+    template < typename Colors >
+    void copyColors(MatValues& to, const Colors& from) {
+        memcpy(to.tev, from.tev, sizeof(from.tev));
+        memcpy(to.konst, from.konst, sizeof(to.konst));
+        memcpy(to.matColor, from.matColor, sizeof(to.matColor));
+        memcpy(to.ambColor, from.ambColor, sizeof(to.ambColor));
+        to.tevValid = from.tevValid;
+        to.konstValid = from.konstValid;
+        to.colorValid = from.colorValid;
+    }
+
+    const MatValues& valuesOf(const ValueSource& v) {
+        if (v.snapshot != nullptr) {
+            return *v.snapshot;
+        }
+        if (v.colors == nullptr && v.colorsOf == nullptr) {
+            return liveValues();
+        }
+        static MatValues sMixed;
+        sMixed = liveValues();
+        if (v.colors != nullptr) {
+            copyColors(sMixed, *v.colors);
+        } else {
+            MatValues own;
+            fillValues(v.colorsOf, own);
+            copyColors(sMixed, own);
+        }
+        sApplied = nullptr;  // the same record holds another material's values each time
+        return sMixed;
+    }
+
+    // ##########################################################################################
+    // # Where a packet is                                                                      #
+    // #                                                                                        #
+    // # The position matrices of a plain packet of 1 group are made once, tested against the   #
+    // # view (rvlNativeViewTest) and kept for its draw. Outside the view it costs nothing      #
+    // # more. Until CIA 0.25.55 only a material with no packet in view was left out here: the  #
+    // # others had their values, matrices and copies made, and the test of each draw then      #
+    // # threw them away (462 to 814 draws in 100 loops of the Star Festival, most of them      #
+    // # pieces of far Toads).                                                                  #
+    // ##########################################################################################
+    struct Placed {
+        const J3DShapePacket* packet;  // null: none
+        int where;                     // RVL_VIEW_*
+        Mtx matrices[10];
+    };
+    Placed sPlaced;  // the last one
+    // The packets left out before their material was begun (rvlNativePacketInView), in the order
+    // DrawBufferShapeDrawer::draw hands them over again after it.
+    const J3DShapePacket* sLeftOut[32];
+    u32 sLeftOutCount, sLeftOutNext;
+
+    void forgetPlaced() {
+        sPlaced.packet = nullptr;
+        sLeftOutCount = sLeftOutNext = 0;
+    }
+
+    // The position matrices of a group come from the joints alone, and the bounds of the file's
+    // vertices hold for them: no billboard (modes 1 and 2), positions made on the CPU, override
+    // or state changed by a display list. Until CIA 0.25.55 shapes with several matrices (mode
+    // 3) and files with source positions (models with animations have them, in case the CPU
+    // skins them) were not plain: no character was left out early.
+    bool plainShape(const J3DShapePacket* p, const N3DShape& s, bool billboards = false) {
+        return (s.mode == 0 || s.mode == 3 || billboards) &&
+               !p->mpShape->checkFlag(J3DShpFlag_NoMtx) &&
+               !p->mpModel->checkFlag(J3DMdlFlag_SkinPosCpu) &&
+               !p->mpModel->checkFlag(J3DMdlFlag_SkinNrmCpu) && sOverrideMatrix == nullptr &&
+               sDelta == nullptr;
+    }
+
+    // The matrices of a group's slots in view space, as the Wii makes them at draw time: models
+    // loaded with J3DMdlDataFlag_ConcatView (most of the game's) multiply the packet's base
+    // (view) matrix with the joint's (J3DShapeMtxConcatView::loadMtxConcatView_PNGP), the others
+    // read the matrix buffer. False when a table is missing.
+    bool groupMatrices(J3DShapePacket* p, const N3DGroup& grp, Mtx* out) {
+        J3DModel* model = p->mpModel;
+        J3DModelData* data = model->getModelData();
+        J3DMtxBuffer* buffer = p->mpMtxBuffer;
+        const bool concatView = (data->getFlag() & 0x10) != 0;
+        for (u32 k = 0; k < grp.matrixCount; k++) {
+            const u16 drw = grp.matrices[k] != 0xFFFF ? grp.matrices[k] : grp.matrices[0];
+            if (drw == 0xFFFF) {
+                PSMTXCopy(kIdentity, out[k]);
+            } else if (concatView) {
+                MtxPtr table = data->getDrawMtxFlag(drw) ? model->getWeightAnmMtx(0)
+                               : buffer != nullptr       ? buffer->getUserAnmMtx(0)
+                                                         : nullptr;
+                if (table == nullptr) {
+                    return false;
+                }
+                MtxPtr joint = reinterpret_cast< Mtx* >(table)[data->getDrawMtxIndex(drw)];
+                PSMTXConcat(*p->getBaseMtxPtr(), joint, out[k]);
+            } else {
+                if (buffer == nullptr || buffer->getDrawMtx(drw) == nullptr) {
+                    return false;
+                }
+                PSMTXCopy(*buffer->getDrawMtx(drw), out[k]);
+            }
+        }
+        return true;
+    }
+
+    // The matrix of a billboard's slot (modes 1 and 2), turned to the camera. False when a table
+    // is missing.
+    bool billboardMatrix(J3DShapePacket* p, u32 mode, u16 drw, Mtx out) {
+        J3DModel* model = p->mpModel;
+        J3DModelData* data = model->getModelData();
+        J3DMtxBuffer* buffer = p->mpMtxBuffer;
+        MtxPtr table = data->getDrawMtxFlag(drw) ? model->getWeightAnmMtx(0)
+                       : buffer != nullptr       ? buffer->getUserAnmMtx(0)
+                                                 : nullptr;
+        if (table == nullptr) {
+            return false;
+        }
+        MtxPtr joint = reinterpret_cast< Mtx* >(table)[data->getDrawMtxIndex(drw)];
+        PSMTXConcat(j3dSys.getViewMtx(), joint, out);
+        if (mode == 1) {
+            J3DCalcBBoardMtx(out);
+        } else {
+            J3DCalcYBBoardMtx(out);
+        }
+        return true;
+    }
+
+    // Where a group of a plain shape is with these matrices (RVL_VIEW_*). The bounds come from
+    // its upload: unknown before it. The positions are the file's whatever the upload's key, but
+    // a fur layer's (exact) are its own.
+    int groupView(const NativeModel& n, u32 index, u32 g, const Mtx* matrices) {
+        const u32 group = n.firstGroup[index] + g;
+        const Upload* ways = &n.uploads[group * 2 * kUploadWays];
+        for (u32 w = 0; w < kUploadWays; w++) {
+            const Upload& up = ways[w];
+            if (up.indices == nullptr || up.exact || (up.bounds & kTransientBounds) ||
+                !hostGfxArenaHolds(up.first, up.epoch)) {
+                continue;
+            }
+            const GroupBounds* bounds = boundsOf(up.bounds);
+            if (bounds != nullptr && rvlNativeProjectionScaleY() > 0.0f) {
+                u32 serial;
+                const f32(*clip)[4] = rvlNativeViewToClip(&serial);
+                const u32 slots = (1u << n.groups[group].matrixCount) - 1;
+                return rvlNativeViewTest(clip, serial, matrices[0], bounds->spheres,
+                                         bounds->halves, bounds->slotMask & slots);
+            }
+        }
+        return RVL_VIEW_UNKNOWN;
+    }
+
+    // The packet placed, or null for a shape that is not plain or has not 1 group. A billboard
+    // of 1 matrix gets its matrix but no view test: it can go in a batch.
+    const Placed* place(J3DShapePacket* p, const NativeModel& n) {
+        if (sPlaced.packet == p) {
+            return &sPlaced;
+        }
+        const u32 index = p->mpShape->getIndex();
+        const N3DShape& s = n.shapes[index];
+        const N3DGroup& grp = n.groups[n.firstGroup[index]];
+        const bool billboard = (s.mode == 1 || s.mode == 2) && grp.matrixCount == 1 &&
+                               grp.matrices[0] != 0xFFFF;
+        if (s.groupCount != 1 || grp.matrixCount > 10 || !plainShape(p, s, billboard)) {
+            return nullptr;
+        }
+        sPlaced.packet = nullptr;
+        if (billboard ? !billboardMatrix(p, s.mode, grp.matrices[0], sPlaced.matrices[0])
+                      : !groupMatrices(p, grp, sPlaced.matrices)) {
+            return nullptr;
+        }
+        sPlaced.where = billboard ? RVL_VIEW_UNKNOWN
+                                  : groupView(n, index, 0, sPlaced.matrices);
+        sPlaced.packet = p;
+        return &sPlaced;
+    }
+
+    // "Decorations not drawn while small", below.
+    bool sceneryDrawn(const J3DShapePacket* pPacket, const NativeModel& n);  // Far models
+    bool decorHidden(J3DShapePacket* pPacket, J3DModel* model, J3DModelData* data,
+                     const NativeModel& n);
+    extern u32 sDecorHidden;
+
+    // ##########################################################################################
+    // # Equal packets drawn together (Old 3DS)                                                 #
+    // #                                                                                        #
+    // # Every draw costs the Old 3DS's CPU about 0.3 ms, whatever its size. At the end of the  #
+    // # festival the flowers took 1428 draws in 100 loops, one per flower (CIA 0.25.42 log),   #
+    // # and later the far Toads 1629, 3 for each Toad (0.25.55). A drawer's packets of a shape #
+    // # with 1 to 5 matrices and with the same material values and light go out together: the  #
+    // # group's vertices are uploaded a few times, each copy on its own matrix slots (the      #
+    // # shader picks the slot of each vertex), and one draw shows as many packets as the 10    #
+    // # slots hold. DrawBufferShapeDrawer::draw hands the packets over (rvlNativeBatchPacket)  #
+    // # and draws the rest at the end (rvlNativeBatchFlush). An opaque material keeps several  #
+    // # batches open, one for each set of values: the festival's Toads come in 5 colours that  #
+    // # take turns in the list, and the depth test makes the order of opaque draws not matter. #
+    // #                                                                                        #
+    // # Packets may also differ in the texture matrices of their values: a reflection turns    #
+    // # with its object. The palette's 30 rows then hold, behind the position matrices, 2 rows #
+    // # for each of those units and each copy, and the copies' vertices name theirs (the       #
+    // # shader's vtxmtx). At the Comet Observatory the pods, the gears and the Lumas' eyes     #
+    // # take 14 draws fewer of a picture's 265 that way (PC test, 25 Dec 2026).                #
+    // ##########################################################################################
+    struct Batch {
+        J3DShapePacket* packets[10];
+        u32 count;  // 0: free
+        u32 shape;
+        const ActorLightInfo* light;
+        ValueSource values;
+        bool ambient;
+        bool inView;  // the view test has placed them all
+        u8 ownUnits;  // units (bit u) whose texture matrix is not the same for all
+        const MatValues* own[10];  // each packet's values, for those matrices
+        Mtx matrices[10];
+    };
+    Batch sBatches[8];
+    bool sBatchesOpen;  // false: all 8 are free, without a look at them
+    u32 sNextBatch;  // the one to draw when they are all taken: the oldest, roughly
+    // Set while rvlNativePacket draws a batch, with the copies' upload (batchUpload).
+    const Batch* sBatch;
+    const Upload* sBatchUpload;
+    const J3DShape* sLoneShape;        // the drawer's packet before this one, drawn alone
+    u32 sBatchDraws, sBatchedPackets;  // since the last log
+    struct BatchUpload {
+        u32 sourceFirst, sourceEpoch;  // the one-copy upload it was made from
+        u32 ownUnits;
+        u32 used;  // the last picture (sFrame) that drew it
+        Upload up;
+    };
+    // The copies of a group: as many as the palette's rows hold, in at most 2048 vertices.
+    u32 rowsOwn(u32 ownUnits) {
+        return 2 * ((ownUnits & 1) + (ownUnits >> 1 & 1) + (ownUnits >> 2 & 1));
+    }
+    bool copiesFit(const N3DGroup& grp, u32 ownUnits, u32 copies) {
+        return copies * (grp.matrixCount * 3 + rowsOwn(ownUnits)) <= 30 &&
+               copies * grp.vertexCount <= 2048;
+    }
+    u32 copiesOf(const N3DGroup& grp, u32 ownUnits) {
+        const u32 byRows = 30 / (grp.matrixCount * 3 + rowsOwn(ownUnits));
+        const u32 byVertices = grp.vertexCount != 0 ? 2048 / grp.vertexCount : 0;
+        return byRows < byVertices ? byRows : byVertices;
+    }
+
+    // Room for the copies of 24 shapes in the arena (at most 24 x 2048 vertices).
+    // Past that a new shape takes the place of one not drawn for kBatchUploadIdle pictures (the
+    // coins and bees of another planet kept Honeyhive's flowers out, PC test, 25 Dec 2026). With
+    // none the packets draw one by one: replacing one in use would upload again every frame.
+    const u32 kBatchUploadIdle = 60;
+    BatchUpload sBatchUploads[24];
+
+    bool sameLightInfo(const LightInfo& a, const LightInfo& b) {
+        return memcmp(&a.mColor, &b.mColor, sizeof(a.mColor)) == 0 && a.mPos.x == b.mPos.x &&
+               a.mPos.y == b.mPos.y && a.mPos.z == b.mPos.z &&
+               a.mIsFollowCamera == b.mIsFollowCamera;
+    }
+
+    bool sameLight(const ActorLightInfo* a, const ActorLightInfo* b) {
+        if (a == b) {
+            return true;
+        }
+        return a != nullptr && b != nullptr && sameLightInfo(a->mInfo0, b->mInfo0) &&
+               sameLightInfo(a->mInfo1, b->mInfo1) && a->mAlpha2 == b->mAlpha2 &&
+               memcmp(&a->mColor, &b->mColor, sizeof(a->mColor)) == 0;
+    }
+
+    // The packet can go in a batch: a small plain shape of the begun material, drawn the plain
+    // way (no far model, passes, fur, skinning or texture matrices of its own).
+    bool batchable(J3DShapePacket* p) {
+        if (!OLD3DS_LIGHT_MODE() || sModel == nullptr || !isLive(*sModel) || sCullAll ||
+            sModel->model != p->mpModel->getModelData()) {
+            return false;
+        }
+        const NativeModel& n = *sModel;
+        const u32 index = p->mpShape->getIndex();
+        if (p->mpShape->getMaterial() != sBegunMaterial || p->checkFlag(J3DShpFlag_Hidden) ||
+            p->getTexMtxObj() != nullptr || n.farVertexCount != 0 ||
+            sFur != nullptr || sPassCount != 0 || sAlphaSplit || sSkinning || sCpuPositions ||
+            sHasUserData || sDraw.distort != RVL_DISTORT_NONE || index >= n.shapeCount) {
+            return false;
+        }
+        const N3DShape& s = n.shapes[index];
+        const N3DGroup& grp = n.groups[n.firstGroup[index]];
+        return s.groupCount == 1 && !(s.mask & ATTR_TEXMTX) && grp.matrixCount != 0 &&
+               grp.matrixCount <= 5 && copiesFit(grp, 0, 2);
+    }
+
+    // The units whose texture matrix is all that differs between 2 packets' values: 0 for equal
+    // values, or -1 when more differs. Not with a projected coordinate in the draw: only unit 0
+    // divides for each pixel, and swapProjectedUnit (native_submit.cpp) moves it there.
+    int differentMatrices(const ValueSource& a, const ValueSource& b) {
+        if (sameValues(a, b)) {
+            return 0;
+        }
+        if (a.snapshot == nullptr || b.snapshot == nullptr || a.textures != b.textures ||
+            sTexMtxOverride != nullptr || sDraw.captureMask != 0 ||
+            memcmp(a.snapshot, b.snapshot, offsetof(MatValues, texMtx)) != 0) {
+            return -1;
+        }
+        int units = 0;
+        for (u32 u = 0; u < sDraw.unitCount; u++) {
+            const s8 t = sGenTexMtx[u];
+            if (sDraw.gen[u].stq) {
+                return -1;
+            }
+            if (sDraw.gen[u].generated && t >= 0 && (a.snapshot->texMtxValid >> t & 1) != 0 &&
+                memcmp(a.snapshot->texMtx[t], b.snapshot->texMtx[t], 8 * sizeof(f32)) != 0) {
+                units |= 1 << u;
+            }
+        }
+        return units;
+    }
+
+    // Draws of the begun material can change places: opaque, with the depth test and depth
+    // writes on (GPU_ONE, GPU_ZERO). Not when the depths go first (depthFirst): the holes of the
+    // alpha test then show what was drawn before.
+    bool orderFree() {
+        const HostGfxState& st = sState;
+        return st.blendSrc == 1 && st.blendDst == 0 && st.depthTest && (st.writeMask & 0x10) &&
+               (!sZCompBefore || st.alphaTestFunc == 1);
+    }
+
+    // The group's vertices for as many packets as the slots hold, copy c on the matrix slots of
+    // packet c, with their indices. Kept in the arena like the group's own upload. Null when
+    // there is no room.
+    const Upload* batchUpload(const NativeModel& n, const Upload& source, const N3DGroup& grp,
+                              u32 ownUnits) {
+        for (BatchUpload& e : sBatchUploads) {
+            if (e.sourceFirst == source.first && e.sourceEpoch == source.epoch &&
+                e.ownUnits == ownUnits &&
+                e.up.indices != nullptr && hostGfxArenaUse(e.up.first, e.up.epoch)) {
+                e.used = sFrame;
+                return &e.up;
+            }
+        }
+        BatchUpload* entry = nullptr;
+        for (BatchUpload& e : sBatchUploads) {
+            if (e.up.indices == nullptr || !hostGfxArenaHolds(e.up.first, e.up.epoch)) {
+                entry = &e;
+                break;
+            }
+            if (sFrame - e.used > kBatchUploadIdle &&
+                (entry == nullptr || e.used < entry->used)) {
+                entry = &e;
+            }
+        }
+        if (entry == nullptr) {
+            return nullptr;
+        }
+        entry->up.indices = nullptr;
+        unsigned long stride = 0;
+        const u8* in = hostGfxArenaBytes(source.first, &stride);
+        const u32 copies = copiesOf(grp, ownUnits);
+        const u32 count = grp.vertexCount, total = count * copies;
+        u8* out = nullptr;
+        u16* indices = nullptr;
+        const u32 first = hostGfxArenaAllocKept(total, grp.indexCount * copies,
+                                                stride == HOST_GFX_COMPACT_VERTEX, &out, &indices);
+        if (in == nullptr || first == HOST_GFX_NO_ARENA) {
+            return nullptr;
+        }
+        const u32 base = first % 65536, sourceBase = source.first % 65536;
+        if (total > 65536 - base) {
+            return nullptr;
+        }
+        for (u32 c = 0; c < copies; c++) {
+            memcpy(out + c * count * stride, in, count * stride);
+            for (u32 v = 0; v < count; v++) {
+                u8* vertex = out + (c * count + v) * stride;
+                HostGfxModelVertex& copy = *reinterpret_cast< HostGfxModelVertex* >(vertex);
+                copy.matrix += c * grp.matrixCount * 3;
+                u32 row = copies * grp.matrixCount * 3 + c * rowsOwn(ownUnits);
+                for (u32 u = 0; u < 3; u++) {
+                    if ((ownUnits >> u & 1) != 0) {
+                        copy.texRow[u] = static_cast< u8 >(row);
+                        row += 2;
+                    }
+                }
+            }
+            const u32 copyBase = base + c * count;
+            for (u32 k = 0; k < grp.indexCount; k++) {
+                const u32 index = copyBase + (source.indices[k] - sourceBase);
+                indices[c * grp.indexCount + k] = static_cast< u16 >(index);
+            }
+        }
+        Upload& up = entry->up;
+        up = source;
+        GroupBounds* bounds = nullptr;
+        up.bounds = newBounds(true, first, bounds);
+        if (bounds != nullptr) {
+            computeBounds(out, stride, total, *bounds);
+        }
+        up.epoch = hostGfxArenaEpochOf(first);
+        up.first = first;
+        up.indices = indices;
+        entry->sourceFirst = source.first;
+        entry->sourceEpoch = source.epoch;
+        entry->ownUnits = ownUnits;
+        entry->used = sFrame;
+        return &up;
+    }
+
+    // The rows of the batch's own texture matrices, where batchUpload's vertices look for them.
+    void setOwnMatrices(RvlNativeDraw& d, const Batch& batch, const N3DGroup& grp) {
+        static f32 sRows[30][4];
+        u32 rows = 0;
+        for (u32 c = 0; c < batch.count; c++) {
+            for (u32 u = 0; u < 3; u++) {
+                if ((batch.ownUnits >> u & 1) != 0) {
+                    const f32* m = batch.own[c]->texMtx[sGenTexMtx[u]][0];
+                    memcpy(sRows[rows], m, 2 * sizeof(sRows[0]));
+                    rows += 2;
+                }
+            }
+        }
+        d.ownUnits = batch.ownUnits;
+        d.ownRow = static_cast< u8 >(copiesOf(grp, batch.ownUnits) * grp.matrixCount * 3);
+        d.ownRowCount = static_cast< u8 >(rows);
+        d.ownRows = sRows;
+    }
+
+    // One draw for the batch, or one for each packet without room for the copies.
+    void drawBatch(Batch& batch) {
+        const u32 count = batch.count;
+        if (count == 0) {
+            return;
+        }
+        if (sModel != nullptr) {
+            NativeModel& n = *sModel;
+            Upload* source = nullptr;
+            const N3DGroup& grp = n.groups[n.firstGroup[batch.shape]];
+            const bool copies = count > 1 && uploadGroup(n, batch.shape, 0, source);
+            sBatchUpload = copies ? batchUpload(n, *source, grp, batch.ownUnits) : nullptr;
+            if (count == 1 || sBatchUpload != nullptr) {
+                sBatch = &batch;
+                rvlNativePacket(batch.packets[0], batch.light, batch.ambient);
+                sBatch = nullptr;
+                sBatchUpload = nullptr;
+                sBatchDraws += count > 1;
+                sBatchedPackets += count > 1 ? count : 0;
+            } else {
+                for (u32 i = 0; i < count; i++) {
+                    rvlNativePacket(batch.packets[i], batch.light, batch.ambient);
+                }
+            }
+        }
+        batch.count = 0;
+    }
+
+    void drawBatches() {
+        if (!sBatchesOpen) {
+            return;
+        }
+        for (Batch& batch : sBatches) {
+            if (batch.count != 0) {
+                drawBatch(batch);
+            }
+        }
+        sBatchesOpen = false;
+    }
 }  // namespace
+
+// The end of a drawer: the batches still open are drawn.
+void rvlNativeBatchFlush() {
+    drawBatches();
+    sLoneShape = nullptr;
+    forgetPlaced();
+}
+
+// True when the packet was taken for a batch (drawn by a later call or rvlNativeBatchFlush), or
+// is not to be drawn (rvlNativePacketInView left it out). False: the caller draws the packet.
+bool rvlNativeBatchPacket(J3DShapePacket* pPacket, const ActorLightInfo* pLight, bool ambient) {
+    // Not for a model with a far model: its first packet draws the whole instance
+    // (rvlNativeFarPacket), itself in view or not.
+    if (sLeftOutNext < sLeftOutCount && sLeftOut[sLeftOutNext] == pPacket) {
+        sLeftOutNext++;
+        if (sModel != nullptr && sModel->farVertexCount == 0) {
+            return true;
+        }
+    }
+    if (pPacket == nullptr || pPacket->mpShape == nullptr || pPacket->mpModel == nullptr ||
+        pPacket->getBaseMtxPtr() == nullptr) {
+        return false;
+    }
+    // Most shapes are drawn once in a picture: they stay out of the batches, which would only
+    // cost them time, until a drawer brings a second packet of theirs.
+    const u32 bit = 1u << (pPacket->mpShape->getIndex() & 31);
+    if (sModel != nullptr && (sModel->manyDrawn & bit) == 0) {
+        if (sLoneShape != pPacket->mpShape) {
+            drawBatches();
+            sLoneShape = pPacket->mpShape;
+            return false;
+        }
+        sModel->manyDrawn |= bit;
+    }
+    const bool free = orderFree();
+    const bool can = batchable(pPacket);
+    // A small decoration of the Observatory is not drawn, as in rvlNativeFarPacket.
+    if (can && sModel->decor && sDelta == nullptr &&
+        decorHidden(pPacket, pPacket->mpModel, pPacket->mpModel->getModelData(), *sModel)) {
+        sDecorHidden++;
+        return true;
+    }
+    const Placed* placed = can ? place(pPacket, *sModel) : nullptr;
+    if (placed == nullptr) {
+        if (!free) {
+            drawBatches();
+        }
+        return false;
+    }
+    const u32 index = pPacket->mpShape->getIndex();
+    const u32 slots = sModel->groups[sModel->firstGroup[index]].matrixCount;
+    if (placed->where == RVL_VIEW_OUTSIDE) {
+        rvlNativeCountLeftOut();
+        return true;
+    }
+    const ValueSource values = valueSource(pPacket->mpModel);
+    const N3DGroup& grp = sModel->groups[sModel->firstGroup[index]];
+    Batch* batch = nullptr;
+    int ownUnits = 0;
+    for (Batch& b : sBatches) {
+        if (b.count == 0) {
+            if (batch == nullptr) {
+                batch = &b;
+            }
+        } else if (b.shape == index && b.ambient == ambient && sameLight(b.light, pLight) &&
+                   (ownUnits = differentMatrices(b.values, values)) >= 0 &&
+                   copiesFit(grp, b.ownUnits | ownUnits, b.count + 1)) {
+            batch = &b;
+            break;
+        } else if (!free) {
+            drawBatch(b);
+            batch = &b;
+        }
+    }
+    if (batch == nullptr) {
+        batch = &sBatches[sNextBatch];
+        sNextBatch = (sNextBatch + 1) % 8;
+        drawBatch(*batch);
+    }
+    placed = place(pPacket, *sModel);  // drawBatch may have placed another
+    if (batch->count == 0) {
+        batch->shape = index;
+        batch->light = pLight;
+        batch->ambient = ambient;
+        batch->values = values;
+        batch->inView = true;
+        batch->ownUnits = 0;
+    } else {
+        batch->ownUnits |= static_cast< u8 >(ownUnits);
+    }
+    batch->own[batch->count] = values.snapshot;
+    batch->inView = batch->inView && placed->where != RVL_VIEW_UNKNOWN;
+    memcpy(batch->matrices[batch->count * slots], placed->matrices, slots * sizeof(Mtx));
+    batch->packets[batch->count++] = pPacket;
+    sBatchesOpen = true;
+    sPlaced.packet = nullptr;
+    if (!copiesFit(grp, batch->ownUnits, batch->count + 1)) {
+        drawBatch(*batch);
+    }
+    return true;
+}
 
 // ##############################################################################################
 // # Drawing a packet                                                                           #
@@ -3282,99 +4358,60 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
     if (s.mode > 3) {
         return fallbackShape(SHAPE_BAD_INDEX);
     }
-    if (sCullAll || pPacket->checkFlag(J3DShpFlag_Hidden)) {
+    // A shape with no groups was merged into another (tools/3ds/native/n3d.py merge_shapes).
+    if (sCullAll || pPacket->checkFlag(J3DShpFlag_Hidden) || s.groupCount == 0) {
         return true;
     }
     bool billboard = s.mode == 1 || s.mode == 2;
     if (billboard) {
         gGXProfile.nativeBillboards++;
     }
+    // Left out before anything is prepared for it ("Where a packet is").
+    const Placed* placed = sBatch == nullptr && sFur == nullptr ? place(pPacket, n) : nullptr;
+    sPlaced.packet = nullptr;  // for this draw alone: the next one may have another view
+    if (placed != nullptr && placed->where == RVL_VIEW_OUTSIDE) {
+        rvlNativeCountLeftOut();
+        return true;
+    }
     // A lent material (findMaterialOwner) has no snapshot under this model: its live values.
-    const MatValues* values =
-        shape->getMaterial() == sBegunMaterial ? findSnapshot(snapshotOwner(pPacket->mpModel), shape->getMaterial()->getIndex()) : nullptr;
-    // A lower detail model drawing with the snapshot of the model it follows: the snapshot's texture
-    // numbers are that model's, and index its texture table (see applyValues below).
-    const bool followedSnapshot = values != nullptr && snapshotOwner(pPacket->mpModel) != pPacket->mpModel;
-    // Materials made from the same file entry share one diff flag, and DrawBuffer::initTable gives
-    // them one drawer, begun with the first of them. On the Wii each packet then calls its own
-    // differed display list, with what its own material's animations changed (texture, colours,
-    // matrices). Here: that material's own values. Dino Piranha's two petal rings
-    // (FlowerFirst_Mat_v, FlowerSecond_Mat_v) are such a pair: when flowerhalf.btp made the
-    // first ring's texture the transparent one, the second ring took it too and the head lost all
-    // its petals (AppleBerries, 9 Nov).
-    static MatValues sSiblingValues;
+    const MatValues* values = nullptr;
+    J3DTexture* const drawnTextures = sTextures;
     J3DMaterial* own = shape->getMaterial();
-    if (own != sBegunMaterial && sBegunMaterial != nullptr && pPacket->mpDisplayListObj != nullptr && pPacket->mpModel != nullptr) {
+    if (own == sBegunMaterial) {
+        const ValueSource source = valueSource(pPacket->mpModel);
+        values = &valuesOf(source);
+        sTextures = source.textures;
+    } else if (sBegunMaterial != nullptr && pPacket->mpDisplayListObj != nullptr) {
+        // Materials made from the same file entry share one diff flag, and DrawBuffer::initTable
+        // gives them one drawer, begun with the first of them. On the Wii each packet then calls
+        // its own differed display list, with what its own material's animations changed
+        // (texture, colours, matrices). Here: that material's own values. Dino Piranha's two
+        // petal rings (FlowerFirst_Mat_v, FlowerSecond_Mat_v) are such a pair: when
+        // flowerhalf.btp made the first ring's texture the transparent one, the second ring took
+        // it too and the head lost all its petals (AppleBerries, 9 Nov).
         J3DModelData* data = pPacket->mpModel->getModelData();
         const u16 ownIndex = own->getIndex();
-        if (data != nullptr && ownIndex < data->getMaterialNum() && data->getMaterialNodePointer(ownIndex) == own &&
+        if (data != nullptr && ownIndex < data->getMaterialNum() &&
+            data->getMaterialNodePointer(ownIndex) == own &&
             own->getDiffFlag() == sBegunMaterial->getDiffFlag()) {
             values = findSnapshot(snapshotOwner(pPacket->mpModel), ownIndex);
             if (values == nullptr) {
+                static MatValues sSiblingValues;
                 fillValues(own, sSiblingValues);
                 values = &sSiblingValues;
                 sApplied = nullptr;  // the same record holds another material's values each time
             }
         }
     }
-    // A lower detail model (MR::syncMaterialAnimation) draws on the Wii with the whole display list
-    // of the model it follows, not only its animated values: without a snapshot of that model's
-    // material this frame (it takes one only while an animation changes it), the colours that
-    // instance had last (keepOwnerColors), else its material's, with this model's own texture
-    // numbers and matrices. Its own file's differ (RosettaMiddle's hair and face: A1 0, where
-    // Rosetta's is 255; each Luma's colour; CIA 0.19.10).
-    static MatValues sOwnerValues;
-    const J3DModel* owner = snapshotOwner(pPacket->mpModel);
-    const u16 materialIndex = shape->getMaterial()->getIndex();
-    // The followed model itself, without a fresh snapshot: its own last colours too.
-    if (values == nullptr && (owner != pPacket->mpModel || isOwnerModel(owner)) && shape->getMaterial() == sBegunMaterial &&
-        owner->getModelData() != nullptr && materialIndex < owner->getModelData()->getMaterialNum()) {
-        sOwnerValues = sLive;
-        if (const OwnerColors* kept = findOwnerColors(owner, materialIndex)) {
-            memcpy(sOwnerValues.tev, kept->tev, sizeof(kept->tev));
-            memcpy(sOwnerValues.konst, kept->konst, sizeof(kept->konst));
-            memcpy(sOwnerValues.matColor, kept->matColor, sizeof(kept->matColor));
-            memcpy(sOwnerValues.ambColor, kept->ambColor, sizeof(kept->ambColor));
-            sOwnerValues.tevValid = kept->tevValid;
-            sOwnerValues.konstValid = kept->konstValid;
-            sOwnerValues.colorValid = kept->colorValid;
-        } else {
-            MatValues own;
-            fillValues(owner->getModelData()->getMaterialNodePointer(materialIndex), own);
-            memcpy(sOwnerValues.tev, own.tev, sizeof(own.tev));
-            memcpy(sOwnerValues.konst, own.konst, sizeof(own.konst));
-            memcpy(sOwnerValues.matColor, own.matColor, sizeof(own.matColor));
-            memcpy(sOwnerValues.ambColor, own.ambColor, sizeof(own.ambColor));
-            sOwnerValues.tevValid = own.tevValid;
-            sOwnerValues.konstValid = own.konstValid;
-            sOwnerValues.colorValid = own.colorValid;
-        }
-        values = &sOwnerValues;
-        sApplied = nullptr;  // the same record holds another material's values each time
-    }
     if (values == nullptr) {
-        values = &sLive;
+        values = &liveValues();
     }
-    // ##############################################################################################
-    // # Texture numbers of a followed model's snapshot                                             #
-    // #                                                                                            #
-    // # On the Wii a lower detail model calls the display list of the model it follows, and its   #
-    // # texture loads name that model's images. The two files number their textures differently:  #
-    // # Penguin's body is texture 9 (Penguin_gray) and its white part 7 (Penguin_color), while     #
-    // # PenguinLow has no texture 9 and its 7 is Penguin_gray. Read from the low model's own       #
-    // # table, the far penguins of Loopdeeloop lost their body and showed only the white parts     #
-    // # (owner, CIA 0.21.8). The followed model's table is used while the values are applied.     #
-    // ##############################################################################################
-    J3DTexture* const drawnTextures = sTextures;
-    if (followedSnapshot && values != sApplied && owner->getModelData() != nullptr) {
-        sTextures = owner->getModelData()->getTexture();
-    }
-    if (values != sApplied && !applyValues(*values)) {
-        sTextures = drawnTextures;
-        applyValues(sLive);
+    const bool applied = values == sApplied || applyValues(*values);
+    sTextures = drawnTextures;
+    if (!applied) {
+        sApplied = nullptr;
         return fallback(FB_TEXTURE);
     }
-    sTextures = drawnTextures;
 
     // This direct path does not invoke legacy display lists or load state through GX.
     partLap(mark, PART_PACKET_VALUES);
@@ -3400,7 +4437,6 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
             }
         }
     }
-    J3DMtxBuffer* buffer = pPacket->mpMtxBuffer;
     J3DModel* model = pPacket->mpModel;
     J3DModelData* modelData = model->getModelData();
     if (modelData == nullptr) {
@@ -3423,8 +4459,9 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
             return fallback(FB_USER_DATA);
         }
         for (u32 i = 0; i < texGenCount; i++) {
-            if (sLive.texMtxValid & (1 << i)) {
-                memcpy(userDataTexMtx[i], sLive.texMtx[i], sizeof(Mtx));
+            const MatValues& live = liveValues();
+            if (live.texMtxValid & (1 << i)) {
+                memcpy(userDataTexMtx[i], live.texMtx[i], sizeof(Mtx));
             } else {
                 PSMTXIdentity(userDataTexMtx[i]);
             }
@@ -3456,6 +4493,8 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
     }
     static Mtx sMatrices[10];
     const bool noMatrix = shape->checkFlag(J3DShpFlag_NoMtx);
+    const bool fromJoints = sOverrideMatrix == nullptr && !sSkinning && !noMatrix && !billboard;
+    const bool plain = plainShape(pPacket, s) && sFur == nullptr;
     const N3DGroup* groups = n.groups + n.firstGroup[index];
     bool submitted = false;
     partLap(mark, PART_PACKET_SETUP);
@@ -3468,42 +4507,48 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
             return !submitted ? fallbackShape(SHAPE_MISSING_MATRIX_TABLE) : true;
         }
         d.matrixCount = grp.matrixCount;
+        d.inView = false;
+        const Mtx* matrices = sMatrices;
+        if (sBatch != nullptr) {
+            matrices = sBatch->matrices;
+            d.matrixCount = grp.matrixCount * sBatch->count;
+            d.inView = sBatch->inView;
+        } else if (placed != nullptr) {
+            matrices = placed->matrices;
+            d.inView = placed->where == RVL_VIEW_IN;
+        } else if (fromJoints) {
+            if (!groupMatrices(pPacket, grp, sMatrices)) {
+                return fallback(FB_USER_DATA);
+            }
+            const int where = plain ? groupView(n, index, g, sMatrices) : RVL_VIEW_UNKNOWN;
+            if (where == RVL_VIEW_OUTSIDE) {
+                rvlNativeCountLeftOut();
+                submitted = true;
+                continue;
+            }
+            d.inView = where == RVL_VIEW_IN;
+        }
         for (u32 k = 0; k < d.matrixCount; k++) {
-            u16 drw = grp.matrices[k] != 0xFFFF ? grp.matrices[k] : grp.matrices[0];
+            d.matrices[k] = matrices[k];
+            if (matrices != sMatrices || fromJoints) {
+                continue;
+            }
+            const u16 drw = grp.matrices[k] != 0xFFFF ? grp.matrices[k] : grp.matrices[0];
             if (sOverrideMatrix != nullptr) {
                 d.matrices[k] = sOverrideMatrix;
-            } else if (sSkinning) {
+            } else if (sSkinning || noMatrix) {
                 d.matrices[k] = *pPacket->getBaseMtxPtr();
-                PSMTXCopy(d.matrices[k], sMatrices[k]);
-            } else if (noMatrix) {
-                d.matrices[k] = *pPacket->getBaseMtxPtr();
-                PSMTXCopy(d.matrices[k], sMatrices[k]);
             } else if (drw == 0xFFFF) {
                 d.matrices[k] = kIdentity;
-            } else if (concatView || billboard) {
-                MtxPtr table = modelData->getDrawMtxFlag(drw) ? model->getWeightAnmMtx(0)
-                                                               : buffer != nullptr ? buffer->getUserAnmMtx(0) : nullptr;
-                if (table == nullptr) {
-                    return fallback(FB_USER_DATA);
-                }
-                MtxPtr joint = reinterpret_cast< Mtx* >(table)[modelData->getDrawMtxIndex(drw)];
-                if (billboard) {
-                    PSMTXConcat(j3dSys.getViewMtx(), joint, sMatrices[k]);
-                    if (s.mode == 1) J3DCalcBBoardMtx(sMatrices[k]);
-                    else J3DCalcYBBoardMtx(sMatrices[k]);
-                } else {
-                    PSMTXConcat(*pPacket->getBaseMtxPtr(), joint, sMatrices[k]);
-                }
-                d.matrices[k] = sMatrices[k];
             } else {
-                if (buffer == nullptr || buffer->getDrawMtx(drw) == nullptr) {
+                if (!billboardMatrix(pPacket, s.mode, drw, sMatrices[k])) {
                     return fallback(FB_USER_DATA);
                 }
-                d.matrices[k] = *buffer->getDrawMtx(drw);
-                PSMTXCopy(d.matrices[k], sMatrices[k]);
             }
         }
-        countMirroredMatrices(d, modelData, shape->getMaterial(), index);
+        if (gGXProfileOn) {
+            countMirroredMatrices(d, modelData, shape->getMaterial(), index);
+        }
         if (sDeferredTexMtx) {
             sDeferredMatrixCount = d.matrixCount;
             for (u32 k = 0; k < d.matrixCount; k++) {
@@ -3524,15 +4569,27 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
         if (!submitted) {
             submitted = true;
         }
-        d.first = up->first;
-        d.indices = up->indices;
-        d.indexCount = grp.indexCount;
-        sSubmittedTriangles += grp.indexCount / 3;
-        const GroupBounds* bounds = boundsOf(up->bounds);
+        const Upload* source = sBatchUpload != nullptr ? sBatchUpload : up;
+        d.ownUnits = 0;
+        if (sBatchUpload != nullptr && sBatch->ownUnits != 0) {
+            setOwnMatrices(d, *sBatch, grp);
+        }
+        d.first = source->first;
+        d.indices = source->indices;
+        d.indexCount = grp.indexCount * (sBatchUpload != nullptr ? sBatch->count : 1);
+        sSubmittedTriangles += d.indexCount / 3;
+        const GroupBounds* bounds = boundsOf(source->bounds);
         d.spheres = bounds != nullptr ? bounds->spheres : nullptr;
         d.slotMask = bounds != nullptr ? bounds->slotMask : 0;
+        if (sBatchUpload != nullptr) {
+            d.slotMask &= (1u << d.matrixCount) - 1;  // the copies past the batch are not drawn
+        }
         d.chunks = bounds != nullptr && bounds->chunkCount != 0 ? &sChunks[bounds->chunkFirst] : nullptr;
         d.chunkCount = bounds != nullptr ? bounds->chunkCount : 0;
+        if (sLens.image != nullptr && d.distort == RVL_DISTORT_MEAN) {
+            sLens.fromNormal = sLens.matrix >= 0 ? values->texMtx[sLens.matrix] : nullptr;
+            d.lens = rvlNativeBend(sLens, d, grp.vertexCount) ? sLens.move : 0.0f;
+        }
         u64 submitStart = gGXProfileOn ? hostGetTick() : 0;
         if (!depthFirst(d)) {
             return fallback(FB_SUBMIT);
@@ -3555,7 +4612,12 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
         if (!drawn) {
             return fallback(FB_SUBMIT);
         }
+        u32 passes = 0;
         for (u32 p = 0; p < sPassCount && sFur == nullptr; p++) {
+            if (sPassIdle[p]) {
+                continue;
+            }
+            passes++;
             const u32 channel = d.rasChannel;
             d.state = &sPassStates[p];
             d.rasChannel = sPassChannels[p];
@@ -3569,6 +4631,8 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
         if (gGXProfileOn) {
             sNativeSubmitTicks += hostGetTick() - submitStart;
             sNativeSubmitCalls++;
+            n.submitTicks += hostGetTick() - submitStart;
+            n.submitDraws += 1 + passes;
         }
     }
     if (gGXProfileOn) {
@@ -3580,95 +4644,58 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
 // ##############################################################################################
 // # Early culling                                                                              #
 // #                                                                                            #
-// # rvlNativePacket builds a packet's material and matrices before rvlNativeDrawSubmit finds it #
-// # wholly outside the view; a material whose packets are all outside was even begun first     #
-// # (rvlNativeBegin). DrawBufferShapeDrawer::draw asks this beforehand: false when every group #
-// # of the packet has its spheres wholly outside one screen edge, the same test as the late    #
-// # culling (rvlNativeOutsideView). Anything it cannot place cheaply counts as in view:        #
-// # billboards, skinned or CPU-made positions, groups not uploaded yet, a matrix override.     #
+// # DrawBufferShapeDrawer::draw asks this before it begins a material: false when the packet   #
+// # is not to be drawn ("Where a packet is"). A material none of whose packets is in view is   #
+// # not begun. In the Comet Observatory (0.24.12 log) the render worker threw away 1000-2100   #
+// # draws in 100 loops as wholly outside the view, each with its material, matrices and copy   #
+// # already made on core 0. Anything it cannot place cheaply counts as in view: billboards,    #
+// # skinned or CPU-made positions, groups not uploaded yet, a matrix override.                 #
 // ##############################################################################################
 namespace {
     u32 sEarlyCulled;
-}
+
+    bool leftOut(J3DShapePacket* p) {
+        J3DModelData* data = p->mpModel->getModelData();
+        const NativeModel* n = data != nullptr ? findModel(data) : nullptr;
+        const u32 index = p->mpShape->getIndex();
+        if (n == nullptr || index >= n->shapeCount) {
+            return false;
+        }
+        if (n->scenery != nullptr && sceneryDrawn(p, *n)) {
+            return true;
+        }
+        const N3DShape& s = n->shapes[index];
+        const N3DGroup* groups = n->groups + n->firstGroup[index];
+        if (s.groupCount == 1) {
+            sPlaced.packet = nullptr;
+            const Placed* placed = place(p, *n);
+            return placed != nullptr && placed->where == RVL_VIEW_OUTSIDE;
+        }
+        // No groups: merged into another shape (n3d.py merge_shapes), nothing to draw.
+        bool out = s.groupCount == 0 || plainShape(p, s);
+        for (u32 g = 0; g < s.groupCount && out; g++) {
+            static Mtx sMatrices[10];
+            out = groups[g].matrixCount <= 10 && groupMatrices(p, groups[g], sMatrices) &&
+                  groupView(*n, index, g, sMatrices) == RVL_VIEW_OUTSIDE;
+        }
+        return out;
+    }
+}  // namespace
 
 bool rvlNativePacketInView(J3DShapePacket* pPacket) {
     if (pPacket == nullptr || pPacket->mpShape == nullptr || pPacket->mpModel == nullptr ||
-        pPacket->getBaseMtxPtr() == nullptr || sOverrideMatrix != nullptr || sDelta != nullptr) {
+        pPacket->getBaseMtxPtr() == nullptr || !leftOut(pPacket)) {
         return true;
     }
-    J3DModel* model = pPacket->mpModel;
-    J3DModelData* data = model->getModelData();
-    NativeModel* n = data != nullptr ? findModel(data) : nullptr;
-    const u32 index = pPacket->mpShape->getIndex();
-    if (n == nullptr || index >= n->shapeCount || rvlNativeProjectionScaleY() <= 0.0f) {
-        return true;
-    }
-    const N3DShape& s = n->shapes[index];
-    // Until .n3d version 17 every shape had ATTR_SOURCE_POS, so this test never went past here; it
-    // stayed off until CIA 0.24.13. In the Comet Observatory (0.24.12 log) the render worker threw
-    // away 1000-2100 draws in 100 loops as wholly outside the view, each with its material,
-    // matrices and copy already made on core 0.
-    if (s.mode != 0 || (s.mask & ATTR_SOURCE_POS) || pPacket->mpShape->checkFlag(J3DShpFlag_NoMtx)) {
-        return true;
-    }
-    const bool concatView = (data->getFlag() & 0x10) != 0;
-    J3DMtxBuffer* buffer = pPacket->mpMtxBuffer;
-    if (buffer == nullptr) {
-        return true;
-    }
-    static HostGfxTransform t;
-    rvlNativeViewToClip(t);
-    const u32 epoch = hostGfxArenaEpoch();
-    const N3DGroup* groups = n->groups + n->firstGroup[index];
-    for (u32 g = 0; g < s.groupCount; g++) {
-        const N3DGroup& grp = groups[g];
-        if (grp.matrixCount > 10) {
-            return true;
-        }
-        // Bounds of a persistent upload (the positions are the file's, whatever the key).
-        const Upload* ways = &n->uploads[((n->firstGroup[index] + g) * 2) * kUploadWays];
-        const GroupBounds* bounds = nullptr;
-        for (u32 w = 0; w < kUploadWays && bounds == nullptr; w++) {
-            if (ways[w].indices != nullptr && ways[w].epoch == epoch && !(ways[w].bounds & kTransientBounds)) {
-                bounds = boundsOf(ways[w].bounds);
-            }
-        }
-        if (bounds == nullptr || bounds->slotMask == 0) {
-            return true;
-        }
-        for (u32 k = 0; k < grp.matrixCount; k++) {
-            const u16 drw = grp.matrices[k] != 0xFFFF ? grp.matrices[k] : grp.matrices[0];
-            Mtx m;
-            if (drw == 0xFFFF) {
-                PSMTXCopy(kIdentity, m);
-            } else if (concatView) {
-                MtxPtr table = data->getDrawMtxFlag(drw) ? model->getWeightAnmMtx(0) : buffer->getUserAnmMtx(0);
-                if (table == nullptr) {
-                    return true;
-                }
-                PSMTXConcat(*pPacket->getBaseMtxPtr(), reinterpret_cast< Mtx* >(table)[data->getDrawMtxIndex(drw)], m);
-            } else {
-                if (buffer->getDrawMtx(drw) == nullptr) {
-                    return true;
-                }
-                PSMTXCopy(*buffer->getDrawMtx(drw), m);
-            }
-            for (u32 r = 0; r < 3; r++) {
-                t.palette[k * 3 + r][0] = m[r][0];
-                t.palette[k * 3 + r][1] = m[r][1];
-                t.palette[k * 3 + r][2] = m[r][2];
-                t.palette[k * 3 + r][3] = m[r][3];
-            }
-        }
-        if (!rvlNativeOutsideView(t, bounds->spheres, bounds->slotMask & ((1u << grp.matrixCount) - 1))) {
-            return true;
-        }
+    if (sLeftOutCount < 32) {
+        sLeftOut[sLeftOutCount++] = pPacket;
     }
     return false;
 }
 
 void rvlNativeCountEarlyCulled(u32 packets) {
     sEarlyCulled += packets;
+    forgetPlaced();
 }
 
 bool rvlNativeDrawFurLayer(J3DModel* pLayer, u32 shapeIndex, const RvlNativeFurMaterial& rMaterial, const ActorLightInfo* pActorLight) {
@@ -3695,7 +4722,8 @@ bool rvlNativeDrawFurLayer(J3DModel* pLayer, u32 shapeIndex, const RvlNativeFurM
 // ##############################################################################################
 bool rvlNativeMaterialState(J3DMaterial* pMaterial, J3DShapePacket* pPacket, HostGfxState& rState, f32 (*pTexMtx)[3][4],
                             u32& rRasterColor) {
-    if (pMaterial == nullptr || pPacket == nullptr || !rvlNativeBegin(pMaterial, pPacket, false)) {
+    if (pMaterial == nullptr || pPacket == nullptr || !rvlNativeBegin(pMaterial, pPacket, false) ||
+        !applyValues(liveValues())) {
         return false;
     }
     rState = sState;
@@ -3775,11 +4803,30 @@ bool rvlNativeDrawSimpleModelSlots(J3DModelData* pModelData, const f32 (*pViewMt
 // # packet of the frame (DrawBufferShapeDrawer::draw), lit by the light loaded for that        #
 // # packet, and its other packets then follow that decision. Back to the full model past       #
 // # kNearPixels.                                                                               #
+// #                                                                                            #
+// # Simplified scenery (scenery.py): the planets of the galaxies, by kPlanetLow below, and     #
+// # 11 large models of the Comet Observatory, whose opaque                                     #
+// # materials alone are in the far model. It is drawn alone from FadeRange::away units between #
+// # the camera and the model's box, and the whole model alone under FadeRange::near. Between   #
+// # the two the whole model is drawn with the far one over it, fainter the nearer it is        #
+// # (drawScenery): the swap in one picture was seen on the Terrace's dome (CIA 0.25.71). A     #
+// # dome is over 3800 units from a camera at the Observatory's centre, simplified there and    #
+// # whole at the foot of the first steps down.                                                 #
 // ##############################################################################################
 
 namespace {
     const f32 kFarPixels = 16.0f;
     const f32 kNearPixels = 20.0f;
+    struct FadeRange {
+        f32 near, away;
+    };
+    const FadeRange kDomeRange = {2800.0f, 3700.0f}, kSceneryRange = {1400.0f, 2000.0f};
+    // A planet's Low model takes over 10,000 units from Mario to its centre (LodCtrl).
+    // The camera is less than kPlanetCamera nearer: by then the planet is simplified all over.
+    const f32 kPlanetLow = 10000.0f, kPlanetCamera = 1500.0f, kPlanetNear = 0.7f;
+    const f32 kPlanetLeast = 3000.0f;
+    // Over the whole model, the far one is this much nearer the camera (0.998 hid leaves on it).
+    const f32 kFadeCloser = 0.9998f;
 
     struct FarInstance {
         const J3DModel* model;
@@ -3796,11 +4843,106 @@ namespace {
         return sFarInstances[(reinterpret_cast< u32 >(model) * 2654435761u >> 23) & 511];
     }
 
-    // The far model's vertices in the persistent arena, read from its file once per arena epoch.
+    bool inScenery(const NativeModel& n, const J3DShape* shape) {
+        const J3DMaterial* m = const_cast< J3DShape* >(shape)->getMaterial();
+        return m != nullptr && (n.scenery->materials >> m->getIndex() & 1) != 0;
+    }
+
+    // A material already drawn in this pass's scenery need not be begun (leftOut).
+    bool sceneryDrawn(const J3DShapePacket* pPacket, const NativeModel& n) {
+        const FarInstance& e = farInstance(pPacket->mpModel);
+        return n.farVertexCount != 0 && e.model == pPacket->mpModel && e.pass == sFarPass &&
+               e.far && inScenery(n, pPacket->mpShape);
+    }
+
+    // Which colours the scenery has now: 0 asleep, 1 awake, -1 while it wakes.
+    s32 sceneryEnd(const Scenery& scenery, J3DModelData* pData) {
+        const SceneryRegister* registers =
+            reinterpret_cast< const SceneryRegister* >(&scenery + 1);
+        bool is[2] = {true, true};
+        for (u32 i = 0; i < scenery.registerCount && (is[0] || is[1]); i++) {
+            const SceneryRegister& r = registers[i];
+            J3DTevBlock* tev = pData->getMaterialNodePointer(r.material)->getTevBlock();
+            s16 now[3];
+            if (r.reg < 4) {
+                const J3DGXColorS10* c = tev->getTevColor(r.reg);
+                now[0] = c->r, now[1] = c->g, now[2] = c->b;
+            } else {
+                const J3DGXColor* c = tev->getTevKColor(r.reg - 4);
+                now[0] = c->r, now[1] = c->g, now[2] = c->b;
+            }
+            for (u32 end = 0; end < 2; end++) {
+                is[end] = is[end] && memcmp(now, r.ends[end], sizeof(now)) == 0;
+            }
+        }
+        return is[1] ? 1 : is[0] ? 0 : -1;
+    }
+
+    // How much of the far model is seen, 0 to 1, by the camera's distance from the scenery's
+    // box. 0 while its colours are not those of an end. matrix, from the model to the view,
+    // turns, moves and scales alike in every direction.
+    f32 sceneryShare(NativeModel& n, J3DModelData* pData, const Mtx& matrix) {
+        Scenery& scenery = *n.scenery;
+        const f32 scale2 = matrix[0][0] * matrix[0][0] + matrix[1][0] * matrix[1][0] +
+                           matrix[2][0] * matrix[2][0];
+        if (!(scale2 > 0.0f)) {
+            return 0.0f;
+        }
+        f32 away = 0.0f;
+        for (u32 k = 0; k < 3; k++) {
+            f32 camera = 0.0f;
+            for (u32 row = 0; row < 3; row++) {
+                camera -= matrix[row][k] * matrix[row][3];
+            }
+            camera /= scale2;
+            const f32 past = camera < scenery.low[k]    ? scenery.low[k] - camera
+                             : camera > scenery.high[k] ? camera - scenery.high[k]
+                                                        : 0.0f;
+            away += past * past;
+        }
+        away *= scale2;
+        FadeRange range = kSceneryRange;
+        if (n.isPlanet) {
+            const f32 size = n.farSphere[0][3] * std::sqrt(scale2);
+            range.away = kPlanetLow - kPlanetCamera - size;
+            if (range.away < kPlanetLeast) {
+                return 0.0f;  // so large that it fills the screen from where it would change
+            }
+            range.near = range.away * kPlanetNear;
+        } else if (strstr(n.path, "domeentrance") != nullptr) {
+            range = kDomeRange;
+        }
+        if (!(away > range.near * range.near)) {
+            return 0.0f;
+        }
+        const s32 end = sceneryEnd(scenery, pData);
+        if (end >= 0 && end != scenery.end) {
+            scenery.end = end;
+            n.farUpload.indices = nullptr;  // the other colours
+        }
+        const f32 share = (std::sqrt(away) - range.near) / (range.away - range.near);
+        return end < 0 ? 0.0f : share < 1.0f ? share : 1.0f;
+    }
+
+    // Is the scenery's box off screen? Its materials are then done for this pass, undrawn: a
+    // corner of theirs in view by their own spheres had the whole of it sent.
+    bool sceneryOffScreen(const NativeModel& n, const Mtx& matrix) {
+        f32 half[3];
+        for (u32 k = 0; k < 3; k++) {
+            half[k] = (n.scenery->high[k] - n.scenery->low[k]) * 0.5f;
+        }
+        u8 halves[1][4];
+        rvlNativeBoxHalves(half, n.farSphere[0][3], halves[0]);
+        u32 serial;
+        const f32(*clip)[4] = rvlNativeViewToClip(&serial);
+        return rvlNativeViewTest(clip, serial, matrix, n.farSphere, halves, 1) ==
+               RVL_VIEW_OUTSIDE;
+    }
+
+    // The far model's vertices in the persistent arena, read from its file when not there.
     bool uploadFar(NativeModel& n) {
         Upload& up = n.farUpload;
-        const u32 epoch = hostGfxArenaEpoch();
-        if (up.indices != nullptr && up.epoch == epoch) {
+        if (up.indices != nullptr && hostGfxArenaUse(up.first, up.epoch)) {
             return true;
         }
         up.indices = nullptr;
@@ -3814,17 +4956,25 @@ namespace {
         }
         const u32 vertexBytes = n.farVertexCount * sizeof(FarVertex);
         u8* data = static_cast< u8* >(malloc(vertexBytes + n.farIndexCount * 2));
-        bool ok = data != nullptr && readAt(file, data, vertexBytes + n.farIndexCount * 2, sizeof(FarHeader));
+        bool ok = data != nullptr && readAt(file, data, vertexBytes + n.farIndexCount * 2,
+                                            farHeaderSize(n.scenery));
         hostFileClose(file);
         // No unit takes an input (0, 0, 1 in each): compact vertices (gfx.c).
         u8* out = nullptr;
-        const u32 first = ok ? hostGfxArenaAllocCompact(n.farVertexCount, &out) : HOST_GFX_NO_ARENA;
-        u16* indices = first != HOST_GFX_NO_ARENA ? hostGfxIndexAlloc(n.farIndexCount) : nullptr;
+        u16* indices = nullptr;
+        const u32 first = ok ? hostGfxArenaAllocKept(n.farVertexCount, n.farIndexCount, 1, &out,
+                                                     &indices)
+                             : HOST_GFX_NO_ARENA;
         const u32 base = first % 65536;
-        ok = indices != nullptr && n.farVertexCount <= 65536 - base;
+        ok = first != HOST_GFX_NO_ARENA && n.farVertexCount <= 65536 - base;
         for (u32 i = 0; ok && i < n.farVertexCount; i++) {
             FarVertex v;
             memcpy(&v, data + i * sizeof(FarVertex), sizeof(v));
+            if (n.scenery != nullptr && n.scenery->end == 0) {
+                v.rgba[0] = v.pad;
+                v.rgba[1] = v.pad2[0];
+                v.rgba[2] = v.pad2[1];
+            }
             HostGfxModelVertex o;
             memset(&o, 0, sizeof(o));
             o.x = v.pos[0] * n.farPosScale;
@@ -3851,13 +5001,75 @@ namespace {
             n.farVertexCount = 0;  // no far model for it any more
             return false;
         }
-        up.epoch = epoch;
+        up.epoch = hostGfxArenaEpochOf(first);
         up.first = first;
         up.indices = indices;
         sFarUploads++;
         return true;
     }
+
+    bool submitFar(const NativeModel& n, const HostGfxState& state, const Mtx& matrix,
+                   const ActorLightInfo* light) {
+        RvlNativeDraw d = RvlNativeDraw();
+        d.state = &state;
+        d.unitCount = 0;
+        d.rasChannel = 0;
+        d.colorCtrl[0] = n.farColorCtrl;
+        d.alphaCtrl[0] = 0;  // unlit, from the register: opaque
+        d.matColor[0] = 0xFFFFFFFFu;
+        d.ambColor[0] = n.farAmbColor;
+        d.matrices[0] = matrix;
+        d.matrixCount = 1;
+        d.normals = true;
+        d.actorLight = light;
+        d.first = n.farUpload.first;
+        d.indices = n.farUpload.indices;
+        d.indexCount = n.farIndexCount;
+        d.spheres = n.farSphere;
+        d.slotMask = 1;
+        return rvlNativeDrawSubmit(d);
+    }
+
+    // The scenery to draw over its whole model, once that is drawn. A DrawBuffer has 1 model, of
+    // which more than these instances never fade at the same time: the rest would only not fade.
+    struct Fade {
+        NativeModel* model;
+        f32 share;
+        Mtx matrix;
+        const ActorLightInfo* light;
+    };
+    Fade sFades[4];
+    u32 sFadeCount;
+
+    void drawFade(const Fade& fade) {
+        NativeModel* n = fade.model;
+        if (!uploadFar(*n)) {
+            return;
+        }
+        HostGfxState st = n->farState;
+        const u32 alpha = static_cast< u32 >(fade.share * 255.0f);
+        HostGfxStage& stage = st.stages[0];
+        stage.alphaSrc[0] = stage.alphaSrc[1] = stage.alphaSrc[2] = 0x0E;  // GPU_CONSTANT
+        stage.alphaFunc = 0;                                               // GPU_REPLACE
+        stage.constant = alpha << 24;
+        st.blendEquation = 0;  // GPU_BLEND_ADD
+        st.blendSrc = 6;       // GPU_SRC_ALPHA
+        st.blendDst = 7;       // GPU_ONE_MINUS_SRC_ALPHA
+        st.writeMask = 7;      // red, green and blue: no alpha, no depth
+        if (submitFar(*n, st, fade.matrix, fade.light)) {
+            sFarDrawn++;
+        }
+    }
 }  // namespace
+
+// DrawBuffer::drawOpa, a model's opaque materials (tools/3ds/configure.py wraps it).
+extern "C" void __real__ZNK10DrawBuffer7drawOpaEv(const void* self);
+extern "C" void __wrap__ZNK10DrawBuffer7drawOpaEv(const void* self) {
+    __real__ZNK10DrawBuffer7drawOpaEv(self);
+    for (; sFadeCount != 0; sFadeCount--) {
+        drawFade(sFades[sFadeCount - 1]);
+    }
+}
 
 void rvlNativeFarPrepare(J3DModel* pModel) {
     sFarPass++;
@@ -3870,7 +5082,8 @@ void rvlNativeFarPrepare(J3DModel* pModel) {
     J3DMaterial* material = data->getMaterialNodePointer(n->farMaterial);
     J3DShape* shape = material != nullptr ? material->getShape() : nullptr;
     J3DShapePacket* packet = shape != nullptr ? pModel->getShapePacket(shape->getIndex()) : nullptr;
-    if (packet == nullptr || !rvlNativeBegin(material, packet, false)) {
+    if (packet == nullptr || !rvlNativeBegin(material, packet, false) ||
+        !applyValues(liveValues())) {
         n->farPrepared = 2;
         return;
     }
@@ -3958,6 +5171,9 @@ bool rvlNativeFarPacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLig
     if (n == nullptr || n->farVertexCount == 0 || n->farPrepared != 1) {
         return false;
     }
+    if (n->scenery != nullptr && !inScenery(*n, pPacket->mpShape)) {
+        return false;
+    }
     FarInstance& e = farInstance(model);
     if (e.model == model && e.pass == sFarPass) {
         sFarPackets += e.far ? 1 : 0;
@@ -3975,6 +5191,9 @@ bool rvlNativeFarPacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLig
     // A hidden part would show in the far model.
     for (u16 i = 0; i < data->getShapeNum(); i++) {
         J3DShapePacket* part = model->getShapePacket(i);
+        if (n->scenery != nullptr && !inScenery(*n, data->getShapeNodePointer(i))) {
+            continue;
+        }
         if (part == nullptr || part->checkFlag(J3DShpFlag_Hidden) || (data->getShapeNodePointer(i)->mFlags & 1) != 0) {
             return false;
         }
@@ -3993,36 +5212,41 @@ bool rvlNativeFarPacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLig
         }
         PSMTXCopy(*buffer->getDrawMtx(n->farDrw), sFarMatrix);
     }
-    const f32* c = n->farSphere[0];
-    const f32 depth = -(sFarMatrix[2][0] * c[0] + sFarMatrix[2][1] * c[1] + sFarMatrix[2][2] * c[2] + sFarMatrix[2][3]);
-    const f32 scale = std::sqrt(sFarMatrix[0][0] * sFarMatrix[0][0] + sFarMatrix[1][0] * sFarMatrix[1][0] +
-                                sFarMatrix[2][0] * sFarMatrix[2][0]);
-    if (!(depth > 0.0f)) {
+    bool isFar = false;
+    if (n->scenery != nullptr) {
+        const f32 share = sceneryShare(*n, data, sFarMatrix);
+        isFar = share >= 1.0f;
+        if (share > 0.0f && !isFar && sFadeCount < 4) {
+            Fade& fade = sFades[sFadeCount++];
+            fade.model = n;
+            fade.share = share;
+            for (u32 i = 0; i < 12; i++) {
+                fade.matrix[i / 4][i % 4] = sFarMatrix[i / 4][i % 4] * kFadeCloser;
+            }
+            fade.light = pActorLight;
+        }
+    } else {
+        const f32* c = n->farSphere[0];
+        const f32 depth = -(sFarMatrix[2][0] * c[0] + sFarMatrix[2][1] * c[1] +
+                            sFarMatrix[2][2] * c[2] + sFarMatrix[2][3]);
+        const f32 scale = std::sqrt(sFarMatrix[0][0] * sFarMatrix[0][0] +
+                                    sFarMatrix[1][0] * sFarMatrix[1][0] +
+                                    sFarMatrix[2][0] * sFarMatrix[2][0]);
+        if (!(depth > 0.0f)) {
+            return false;
+        }
+        // Pixels of the top screen's 240 lines.
+        const f32 pixels = c[3] * scale * projection * 120.0f / depth;
+        isFar = pixels < (wasFar ? kNearPixels : kFarPixels);
+    }
+    if (isFar && n->scenery != nullptr && sceneryOffScreen(*n, sFarMatrix)) {
+        e.far = true;
+        return true;
+    }
+    if (!isFar || !uploadFar(*n)) {
         return false;
     }
-    // Pixels of the top screen's 240 lines.
-    const f32 pixels = c[3] * scale * projection * 120.0f / depth;
-    if (!(pixels < (wasFar ? kNearPixels : kFarPixels)) || !uploadFar(*n)) {
-        return false;
-    }
-    RvlNativeDraw d = RvlNativeDraw();
-    d.state = &n->farState;
-    d.unitCount = 0;
-    d.rasChannel = 0;
-    d.colorCtrl[0] = n->farColorCtrl;
-    d.alphaCtrl[0] = 0;  // unlit, from the register: opaque
-    d.matColor[0] = 0xFFFFFFFFu;
-    d.ambColor[0] = n->farAmbColor;
-    d.matrices[0] = sFarMatrix;
-    d.matrixCount = 1;
-    d.normals = true;
-    d.actorLight = pActorLight;
-    d.first = n->farUpload.first;
-    d.indices = n->farUpload.indices;
-    d.indexCount = n->farIndexCount;
-    d.spheres = n->farSphere;
-    d.slotMask = 1;
-    e.far = rvlNativeDrawSubmit(d);
+    e.far = submitFar(*n, n->farState, sFarMatrix, pActorLight);
     if (e.far) {
         sFarDrawn++;
         sFarPackets++;
@@ -4064,6 +5288,9 @@ void rvlNativeLogFrame() {
             "current key, %lu draws on another key's vertices\n",
             sPersistentUploads, sTransientUploads, sUploadedVertices, static_cast< u32 >(sUploadTicks / ms), sSecondKeyUploads,
             sReplacedKeyUploads, sCompatibleUploads);
+    hostLog("native upload bounds: %lu entries in use of %lu, %lu uploads found no room\n",
+            sPersistentBoundCount, sPersistentBoundCapacity, sUnbounded);
+    sUnbounded = 0;
     sPersistentUploads = sTransientUploads = sUploadedVertices = 0;
     sSecondKeyUploads = sReplacedKeyUploads = sCompatibleUploads = 0;
     sUploadTicks = 0;
@@ -4097,6 +5324,10 @@ void rvlNativeLogFrame() {
     sDecorHidden = 0;
     hostLog("native early culling: %lu packets of materials wholly outside the view, not begun\n", sEarlyCulled);
     sEarlyCulled = 0;
+    hostLog("native batches: %lu draws for %lu packets of equal parts\n",
+            static_cast< unsigned long >(sBatchDraws),
+            static_cast< unsigned long >(sBatchedPackets));
+    sBatchDraws = sBatchedPackets = 0;
     hostLog("native snapshots: %lu found no room (of %lu places)\n", sSnapshotMisses, kSnapshots);
     sSnapshotMisses = 0;
     // Draws whose position matrix is mirrored (countMirroredMatrices).

@@ -1,3 +1,6 @@
+#ifdef __OLD3DS__
+#include "host.h"
+#endif
 #include "Game/NPC/Tico.hpp"
 #include "Game/Demo/AstroDemoFunction.hpp"
 #include "Game/Demo/DemoFunction.hpp"
@@ -52,6 +55,9 @@ const f32 Tico::sFloatSeMinVolume = 0.2f;
 
 Tico::Tico(const char* pName)
     : NPCActor(pName), _15C(), _160(0.0f, 0.0f, 0.0f), _16C(), mDemoGetPower(), _174(), _178(), _17C(255, 255, 255, 255), _180(), mDemoStarter(this) {
+#ifdef __OLD3DS__
+    mIsFloatSoundTurn = false;
+#endif
 }
 
 void Tico::makeArchiveList(NameObjArchiveListCollector* pCollector, const JMapInfoIter& rIter) {
@@ -231,11 +237,26 @@ void Tico::control() {
     if (isNerve(_180)) {
         NPCActor::control();
     } else {
+#ifdef __OLD3DS__
+        // The 2 sounds it always makes, 1 loop each: a sound lives for the 2 loops.
+        if (hostLowMemory()) {
+            mIsFloatSoundTurn = !mIsFloatSoundTurn;
+            if (mIsFloatSoundTurn) {
+                TVec3f step = mPosition - _160;
+                MR::startLevelSound(this, "SE_SM_LV_TICO_FLOAT", (100.0f * MR::getLinerValueFromMinMax(step.length(), 1.0f, 11.0f, 0.2f, 1.0f)),
+                                    -1, 2);
+            } else if (!MR::isTimeKeepDemoActive()) {
+                MR::startLevelSound(this, "SE_SM_LV_TICO_WAIT", -1, -1, 2);
+            }
+        } else
+#endif
+        {
         if (!MR::isTimeKeepDemoActive()) {
             MR::startLevelSound(this, "SE_SM_LV_TICO_WAIT");
         }
         TVec3f len = mPosition - _160;
         MR::startLevelSound(this, "SE_SM_LV_TICO_FLOAT", (100.0f * MR::getLinerValueFromMinMax(len.length(), 1.0f, 11.0f, 0.2f, 1.0f)));
+        }
         _160.set(mPosition);
         _16C = MR::calcFloatOffset(this, _16C, 150.0f);
         NPCActor::control();

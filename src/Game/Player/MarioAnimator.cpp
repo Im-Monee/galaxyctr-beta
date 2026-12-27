@@ -21,6 +21,22 @@
 #include <JSystem/JMath/JMATrigonometric.hpp>
 #include <cstring>
 
+// Old 3DS: Mario's joints alone, without the skin matrices that only his picture needs
+// (MarioAnimator::calc).
+#ifdef __OLD3DS__
+#include "Game/Util/MutexHolder.hpp"
+#include "host.h"
+
+extern bool gRvl3DSSkipJointCalc;  // LiveActor.cpp
+bool gMarioSkinPending3DS;         // MarioActor::calcViewAndEntry calculates the skin
+
+static void calcJoints3DS(MarioActor* pActor) {
+    OSLockMutex(&MR::MutexHolder< 0 >::sMutex);
+    MR::getJ3DModel(pActor)->calcAnmMtx();
+    OSUnlockMutex(&MR::MutexHolder< 0 >::sMutex);
+}
+#endif
+
 MarioAnimator::MarioAnimator(MarioActor* pActor) : MarioModule(pActor) {
     init();
 }
@@ -851,11 +867,28 @@ void MarioAnimator::calc() {
         mXanimePlayer->calcAnm(0);
     }
 
-    mXanimePlayer->mCore->_6 = 1;
-    MR::calcJ3DModel(mActor);
+    // Old 3DS: the first pass only mixes the animations, the skin it made was made again by the
+    // second one. In a loop that is not drawn the second pass does not make it either.
+#ifdef __OLD3DS__
+    if (hostLowMemory()) {
+        mXanimePlayer->mCore->_6 = 1;
+        calcJoints3DS(mActor);
+        mXanimePlayer->mCore->_6 = 2;
+        gMarioSkinPending3DS = gRvl3DSSkipJointCalc;
+        if (gMarioSkinPending3DS) {
+            calcJoints3DS(mActor);
+        } else {
+            MR::calcJ3DModel(mActor);
+        }
+    } else
+#endif
+    {
+        mXanimePlayer->mCore->_6 = 1;
+        MR::calcJ3DModel(mActor);
 
-    mXanimePlayer->mCore->_6 = 2;
-    MR::calcJ3DModel(mActor);
+        mXanimePlayer->mCore->_6 = 2;
+        MR::calcJ3DModel(mActor);
+    }
     mXanimePlayer->clearAnm(0);
 
     if (_6C) {

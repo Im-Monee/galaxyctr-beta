@@ -48,7 +48,7 @@ void hostBcsarPath(char* pPath, unsigned long size) {
 static void loadExtras(void) {
     char path[160];
     snprintf(path, sizeof(path), "%s/NW4C/Galaxy.jaudio", hostFilesRoot());
-    FILE* file = fopen(path, "rb");
+    FILE* file = hostFileOpenUnbuffered(path);
     if (file == NULL) {
         hostLog("bcsar: %s missing, instruments without their JAudio extras\n", path);
         return;
@@ -69,7 +69,7 @@ static void loadExtras(void) {
 static void loadIndex(void) {
     char path[160];
     hostBcsarPath(path, sizeof(path));
-    FILE* file = fopen(path, "rb");
+    FILE* file = hostFileOpenUnbuffered(path);
     if (file == NULL) {
         hostLog("bcsar: %s missing, no NW4C audio\n", path);
         return;
@@ -96,7 +96,10 @@ static void loadIndex(void) {
     unsigned char* strg = info != NULL && strgSize > 8 ? readBlock(file, strgOff, strgSize) : NULL;
     if (info == NULL || strg == NULL ||
         !nw4cArchiveBuild(&sArchive, info + 8, (uint32_t)(infoSize - 8), strg + 8, (uint32_t)(strgSize - 8), (uint32_t)(fileOff + 8))) {
-        hostLog("bcsar: %s unreadable\n", path);
+        // What was asked and what was left: an Old 3DS failed here with the file whole (0.25.1).
+        hostLog("bcsar: %s unreadable (index %lu KB, names %lu KB, read %d %d, %lu KB free)\n",
+                path, infoSize / 1024, strgSize / 1024, info != NULL, strg != NULL,
+                hostGetFreeMemory() / 1024);
         free(info);
         free(strg);
         fclose(file);

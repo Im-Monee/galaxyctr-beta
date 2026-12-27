@@ -207,6 +207,7 @@ int hostMovieBegin(unsigned width, unsigned height, unsigned paddedWidth, unsign
 static void storePicture(void) {
     GSPGPU_InvalidateDataCache(sOutput, sPaddedWidth * sPaddedHeight * 2);
     const int next = sCurrent < 0 ? 0 : sCurrent ^ 1;
+    hostGfxWaitForGpu();  // the last frame but one read it
     C3D_Tex* tex = sTextures[next];
     u16* dst = (u16*)tex->data;
     const u32 tilesPerRow = sPaddedWidth / 8;

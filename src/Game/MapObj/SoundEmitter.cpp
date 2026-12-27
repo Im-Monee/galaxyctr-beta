@@ -12,6 +12,10 @@
 #include "Game/Util/SoundUtil.hpp"
 #include <JSystem/JAudio2/JAISound.hpp>
 
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+#endif
+
 namespace {
     const u32 sSeTable[33] = {0x60000, 0x6000e, 0x6000f, 0x60010, 0x60011, 0x60014, 0x501a6, 0x501a7, 0x60015, 0x60016, 0x60017,
                               0x60018, 0x60019, 0x5021b, 0x60020, 0x60021, 0x60022, 0x50272, 0x50273, 0x6002a, 0xa00a8, 0xa00a9,
@@ -63,7 +67,12 @@ void SoundEmitter::exePlaySound() {
     RailRider* rider = mRailRider;
     s32 v3 = -1;
 
+#ifdef __OLD3DS__
+    // Old 3DS: the nearest point of the rail 1 step in 4. The sound goes on at every step.
+    if (rider != nullptr && (getNerveStep() % 4 == 0 || !hostLowMemory())) {
+#else
     if (rider != nullptr) {
+#endif
         switch (_8C) {
         case 0xd:
         case 0x11:

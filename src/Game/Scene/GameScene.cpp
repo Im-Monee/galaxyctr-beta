@@ -46,6 +46,11 @@
 #endif
 #include <JSystem/J3DGraphBase/J3DSys.hpp>
 
+// Old 3DS: the prologue's pages cover the screen (ProloguePictureBook.cpp).
+#ifdef __OLD3DS__
+extern bool gRvl3DSPictureBookOpen;
+#endif
+
 // 3DS: delivers pending interrupts inside a wait loop (below).
 #ifdef __3DS__
 extern "C" void rvlPollInterrupts(void);
@@ -75,6 +80,10 @@ namespace NrvGameScene {
 
 GameScene::GameScene()
     : Scene("GameScene"), _14(0), mScenarioCamera(nullptr), mPauseCtrl(nullptr), mPauseSeq(nullptr), mStageClearSeq(nullptr), mDraw3D(true), _29(1) {
+#ifdef __OLD3DS__
+    // A scene left with the pages open (back to the title) must not hide the next one's 3D.
+    gRvl3DSPictureBookOpen = false;
+#endif
 }
 
 GameScene::~GameScene() {
@@ -207,12 +216,23 @@ void GameScene::draw() const {
 #ifdef __3DS__
 extern bool gRvl3DSSkipJointCalc;
 #endif
+#ifdef __OLD3DS__
+extern bool gRvl3DSSkipLayoutMtx;  // LayoutManager.cpp
+#endif
 
 void GameScene::calcAnim() {
 #ifdef __3DS__
     // With the 96 MB of an Old 3DS, or a New one drawing one loop in three because it is behind:
     // no joints or materials in the loops that are not drawn (LiveActor::calcAnmMtx).
-    gRvl3DSSkipJointCalc = (hostLowMemory() || hostGfxFallingBehind()) && !hostGfxNextFrameDrawn();
+    gRvl3DSSkipJointCalc =
+        (OLD3DS_LIGHT_MODE() || hostGfxFallingBehind()) && !hostGfxNextFrameDrawn();
+#ifdef __OLD3DS__
+    gRvl3DSSkipLayoutMtx = hostLowMemory() && !hostGfxNextFrameDrawn();
+    // Nor behind the prologue's pages, whose loops draw no 3D (draw3D).
+    if (hostLowMemory() && gRvl3DSPictureBookOpen) {
+        gRvl3DSSkipJointCalc = true;
+    }
+#endif
 #endif
     if (isPlayMovie()) {
         SceneFunction::executeCalcAnimListOnPlayingMovie();
@@ -222,6 +242,9 @@ void GameScene::calcAnim() {
     // 3DS: the next loop decides again.
 #ifdef __3DS__
     gRvl3DSSkipJointCalc = false;
+#endif
+#ifdef __OLD3DS__
+    gRvl3DSSkipLayoutMtx = false;
 #endif
 
     if (!isNerve(GET_NERVE(GameScene, GameSceneTimeUp))) {
@@ -416,6 +439,13 @@ void GameScene::draw3D() const {
         return;
     }
 
+#ifdef __OLD3DS__
+    // Old 3DS: nothing of the 3D scene shows behind the prologue's pages.
+    if (hostLowMemory() && gRvl3DSPictureBookOpen) {
+        return;
+    }
+#endif
+
     CategoryList::execute(MR::DrawType_AstroDomeSkyClear);
     MR::loadViewMtx();
     MR::loadProjectionMtx();
@@ -440,7 +470,12 @@ void GameScene::draw3D() const {
 #ifndef __3DS__
     GXSetAlphaUpdate(GX_TRUE);
 #endif
-    CategoryList::execute(MR::DrawType_ShadowVolume);
+#ifdef __OLD3DS__
+    // Old 3DS: objects' shadows are not drawn, for speed. Their projections are still computed,
+    // some enemies aim with them. Mario's own shadow is drawn later, as an alpha shadow.
+    if (!hostLowMemory())
+#endif
+        CategoryList::execute(MR::DrawType_ShadowVolume);
     // Wii only: GX state, display lists and material setup; the 3DS draws this through Citro3D
     // (DETAILS.md, section 5).
 #ifndef __3DS__
@@ -466,8 +501,17 @@ void GameScene::draw3D() const {
     SceneFunction::executeDrawBufferListNormalXlu();
     SceneFunction::executeDrawListXlu();
     CategoryList::drawXlu(MR::DrawBufferType_UNK_0x18);
+#ifdef __OLD3DS__
+    // Old 3DS: no object shadows on water and no 3D particles, for speed. Particles still run,
+    // so the effects that the game logic waits on end as on the Wii.
+    if (!hostLowMemory()) {
+        CategoryList::execute(MR::DrawType_ShadowSurface);
+        CategoryList::execute(MR::DrawType_EffectDraw3D);
+    }
+#else
     CategoryList::execute(MR::DrawType_ShadowSurface);
     CategoryList::execute(MR::DrawType_EffectDraw3D);
+#endif
     CategoryList::execute(MR::DrawType_EffectDrawForBloomEffect);
     CategoryList::execute(MR::DrawType_CenterScreenBlur);
     CategoryList::execute(MR::DrawType_CaptureScreenIndirect);

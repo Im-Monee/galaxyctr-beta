@@ -184,9 +184,19 @@ void J3DJoint::recursiveCalc() {
     Vec parentScale;
     J3DJointCallBack callback;
     J3DMtxCalc* previousCalc = NULL;
+#ifdef __3DS__
+    // Only a younger joint and a callback see the place put back: a caller puts back its own.
+    const bool isPutBack = mYounger != NULL || mCallBack != NULL;
+    if (isPutBack) {
+        PSMTXCopy(J3DSys::mCurrentMtx, currentMtx);
+        currentScale = J3DSys::mCurrentS;
+        parentScale = J3DSys::mParentS;
+    }
+#else
     PSMTXCopy(J3DSys::mCurrentMtx, currentMtx);
     currentScale = J3DSys::mCurrentS;
     parentScale = J3DSys::mParentS;
+#endif
     J3DMtxCalc* calc = mMtxCalc;
     if (calc != NULL) {
         previousCalc = mCurrentMtxCalc;
@@ -204,9 +214,14 @@ void J3DJoint::recursiveCalc() {
     if (mChild != NULL) {
         mChild->recursiveCalc();
     }
-    PSMTXCopy(currentMtx, J3DSys::mCurrentMtx);
-    J3DSys::mCurrentS = currentScale;
-    J3DSys::mParentS = parentScale;
+#ifdef __3DS__
+    if (isPutBack)
+#endif
+    {
+        PSMTXCopy(currentMtx, J3DSys::mCurrentMtx);
+        J3DSys::mCurrentS = currentScale;
+        J3DSys::mParentS = parentScale;
+    }
     if (previousCalc != NULL) {
         mCurrentMtxCalc = previousCalc;
     }

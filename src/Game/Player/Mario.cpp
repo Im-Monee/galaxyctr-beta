@@ -1729,17 +1729,26 @@ void Mario::update() {
 
     _A8C[0] = mVelocity;
 
+#ifdef __3DS__
+    phase3DS.next(81);
+#endif
     if (!isStatusActive(MarioStatus_Stick) && !isStatusActive(MarioStatus_Hang)) {
         checkBaseTransPoint();
         checkHeadPoint();
     }
 
+#ifdef __3DS__
+    phase3DS.next(82);
+#endif
     if (mMovementStates._F && _544 > 1) {
         createAtField(true, 150.0f);
     } else {
         createAtField(false, 40.0f);
     }
 
+#ifdef __3DS__
+    phase3DS.next(83);
+#endif
     _72C = calcDistToCeil(true);
     _1C._F = _72C < 160.0f;
 

@@ -11,6 +11,12 @@ void J3DModelData::clear() {
 
 J3DModelData::J3DModelData() {
     clear();
+#ifdef __3DS__
+    mCallBackNum = 0;
+#endif
+#ifdef __OLD3DS__
+    mModelNum = 0;
+#endif
 }
 
 s32 J3DModelData::newSharedDisplayList(u32 mdlFlags) {

@@ -37,45 +37,80 @@ GXColor sOceanSphereTevReg1Env = {0x00, 0x00, 0x00, 0xFF};
 namespace {
     // The material drawSphere draws with (OceanSphere::draw sets it for each pass).
     HostGfxState sOceanSphereState;
-    // The strips drawSphere built last (8 (n - 1)^2 vertices for n points a side, up to 20), so
-    // that the face's second pass draws them again instead of transforming them twice.
-    // The strips become one indexed triangle list, one draw a pass: drawn strip by strip they were
-    // 152 draws a pass, up to 9 ms a frame on the console (CIA 0.12.14 log, draw:11).
-    const u32 kOceanSphereVertices = 8 * 19 * 19;
-    const u32 kOceanSphereStrips = 8 * 19;
-    HostGfxVertex sOceanSphereVertices[kOceanSphereVertices];
-    u16 sOceanSphereIndices[3 * kOceanSphereVertices];
-    u32 sOceanSphereVertexCount;
-    u32 sOceanSphereIndexCount;
-    bool sOceanSphereReuse;
+    // The sphere's strips as one indexed triangle list, one draw a pass: drawn strip by strip
+    // they were 152 draws a pass, up to 9 ms a frame on the console (CIA 0.12.14 log, draw:11).
+    // Its points are 4 planes of n x n, n one of 4 sizes (initPoints), and the triangles between
+    // them never change: each size's list is made once. Vertex (row, col) of a plane is
+    // col * n + row.
+    const s32 kOceanSphereSizes[] = {8, 10, 15, 20};
+    const u32 kOceanSphereIndices = 24 * (7 * 7 + 9 * 9 + 14 * 14 + 19 * 19);
+    u16 sOceanSphereIndices[kOceanSphereIndices];
+    bool sOceanSphereListed[4];
 
-    // Strip triangle k keeps the GPU's alternating winding: (k, k+1, k+2), odd ones (k+1, k, k+2).
-    void addOceanSphereStrip(u32 first, u32 count) {
-        for (u32 k = 0; k + 2 < count; k++) {
-            u16* triangle = &sOceanSphereIndices[sOceanSphereIndexCount];
-            triangle[0] = static_cast< u16 >(first + ((k & 1) ? k + 1 : k));
-            triangle[1] = static_cast< u16 >(first + ((k & 1) ? k : k + 1));
-            triangle[2] = static_cast< u16 >(first + k + 2);
-            sOceanSphereIndexCount += 3;
+    u32 countOceanSphereIndices(s32 n) {
+        return 24 * (n - 1) * (n - 1);
+    }
+
+    void listOceanSphere(u16* out, s32 n) {
+        for (s32 i = 0; i < n - 1; i++) {
+            const s32 count = ((n - 1 - i) * 2) + 1;
+            for (s32 plane = 0; plane < 4; plane++) {
+                const auto vertex = [&](s32 row, s32 col) {
+                    return (plane * n + col) * n + row;
+                };
+                // The Wii's 2 strips of this row: along it, then along its mirror.
+                const auto along = [&](s32 index) {
+                    return index == 0 ? vertex(i, i)
+                                      : vertex(i + (index & 1), i + (index + 1) / 2);
+                };
+                const auto across = [&](s32 index) {
+                    return index == count - 1 ? vertex(i, i)
+                                              : vertex(n - 1 - index / 2, i + (index & 1));
+                };
+                // Triangle k keeps a strip's alternating winding: the odd ones (k+1, k, k+2).
+                const auto add = [&](auto strip) {
+                    for (s32 k = 0; k + 2 < count; k++) {
+                        *out++ = static_cast< u16 >(strip(k + (k & 1)));
+                        *out++ = static_cast< u16 >(strip(k + 1 - (k & 1)));
+                        *out++ = static_cast< u16 >(strip(k + 2));
+                    }
+                };
+                add(along);
+                add(across);
+            }
         }
     }
 
-    void drawOceanSphereStrips(bool again = true) {
-        // The later passes of a sphere share the first's vertices: copied for each, up to 11552 of
-        // the frame's 16384 transient ones went on one sphere and the HUD, drawn last, went without
-        // (under Good Egg's DiskGardenPlanet, CIA 0.18.7 log).
-        if (sOceanSphereIndexCount != 0 &&
-            (!again || !hostGfxDrawAgain(sOceanSphereIndices, sOceanSphereIndexCount, HOST_GFX_TRIANGLES, &sOceanSphereState))) {
-            WaterRender3DS::draw(sOceanSphereVertices, sOceanSphereVertexCount, sOceanSphereIndices, sOceanSphereIndexCount,
-                                 HOST_GFX_TRIANGLES, sOceanSphereState);
+    const u16* findOceanSphereIndices(s32 n) {
+        u16* list = sOceanSphereIndices;
+        for (u32 i = 0; i < 4; i++) {
+            if (kOceanSphereSizes[i] == n) {
+                if (!sOceanSphereListed[i]) {
+                    listOceanSphere(list, n);
+                    sOceanSphereListed[i] = true;
+                }
+                return list;
+            }
+            list += countOceanSphereIndices(kOceanSphereSizes[i]);
         }
+        return nullptr;
+    }
+
+    // The sphere drawSphere drew last again, with the material in sOceanSphereState: the passes
+    // of a sphere share its vertices. Copied for each, up to 11552 of the frame's 16384 went on
+    // one sphere and the HUD, drawn last, went without (under Good Egg's DiskGardenPlanet,
+    // CIA 0.18.7).
+    void drawOceanSphereAgain(s32 n) {
+        hostGfxDrawAgain(findOceanSphereIndices(n), countOceanSphereIndices(n),
+                         HOST_GFX_TRIANGLES, &sOceanSphereState);
     }
 
     unsigned long packConstant(GXColor color) {
         return color.r | (color.g << 8) | (color.b << 16) | (static_cast< unsigned long >(color.a) << 24);
     }
 
-    enum { PRIMARY = 0x00, TEXTURE0 = 0x03, TEXTURE1 = 0x04, CONSTANT = 0x0E, PREVIOUS = 0x0F };
+    enum { PRIMARY = 0x00, TEXTURE0 = 0x03, TEXTURE1 = 0x04, TEXTURE2 = 0x05 };
+    enum { CONSTANT = 0x0E, PREVIOUS = 0x0F };
     enum { REPLACE = 0, MODULATE = 1, MULTIPLY_ADD = 8, ONE_MINUS = 1 };
 
     // loadMaterialFace: TEXC(0) * K0, then TEXC(1) * that * 2, then lerp(C1, C2, that) with C2
@@ -160,24 +195,26 @@ namespace {
         return state;
     }
 
-    // The face pass's strips (drawn last) again with makeGlintState.
-    void drawOceanSphereGlint(void* water, GXColor kColor0, GXColor tevReg0, GXColor tevReg1, u8 cull) {
+    // The face pass's sphere (drawn last) again with makeGlintState.
+    void drawOceanSphereGlint(s32 n, void* water, GXColor kColor0, GXColor tevReg0,
+                              GXColor tevReg1, u8 cull) {
         if (tevReg1.a == 0) {
             return;
         }
         sOceanSphereState = makeGlintState(water, kColor0, tevReg0, tevReg1, cull);
-        drawOceanSphereStrips();
+        drawOceanSphereAgain(n);
     }
 
     // loadMaterialBack: lerp(C0, C1, TEXC) with C1 black, C0 * (1 - TEXC); opaque (GX_BL_ONE,
-    // GX_BL_ZERO), Z updated, GX_CULL_FRONT (2).
+    // GX_BL_ZERO), Z updated, GX_CULL_FRONT (2). On unit 2, so that the face pass draws the same
+    // vertices with its own coordinates on units 0 and 1.
     HostGfxState makeEnvState(void* envMap) {
         HostGfxState state = {};
-        state.textures[0] = envMap;
+        state.textures[2] = envMap;
         state.stageCount = 1;
         HostGfxStage& stage = state.stages[0];
         stage.colorSrc[0] = CONSTANT;
-        stage.colorSrc[1] = TEXTURE0;
+        stage.colorSrc[1] = TEXTURE2;
         stage.colorOp[1] = ONE_MINUS;
         stage.colorFunc = MODULATE;
         stage.alphaSrc[0] = CONSTANT;
@@ -763,24 +800,29 @@ void OceanSphere::draw() const {
 
     if (mIsStartPosCamera) {
         sOceanSphereState = makeFaceState(water, sOceanSphereKColor0Face, mTevReg1Front, mIsCameraInside ? 2 : 1);
-        drawSphere(false, false);
-        drawOceanSphereGlint(water, sOceanSphereKColor0Face, sOceanSphereTevReg0Face, mTevReg1Front, mIsCameraInside ? 2 : 1);
+        if (mIsCameraInside) {
+            drawSphere(false, false);
+        } else {
+            drawOceanSphereAgain(mPointCount);
+        }
+        drawOceanSphereGlint(mPointCount, water, sOceanSphereKColor0Face,
+                             sOceanSphereTevReg0Face, mTevReg1Front, mIsCameraInside ? 2 : 1);
         return;
     }
 
     sOceanSphereState = makeFaceState(water, sOceanSphereKColor0Face, mTevReg1Front, 2);
     drawSphere(false, false);
-    drawOceanSphereGlint(water, sOceanSphereKColor0Face, sOceanSphereTevReg0Face, mTevReg1Front, 2);
+    drawOceanSphereGlint(mPointCount, water, sOceanSphereKColor0Face, sOceanSphereTevReg0Face,
+                         mTevReg1Front, 2);
 
     if (mIsCameraInside) {
         return;
     }
 
     sOceanSphereState = makeFaceState(water, sOceanSphereKColor0Back, mTevReg1Back, 1);
-    sOceanSphereReuse = true;
-    drawSphere(false, false);
-    sOceanSphereReuse = false;
-    drawOceanSphereGlint(water, sOceanSphereKColor0Back, sOceanSphereTevReg0Back, mTevReg1Back, 1);
+    drawOceanSphereAgain(mPointCount);
+    drawOceanSphereGlint(mPointCount, water, sOceanSphereKColor0Back, sOceanSphereTevReg0Back,
+                         mTevReg1Back, 1);
 #else
     if (mIsStartPosCamera && !mIsCameraInside) {
         loadMaterialBack();
@@ -925,78 +967,40 @@ void OceanSphere::loadMaterialBack() const {
 
 void OceanSphere::drawSphere(bool useEnvMap, bool useGD) const {
 #ifdef __3DS__
-    // The strips go to the GPU as one triangle list with the material draw() chose
-    // (sOceanSphereState). With sOceanSphereReuse the strips built last are drawn again.
-    if (sOceanSphereReuse) {
-        drawOceanSphereStrips();
+    // Each point once, straight into the vertices the GPU reads, with the coordinates of every
+    // pass: the face's on units 0 and 1, the reflection's on unit 2. Then a draw with the
+    // material draw() chose (sOceanSphereState). The points are in memory column by column.
+    const s32 n = mPointCount;
+    const u16* indices = findOceanSphereIndices(n);
+    if (indices == nullptr) {
         return;
     }
-    u32 used = 0;
-    u32 strips = 0;
-    sOceanSphereIndexCount = 0;
-    auto drawStrip = [&](s32 count, auto getPoint) {
-        if (strips == kOceanSphereStrips || used + count > kOceanSphereVertices) {
-            return;
+    HostGfxModelVertex* vertex;
+    const unsigned long first = hostGfxArenaAlloc(4 * n * n, HOST_GFX_ARENA_FRAME, &vertex);
+    if (first != HOST_GFX_NO_ARENA) {
+        typedef OceanSpherePoint* (OceanSphere::*GetPoint)(int, int) const;
+        static const GetPoint planes[] = {
+            &OceanSphere::getPlanePointLeftUpper, &OceanSphere::getPlanePointRightUpper,
+            &OceanSphere::getPlanePointLeftLower, &OceanSphere::getPlanePointRightLower};
+        const WaterRender3DS::Camera& camera = WaterRender3DS::camera();
+        for (GetPoint getPoint : planes) {
+            for (s32 col = 0; col < n; col++) {
+                for (s32 row = 0; row < n; row++) {
+                    const OceanSpherePoint* point = (this->*getPoint)(row, col);
+                    const TVec2f& coord = point->mTexCoord;
+                    const TVec3f& normal = point->mNormal;
+                    WaterRender3DS::putVertex(
+                        *vertex++, camera, point->mPos,
+                        mTexOffs0X + coord.x, mTexOffs0Y + coord.y,
+                        mTexOffs1X + coord.x, mTexOffs1Y + coord.y,
+                        (normal.x * 0.5f + 0.5f) * 0.779175f,
+                        (normal.y * 0.5f + 0.5f) * 0.779175f);
+                }
+            }
         }
-        HostGfxVertex* vertices = &sOceanSphereVertices[used];
-        for (s32 i = 0; i < count; i++) {
-            const OceanSpherePoint* point = getPoint(i);
-            f32 s = useEnvMap ? (point->mNormal.x * 0.5f + 0.5f) * 0.779175f : mTexOffs0X + point->mTexCoord.x;
-            f32 t = useEnvMap ? (point->mNormal.y * 0.5f + 0.5f) * 0.779175f : mTexOffs0Y + point->mTexCoord.y;
-            vertices[i] = WaterRender3DS::makeVertex(point->mPos, s, t,
-                                                     useEnvMap ? 0.0f : mTexOffs1X + point->mTexCoord.x,
-                                                     useEnvMap ? 0.0f : mTexOffs1Y + point->mTexCoord.y);
-        }
-        addOceanSphereStrip(used, count);
-        strips++;
-        used += count;
-    };
-
-    for (s32 i = 0; i < mPointCount - 1; i++) {
-        s32 count = ((mPointCount - 1 - i) * 2) + 1;
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == 0) return getPlanePointLeftUpper(i, i);
-            s32 col = i + (index + 1) / 2;
-            return (index & 1) ? getPlanePointLeftUpper(i + 1, col) : getPlanePointLeftUpper(i, col);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == count - 1) return getPlanePointLeftUpper(i, i);
-            s32 col = mPointCount - 1 - index / 2;
-            return (index & 1) ? getPlanePointLeftUpper(col, i + 1) : getPlanePointLeftUpper(col, i);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == 0) return getPlanePointRightUpper(i, i);
-            s32 col = i + (index + 1) / 2;
-            return (index & 1) ? getPlanePointRightUpper(i + 1, col) : getPlanePointRightUpper(i, col);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == count - 1) return getPlanePointRightUpper(i, i);
-            s32 col = mPointCount - 1 - index / 2;
-            return (index & 1) ? getPlanePointRightUpper(col, i + 1) : getPlanePointRightUpper(col, i);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == 0) return getPlanePointLeftLower(i, i);
-            s32 col = i + (index + 1) / 2;
-            return (index & 1) ? getPlanePointLeftLower(i + 1, col) : getPlanePointLeftLower(i, col);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == count - 1) return getPlanePointLeftLower(i, i);
-            s32 col = mPointCount - 1 - index / 2;
-            return (index & 1) ? getPlanePointLeftLower(col, i + 1) : getPlanePointLeftLower(col, i);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == 0) return getPlanePointRightLower(i, i);
-            s32 col = i + (index + 1) / 2;
-            return (index & 1) ? getPlanePointRightLower(i + 1, col) : getPlanePointRightLower(i, col);
-        });
-        drawStrip(count, [&](s32 index) -> const OceanSpherePoint* {
-            if (index == count - 1) return getPlanePointRightLower(i, i);
-            s32 col = mPointCount - 1 - index / 2;
-            return (index & 1) ? getPlanePointRightLower(col, i + 1) : getPlanePointRightLower(col, i);
-        });
     }
-    sOceanSphereVertexCount = used;
-    drawOceanSphereStrips(false);
+    hostGfxDrawFilled(first, indices, countOceanSphereIndices(n), HOST_GFX_TRIANGLES,
+                      &sOceanSphereState);
 #else
     const OceanSpherePoint* pPoint;
 

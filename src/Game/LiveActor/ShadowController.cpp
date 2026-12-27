@@ -30,7 +30,7 @@ ShadowControllerHolder::ShadowControllerHolder() : NameObj("影管理"), _C(), _
         _24 = true;
     }
 
-#ifdef __3DS__
+#ifdef __OLD3DS__
     // With the 96 MB of an Old 3DS, shadows past 40 m from the camera are neither projected (a
     // collision ray each) nor drawn, as the Wii does only in its heaviest stages above.
     if (hostLowMemory()) {
@@ -43,6 +43,9 @@ ShadowController::ShadowController(LiveActor* pActor, const char* pName)
     : mActor(pActor), mName(pName), mGroupName(""), mDrawer(), mProjectedSensor(), mCollisionPartsFilter(), _18(), _1C(), mDropPos(), mDropDir(),
       mProjPos(), mProjNorm(), _30(0.0f, 0.0f, 0.0f), _3C(0.0f, -1.0f, 0.0f), _48(0.0f, 0.0f, 0.0f), _54(0.0f, 1.0f, 0.0f), _60(1), _61(), _62(),
       _63(), _64(), _65(), _66(), _67(), mStartOffset(50.0f), mDropLength(), _70(), _71(1), _72(1) {
+#ifdef __OLD3DS__
+    mIsRealProjection = false;
+#endif
     MR::createSceneObj(SceneObj_ShadowControllerHolder);
     MR::addShadowController(this);
 }
@@ -55,7 +58,7 @@ void ShadowControllerHolder::movement() {
 #ifdef __3DS__
     // With the 96 MB of an Old 3DS, or a New one behind, a frame that will not be drawn casts no
     // shadow rays: the requests stay in the list for the next drawn one.
-    if ((hostLowMemory() || hostGfxFallingBehind()) && !hostGfxNextFrameDrawn()) {
+    if ((OLD3DS_LIGHT_MODE() || hostGfxFallingBehind()) && !hostGfxNextFrameDrawn()) {
         return;
     }
 #endif
@@ -172,6 +175,32 @@ void ShadowController::updateDirection() {
     }
 }
 
+#ifdef __OLD3DS__
+// 1 projection in 2 of a shadow that follows its object: the ground it had the last time goes on
+// as a plane. Looking for it costs 30 thousand cycles. False when it has to be looked for.
+bool ShadowController::projectOnLastPlane(const TVec3f& rStart, const TVec3f& rDirection) {
+    mIsRealProjection = !mIsRealProjection;
+    if (mIsRealProjection || !hostLowMemory() || !_63 || _60 == 2) {
+        mIsRealProjection = true;
+        return false;
+    }
+    const f32 slope = rDirection.dot(_54);
+    const f32 along = (_48 - rStart).dot(_54);
+    // Against a steep slope, or past the ends of the line, it is another ground.
+    if (slope > -0.3f || along > 0.0f || along < slope * (mDropLength + mStartOffset)) {
+        mIsRealProjection = true;
+        return false;
+    }
+    const TVec3f projected(rStart + rDirection * (along / slope));
+    if (projected.squared(_48) > 100.0f * 100.0f) {
+        mIsRealProjection = true;
+        return false;
+    }
+    _48 = projected;
+    return true;
+}
+#endif
+
 void ShadowController::updateProjection() {
     if (isCalcCollision()) {
         Triangle triangle;
@@ -180,6 +209,11 @@ void ShadowController::updateProjection() {
         TVec3f direction;
         getDropDir(&direction);
         position -= direction * mStartOffset;
+#ifdef __OLD3DS__
+        if (projectOnLastPlane(position, direction)) {
+            return;
+        }
+#endif
 
         switch (_62) {
         case 0:

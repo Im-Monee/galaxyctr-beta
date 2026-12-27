@@ -37,74 +37,76 @@
 // #                                                                                            #
 // # All vertices live in one array in linear memory, split into windows of 65536 vertices      #
 // # because indices are 16 bits: a draw binds one window. Persistent vertices (models uploaded #
-// # once, gx/native.cpp) stay until the arena is full, then all go at the next frame's start   #
-// # and are uploaded again; transient ones last one frame. The sizes shrink in the 96 MB of an #
-// # Old 3DS.                                                                                   #
+// # once, gx/native.cpp) stay until their room is needed (the pieces, below), and are uploaded #
+// # again when drawn after that. Transient ones last one frame. The sizes shrink in the 96 MB  #
+// # of an Old 3DS.                                                                             #
 // ##############################################################################################
 // Vertex arena in linear memory (I-4): windows of 65536 vertices, the reach of 16-bit indices.
-// The first windows keep vertices across frames (draw.cpp caches decoded display lists there),
-// the last one holds the current frame's other vertices.
 #define ARENA_WINDOW 65536
-#define ARENA_PERSISTENT_WINDOWS 2
-#define ARENA_WINDOWS (ARENA_PERSISTENT_WINDOWS + 1)
-// The current frame's vertices take the start of the last window (about 1700 a frame in Good
-// Egg); persistent vertices go on after them, to the end of the arena. Talking to a penguin in
+// The current frame's vertices take the start of the arena (about 1700 a frame in Good Egg);
+// persistent vertices go on after them, to its end. Talking to a penguin in
 // Loopdeeloop, the penguins near the camera (high detail, their vertices made each frame) took
 // all 16384: the rest of their draws and the dialogue's text, drawn last, were dropped (a
 // penguin losing parts, the balloon showing only the text's blue shadow; AppleBerries, 11 Nov,
-// 16380 of 16384 in the log). The persistent part, up to about 160000 there, keeps 172032.
+// 16380 of 16384 in the log).
 #define ARENA_TRANSIENT 24576
 // Of the frame's vertices, the last ARENA_2D_RESERVE are for the draws made on the CPU (layouts,
 // text, the HUD), not models' (HOST_GFX_ARENA_MODEL_FRAME): a dialogue page with its shadow
 // takes about 1200.
 #define ARENA_2D_RESERVE 2048
-// After them, the frame's vertices of the render worker's native jobs (hostGfxRunNativeJob): the
-// draws cut or subdivided on the CPU (about 1600 a drawn frame in the Comet Observatory, CIA
-// 0.24.11). The persistent part keeps 165888.
-#define ARENA_JOB_TRANSIENT 6144
+// After them, the vertices of the render worker's native jobs (hostGfxRunNativeJob): the draws cut
+// or subdivided on the CPU, up to 4000 a drawn frame (native_clip.cpp kSubBudget). Those that can
+// serve the next frames too stay, from the start; the frame's own come from the end. When a frame
+// like the last one might not find room, it starts with all of them free.
+#define ARENA_JOB_TRANSIENT 9216
+#define ARENA_JOB_FRAME 4096
 #define ARENA_TRANSIENT_ALL (ARENA_TRANSIENT + ARENA_JOB_TRANSIENT)
-#define ARENA_TRANSIENT_FIRST (ARENA_PERSISTENT_WINDOWS * ARENA_WINDOW)
-#define ARENA_PERSISTENT_END (ARENA_WINDOWS * ARENA_WINDOW)
-// With 96 MB the last window is cut after 20000 persistent vertices. Without them the castle's
-// garden filled the arena after 129000 vertices, and emptying it stopped the game for 11.6 s while
-// its models uploaded again (CIA 0.16.0, 268 MHz). The smaller index buffers below pay for them.
-#define ARENA_LOW_MEMORY_END (ARENA_TRANSIENT_FIRST + ARENA_TRANSIENT_ALL + 20000)
-static u32 sArenaPersistentEnd;
 // ##############################################################################################
-// # Persistent windows of two sizes of vertex                                                  #
+// # The pieces of the kept models                                                              #
 // #                                                                                            #
-// # The arena's bytes are the same as above (sArenaPersistentEnd whole vertices). The frame's  #
-// # vertices take its start (window ARENA_TRANSIENT_WINDOW, whole vertices); the rest is a     #
-// # pool the persistent windows are cut from, ARENA_SLICE vertices or more each, as they are   #
-// # needed: a window of whole vertices (68 bytes) or of compact ones (HOST_GFX_COMPACT_VERTEX, #
-// # 44: vertices whose units 1 and 2 take no input, most of the game's), read with units 1 and #
-// # 2 as fixed attributes (bindWindow). The Comet Observatory filled the 172032 whole vertices #
-// # (CIA 0.23.9: emptied once there and once in a planetarium's zoom, the dome vanishing); in  #
-// # compact ones the same bytes hold about 265000. An arena index stays window * ARENA_WINDOW  #
-// # + vertex: indices are relative to the window.                                              #
+// # After the frame's vertices (window ARENA_TRANSIENT_WINDOW, whole vertices) the arena is    #
+// # cut in pieces of ARENA_PIECE bytes. A window takes 1 piece, or as many in a row as a large #
+// # group needs. Its vertices fill it from the start and the indices that draw them from the   #
+// # end. All its vertices have 1 size: whole (68 bytes) or compact (HOST_GFX_COMPACT_VERTEX,   #
+// # 44: units 1 and 2 take no input, most of the game's), read with units 1 and 2 as fixed     #
+// # attributes (bindWindow). An arena index is window * ARENA_WINDOW + vertex.                 #
+// #                                                                                            #
+// # With no room left, the window drawn longest ago gives its pieces back, if it was not drawn #
+// # in the last ARENA_IDLE_FRAMES pictures: the planet left behind. Only when every window is  #
+// # in use is the arena emptied whole, at the next picture's start. Before, that was the only  #
+// # way, and what was on screen had to be read from the card again: at Gateway Galaxy's        #
+// # flights the game stopped 4 times, up to 1.5 s (Old 3DS, CIA 0.25.61). A model drawn again  #
+// # later is uploaded again.                                                                   #
 // ##############################################################################################
+#define ARENA_PIECE (512 * 1024)
+#define ARENA_PIECES 24
+// With 96 MB.
+#define ARENA_LOW_PIECES 21
+// More than the pictures the render worker and the GPU can still be reading.
+#define ARENA_IDLE_FRAMES 15
 #define ARENA_MAX_WINDOWS 48
 #define ARENA_TRANSIENT_WINDOW ARENA_MAX_WINDOWS
-#define ARENA_SLICE 16384
 typedef struct {
     u8* base;
-    u32 capacity, used;  // vertices
-    u32 stride;          // bytes of a vertex
+    u32 used;         // vertices
+    u32 stride;       // bytes of a vertex
+    u32 bytes;        // of its pieces, 0 for no window
+    u32 indexBytes;   // taken from the end
+    u32 epoch;        // of its contents, a number no other contents had; 0 for none
+    u32 lastDrawn;    // sArenaFrame then
 } ArenaWindow;
-static ArenaWindow sWindows[ARENA_MAX_WINDOWS + 1];
-static u32 sWindowCount;               // persistent windows cut since the last emptying
-static int sOpenWindow[2] = {-1, -1};  // the window taking whole, compact vertices
-static u8* sArenaPool;                 // the persistent windows' bytes
-static u32 sArenaPoolBytes, sArenaPoolUsed;
-static u32 sCompactUsed;  // compact persistent vertices
+static ArenaWindow sWindows[ARENA_MAX_WINDOWS + 1];  // by their first piece
+static u8* sArenaPool;                               // the pieces
+static u32 sArenaPieces;
+static u32 sArenaFrame;     // pictures begun
+static u32 sLastEpoch;      // the last window's
+static u32 sWindowsFreed;   // windows that gave their pieces back
+static bool sWindowsLeft;   // some did since the picture's start
 _Static_assert(offsetof(HostGfxModelVertex, tex[1]) == HOST_GFX_COMPACT_VERTEX, "compact vertex: the fields before tex[1]");
-// Indices of one frame, and indices kept across frames with the persistent vertices.
+// Indices of one frame. With 96 MB: the garden took about 1200 a frame.
 #define INDEX_BUFFER_SIZE (512 * 1024)
-#define PERSISTENT_INDEX_SIZE (768 * 1024)
-// With 96 MB: the garden's peak was 245682 persistent indices, and about 1200 others a frame.
 #define INDEX_BUFFER_LOW_SIZE (256 * 1024)
-#define PERSISTENT_INDEX_LOW_SIZE (400 * 1024)
-static u32 sIndexBufferSize, sPersistentIndexSize;
+static u32 sIndexBufferSize;
 // Internal primitive: a draw of persistent indices (never merged).
 #define PRIM_CACHED_INDICES 3
 
@@ -130,14 +132,12 @@ enum { VARIANT_PRETRANSFORMED, VARIANT_MODEL0, VARIANT_SIMPLE1 = VARIANT_MODEL0 
 static shaderProgram_s sShaders[VARIANT_COUNT];
 static int sVariant;
 static HostGfxModelVertex* sArena;
-static u32 sPersistentUsed, sTransientUsed;
+static u32 sTransientUsed;
+static u32 sTransientFrom, sIndicesFrom;  // where this frame's own start (beginFrame)
 static u32 sPersistentDirtyLo = ~0u, sPersistentDirtyHi;  // bytes of the pool to write back before the GPU reads them
 static u32 sTransientFlushed;
 static bool sArenaResetPending;
-// Since the last log: persistent arena resets because the vertices or the indices were full,
-// and the most persistent vertices and indices in use before a reset.
-static unsigned long sArenaFullVertices, sArenaFullIndices, sArenaPeakVertices, sArenaPeakIndices;
-static unsigned long sArenaPeakCompact, sArenaPeakBytes;
+static unsigned long sArenaEmptied, sArenaFreedLogged;  // for the log: since the last one, then
 // Draws dropped since the last log, by reason.
 enum { DROP_SKIPPED_FRAME, DROP_INDEX_BUFFER, DROP_COMMAND_BUFFER, DROP_NATIVE_BUDGET, DROP_TRANSIENT_VERTICES, DROP_REASONS };
 static unsigned long sDropReasons[DROP_REASONS];
@@ -152,14 +152,13 @@ static unsigned long long sLastFrameEndTick;
 static float sFrameMs = 16.7f;  // hostGfxFrameMs
 static float sLoopMs = 16.7f;   // the last loop, at most 100 ms
 static unsigned long sGpuBusyFrames;      // frames skipped because the previous Citro3D queue is still running
-static unsigned long sArenaEpoch;  // bumped when the persistent windows are emptied
+static bool sFrameLost;                   // this one is, for the worker
+static unsigned long sArenaEpoch;  // times the arena was emptied whole
 static int sBoundWindow = -1;
 static int sBoundLayout = -1;  // attribute layout in use (bindWindow): 0 whole vertices, 1 + swap compact
 static C3D_AttrInfo sAttrWhole, sAttrCompact[3];
 static u16* sIndices;
 static u32 sIndexCount, sIndicesFlushed;
-static u16* sPersistentIndices;
-static u32 sPersistentIndexUsed;
 static u32 sPersistentIndexDirtyLo = ~0u, sPersistentIndexDirtyHi;
 // What the GPU may read and the cache writeback (flushWrittenData) has to cover. The counters
 // and ranges above belong to core 0, which allocates and writes the vertices and indices; with
@@ -176,13 +175,18 @@ static bool sInFrame;
 // # worker, and the draws it cuts or subdivides on the CPU need vertices and indices of the    #
 // # frame there. They come from parts of the frame's buffers core 0 never takes: the           #
 // # ARENA_JOB_TRANSIENT vertices after core 0's, and the last quarter of the frame's indices.  #
-// # Their counters are the worker's (core 0 resets them at the frame start, with the worker    #
-// # idle), and the worker writes them back itself (flushWrittenData). sInJob is set while a    #
-// # job runs: the draw calls it makes then run at once, as they are already on the worker. It  #
-// # is the running thread's own (__thread): core 0 goes on drawing meanwhile.                  #
+// # Vertices taken with HOST_GFX_ARENA_KEEP stay until hostGfxJobVertexEpoch changes.          #
+// # Their counters are the worker's (runFrameBegin resets them), and it writes them back       #
+// # itself (flushWrittenData). sInJob is set while a job runs: the draw calls it makes then    #
+// # run at once, as they are already on the worker. It is the running thread's own (__thread): #
+// # core 0 goes on drawing meanwhile.                                                          #
 // ##############################################################################################
 static __thread bool sInJob;
 static u32 sJobTransientUsed, sJobTransientFlushed, sJobIndexUsed, sJobIndexFlushed;
+static u32 sJobKeptUsed, sJobKeptFlushed;
+static u32 sJobKeptBefore;  // sJobKeptUsed at the frame's start
+static unsigned long sJobKeptEpoch = 1;
+static bool sJobKeptFull;
 
 // Where the jobs' indices start in sIndices: core 0's end there.
 static u32 jobIndexBase(void) {
@@ -199,30 +203,32 @@ static bool sGpuPerfBaseline;
 // ##############################################################################################
 // # GPU stall reports                                                                          #
 // #                                                                                            #
-// # When the GPU never finishes a frame, every later frame waits for it: after 30 frames that  #
+// # When the GPU never finishes a frame, every later frame waits for it: after 3 frames that   #
 // # could not begin, reportGpuStall writes the stalled frame's command buffer, its draws and   #
 // # the GPU's registers to the SD card (sdmc:/smg/c3d_stall*.bin), to find the draw that hung  #
 // # it. With STALL_DRAW_DIAG the frame is also split into small groups of draws, which costs   #
-// # time, so it is off in normal builds.                                                       #
+// # time, so it is off unless a stall is being traced.                                         #
 // ##############################################################################################
 // What the frame being recorded did besides plain draws, kept for the last submitted frame so a
 // GPU that never finishes it can be traced back to the operation that stalled it.
 typedef struct {
     unsigned long frame;
     u32 draws, indices, transient;
-    u32 splits, copies, peeks, textures;
+    u32 splits, copies;
     u32 copyIn, copyInDim, copyOut, copyOutDim, copySize;
     u32 cmdWords;
 } FrameOps;
 static FrameOps sFrameOps, sSubmittedOps;
 static u32* sFrameCmdBase;
+static u32 sPeakCmdWords;  // the largest frame since the start, to size C3D_Init's buffer
 static bool sStallReported;
 
 // Until the first GPU stall, a frame's command list is ended every DIAG_GROUP draws, so the
 // stalled queue entry names a small group of draws; each draw records where its commands start
 // and what its vertices hold, and the report lists the draws of the stalled list.
 #define DIAG_GROUP 3  // with the queue's room, the first ~66 draws of a frame
-// Off in normal builds: it costs CPU per draw and GX queue entries. 1 to trace a GPU stall.
+// It costs CPU per draw and GX queue entries. Off: the real Old 3DS stalls it traced from CIA
+// 0.25.3 came with the 3dsx start-up and never with the CIA (0.25.22 and 0.25.23).
 #define STALL_DRAW_DIAG 0
 #define DIAG_RECORDS 2048
 typedef struct {
@@ -260,9 +266,10 @@ static void reportGpuStall(void) {
     }
     sStallReported = true;
     const FrameOps* o = &sSubmittedOps;
-    hostLog("gfx: GPU stall in frame %lu: draws %lu indices %lu transient %lu splits %lu copies %lu peeks %lu new textures %lu, %lu command words at %p phys %08lx\n",
+    hostLog("gfx: GPU stall in frame %lu: draws %lu indices %lu transient %lu splits %lu "
+            "copies %lu, %lu command words at %p phys %08lx\n",
             o->frame, (unsigned long)o->draws, (unsigned long)o->indices, (unsigned long)o->transient, (unsigned long)o->splits,
-            (unsigned long)o->copies, (unsigned long)o->peeks, (unsigned long)o->textures, (unsigned long)o->cmdWords, sFrameCmdBase,
+            (unsigned long)o->copies, (unsigned long)o->cmdWords, sFrameCmdBase,
             (unsigned long)osConvertVirtToPhys(sFrameCmdBase));
     if (o->copies != 0) {
         hostLog("gfx: GPU stall first copy in %08lx dim %08lx out %08lx dim %08lx size %lu\n", (unsigned long)o->copyIn,
@@ -389,6 +396,10 @@ static u32 sClearColor = 0x000000FF;
 static bool sBlackScreen;
 static unsigned long sLastFrameVBlank = ~0ul;  // vertical blank of the last submitted frame
 static unsigned long sLastBeginVBlank = ~0ul;  // vertical blank the last drawn frame began in
+// Vertical blank count when the last C3D_FrameBegin succeeded (see "Ending a frame on time").
+static volatile unsigned long sBegunVBlank;
+static bool sEndPending;  // core 0 ran the frame's end: C3D_FrameEnd waits for the next retrace
+static void endFrameOnTime(void);
 static bool sSkipFrame;                        // the current frame is dropped
 // The port draws at most 30 frames a second: a frame is drawn only HOST_GFX_FRAME_VBLANKS vertical
 // blanks or more after the last drawn one began. The game's update still runs every retrace (60 Hz),
@@ -399,9 +410,6 @@ static bool sSkipFrame;                        // the current frame is dropped
 // drawn only every HOST_GFX_LATE_FRAME_VBLANKS (20 a second), so that the cheap undrawn loops catch
 // up on the clock (CIA 0.14.5: 17-50 ms loops, the game at 35-100% of its speed).
 #define HOST_GFX_LATE_FRAME_VBLANKS 3
-// At 268 MHz (96 MB) a drawn loop costs about 110 ms and an undrawn one about 30 in the castle's
-// garden: drawn every loop, the game ran at 12-14% of its speed (CIA 0.16.1).
-#define HOST_GFX_LATE_FRAME_LOW_VBLANKS 8
 // A loop that begins later than this after the vertical blank did not wait for it: it is behind.
 // (Waking up after the retrace can include the audio threads' work.)
 #define HOST_GFX_LATE_MS 4.0f
@@ -410,13 +418,17 @@ static bool sLoopLate;               // the current loop began behind the retrac
 // hostPerfDetail: lowered while the game runs under ~88% of its speed, raised back above ~96%.
 #define HOST_PERF_DETAIL_MIN 0.4f
 static float sPerfDetail = 1.0f;
+// What the native jobs get of the detail and of the frame's number: the values of the frame they
+// draw, while core 0 goes on to the next loops (runFrameBegin sets them).
+static float sDrawnDetail = 1.0f;
+static unsigned long sDrawnFrame;
 static u32 sNativeDrawsThisFrame;
 static u32 sDrawCallsThisFrame;
 static u32 sDroppedDrawsThisFrame;
 static bool sNativeBudgetReported;
 static void flushPendingDraw(void);
 static void renderIdle(void);  // waits until the render worker has run every draw handed over
-static void startRenderWorker(void);
+static void waitForGpu(void);
 static char sShotPending[64];                  // screenshot to save once the frame is rendered
 static char sShotNextFrame[64];                // screenshot of the next frame (hostGfxRequestShot)
 static char sShotRequested[64];                // screenshot of the frame being drawn
@@ -458,7 +470,10 @@ enum { MODE_NONE, MODE_PRETRANSFORMED, MODE_MODEL };
 static int sMode;  // kind of the draws the shader is set up for
 static bool sTransformValid;
 static unsigned long sTransformVersion;
-static HostGfxTransform sUploaded;
+// The switches last sent. The vectors last sent are Citro3D's own copy, C3D_FVUnif.
+static struct {
+    unsigned char lit, lightCount, normalize[3], divide[3], nrmpalette, nrmcofactor, vtxmtx[3];
+} sSent;
 static s8 sLocClip, sLocPalette, sLocTexMtx, sLocTexPost, sLocTexFinal, sLocMaterial, sLocAmbient, sLocMaskMat, sLocMaskAmb,
     sLocMaskLit, sLocSrtg, sLocLights;
 static s8 sLocLit, sLocHasLights, sLocNormalize[3], sLocDivide[3], sLocNrmPalette, sLocLightLoop;
@@ -471,8 +486,16 @@ static s8 sLocVtxMtx[3], sLocNrmCofactor;
 // # render target on the top screen, the shader and its vertex layout (HostGfxModelVertex,     #
 // # host.h), the arena and the index buffers, and the blank texture for unused units.          #
 // ##############################################################################################
+static void setKickInterval(void);  // Starting the GPU during the frame, below
+static void writeBack(const void* from, u32 bytes);  // Cache writeback, below
+static u32 sCmdBufBytes;            // the buffer of a picture's GPU commands
+
 void hostGfxInit(void) {
-    C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 8);
+    setKickInterval();
+    // 2 MB, or 512 KB in the 96 MB of an Old 3DS, where a picture's commands took 104 KB at most
+    // (CIA 0.25.58) while the textures of the same picture did not all fit in memory.
+    sCmdBufBytes = C3D_DEFAULT_CMDBUF_SIZE * (hostLowMemory() ? 2 : 8);
+    C3D_Init(sCmdBufBytes);
     // citro3d's GX queue holds 32 entries a frame (C3D_Init) and panics when full: the GPU
     // starts during the frame (kickGpu) and EFB copies each take entries. Its array is malloc'd
     // (C3D_Fini frees it); the queue is empty and idle here.
@@ -568,25 +591,21 @@ void hostGfxInit(void) {
         }
     }
 
-    sArenaPersistentEnd = hostLowMemory() ? ARENA_LOW_MEMORY_END : ARENA_PERSISTENT_END;
-    sArena = linearAlloc(sArenaPersistentEnd * sizeof(HostGfxModelVertex));
-    // The frame's vertices first, then the pool of the persistent windows.
+    sArenaPieces = hostLowMemory() ? ARENA_LOW_PIECES : ARENA_PIECES;
+    sArena = linearAlloc(ARENA_TRANSIENT_ALL * sizeof(HostGfxModelVertex) +
+                         sArenaPieces * ARENA_PIECE);
+    // The frame's vertices first, then the pieces.
     sWindows[ARENA_TRANSIENT_WINDOW].base = (u8*)sArena;
-    sWindows[ARENA_TRANSIENT_WINDOW].capacity = ARENA_TRANSIENT_ALL;
     sWindows[ARENA_TRANSIENT_WINDOW].stride = sizeof(HostGfxModelVertex);
     sArenaPool = (u8*)sArena + ARENA_TRANSIENT_ALL * sizeof(HostGfxModelVertex);
-    sArenaPoolBytes = (sArenaPersistentEnd - ARENA_TRANSIENT_ALL) * sizeof(HostGfxModelVertex);
     sIndexBufferSize = hostLowMemory() ? INDEX_BUFFER_LOW_SIZE : INDEX_BUFFER_SIZE;
-    sPersistentIndexSize = hostLowMemory() ? PERSISTENT_INDEX_LOW_SIZE : PERSISTENT_INDEX_SIZE;
     sIndices = linearAlloc(sIndexBufferSize * sizeof(u16));
-    sPersistentIndices = linearAlloc(sPersistentIndexSize * sizeof(u16));
-    if (sArena == NULL || sIndices == NULL || sPersistentIndices == NULL) {
+    if (sArena == NULL || sIndices == NULL) {
         hostFatal("Could not allocate the vertex buffers.");
     }
     C3D_TexInit(&sBlankTexture, 8, 8, GPU_RGBA8);
     memset(sBlankTexture.data, 0xFF, 8 * 8 * 4);
-    GSPGPU_FlushDataCache(sBlankTexture.data, 8 * 8 * 4);
-    startRenderWorker();
+    writeBack(sBlankTexture.data, 8 * 8 * 4);
 }
 
 // ##############################################################################################
@@ -603,6 +622,82 @@ void hostGfxInit(void) {
 static C3D_Tex* sPendingDeletes[MAX_PENDING_DELETES];
 static int sPendingDeleteCount;
 static bool sPendingDeleteOverflowReported;
+
+// ##############################################################################################
+// # Textures in the video memory                                                               #
+// #                                                                                            #
+// # Core 0 and the GPU share the main memory, and each line core 0 misses in its cache waits   #
+// # behind what the GPU reads there. That is thought to be why the opening pages took core 0   #
+// # about 1.5 ms a picture longer once the GPU drew them during its work instead of after (CIA #
+// # 0.25.60 log). The video memory is the GPU's own: 6 MB, 5 of them free, and the textures a  #
+// # scene uses take 0.5 to 2.8 MB. So on an Old 3DS a new texture is made in main memory as    #
+// # ever, and the GPU copies it at the start of a picture (recordTextureMoves), as the CPU     #
+// # cannot write there (cia_showcase.rsf). With no room left it stays where it is. The cache   #
+// # (rvl/jut_texture.cpp) makes room in each memory apart. On a New 3DS nothing moves: not     #
+// # measured there.                                                                            #
+// #                                                                                            #
+// # Formats of 4 bits a texel (ETC1) stay in main memory: bound to unit 1 from the video       #
+// # memory they make the GPU stop for good after a random time (3dbrew, GPU/Pitfalls, "TEXUNIT1#
+// # Corruption and Instability"). Good Egg Galaxy stopped so after 20 minutes (CIA 0.25.71:    #
+// # 11 of the 24 draws in the command list it never finished had one there).                   #
+// ##############################################################################################
+#define TO_VIDEO 512            // shortcut: textures made past these before a picture stay
+#define TO_VIDEO_AT_ONCE 32     // each copy is a GX command: the next ones wait for these
+#define TO_VIDEO_SMALLEST 256u  // bytes
+static C3D_Tex* sToVideo[TO_VIDEO];        // new ones, still to move
+static C3D_Tex* sMoving[TO_VIDEO_AT_ONCE];  // handed to the worker, no frame finished since
+static int sToVideoCount, sMovingCount;
+static unsigned long sMovingFrame;  // hostGfxFrameId of their frame
+static unsigned long sMovedTextures, sMovedBytes, sNotMoved;  // for the log
+
+static bool usesVideoMemory(void) {
+    return hostLowMemory() && !envIsHomebrew();
+}
+
+// Never the last bytes: libctru takes a video memory with nothing free for one never set up, and
+// gives all of it out again (vramInit asks MemPool::Ready). Seen with the world test's
+// "littlevideo".
+static bool videoRoomFor(u32 bytes) {
+    return usesVideoMemory() && vramSpaceFree() >= bytes + 4096;
+}
+
+static bool inVideoMemory(const void* data) {
+    return (u32)data - OS_VRAM_VADDR < OS_VRAM_SIZE;
+}
+
+static bool hasFourBits(const C3D_Tex* tex) {
+    return tex->fmt == GPU_ETC1 || tex->fmt == GPU_L4 || tex->fmt == GPU_A4;
+}
+
+static void* newTexture(C3D_Tex* tex) {
+    if (usesVideoMemory() && tex->size >= TO_VIDEO_SMALLEST && sToVideoCount < TO_VIDEO &&
+        !hasFourBits(tex)) {
+        sToVideo[sToVideoCount++] = tex;
+    }
+    return tex;
+}
+
+static void forgetNewTexture(const C3D_Tex* tex) {
+    for (int i = 0; i < sToVideoCount; i++) {
+        if (sToVideo[i] == tex) {
+            sToVideo[i] = sToVideo[--sToVideoCount];
+            return;
+        }
+    }
+}
+
+int hostGfxTexturePlace(void* texture) {  // host.h
+    for (int i = 0; i < sMovingCount && sCompletedFrames < sMovingFrame; i++) {
+        if (sMoving[i] == texture) {
+            return HOST_TEXTURE_MOVING;
+        }
+    }
+    return inVideoMemory(((C3D_Tex*)texture)->data) ? HOST_TEXTURE_VIDEO : HOST_TEXTURE_MAIN;
+}
+
+unsigned long hostGfxVideoFree(void) {
+    return usesVideoMemory() ? vramSpaceFree() : ~0ul;
+}
 
 // Position of texel (x, y) inside an 8x8 tile: x and y bits interleaved (Morton order).
 static inline u32 mortonOffset(u32 x, u32 y) {
@@ -621,57 +716,103 @@ static GPU_TEXTURE_WRAP_PARAM wrapMode(int wrap) {
 }
 
 // The smallest GPU format that holds the decoded 0xRRGGBBAA texels as they are: grey images as
-// L8 or LA8 (the Wii's I4, I8, IA4, IA8), opaque colour as RGB565 and colour with on/off alpha
+// L8, LA4 or LA8 (the Wii's I4, I8, IA4, IA8), opaque colour as RGB565, colour with on/off alpha
 // as RGBA5551 (the Wii's CMPR, RGB565 and most RGB5A3 hold no more), anything else as RGBA8.
 // The decoded RGBA8 of every texture filled the linear heap in Good Egg (CIA 0.10.14).
 static GPU_TEXCOLOR textureFormat(const unsigned long* pPixels, unsigned count) {
-    bool grey = true, opaque = true, binaryAlpha = true;
+    // Bits found set in any texel. A test for each texel would cost more than the sums.
+    u32 colour = 0, translucent = 0, partial = 0, eightBits = 0;
     for (unsigned i = 0; i < count; i++) {
-        u32 p = pPixels[i];
-        u32 r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
-        grey = grey && r == g && g == b;
-        opaque = opaque && a == 0xFF;
-        binaryAlpha = binaryAlpha && (a == 0 || a == 0xFF);
+        const u32 p = pPixels[i];
+        colour |= p ^ (p << 8);      // top half: red against green, green against blue
+        translucent |= ~p;           // low byte: alpha under 255
+        partial |= (p & 0xFF) + 1;   // bits 1 to 7: alpha neither 0 nor 255
+        eightBits |= p ^ (p >> 4);   // the halves of each byte: what 4 bits a channel expand to
     }
-    if (grey) {
-        return opaque ? GPU_L8 : GPU_LA8;
+    const bool opaque = (translucent & 0xFF) == 0;
+    if ((colour >> 16) == 0) {
+        return opaque ? GPU_L8 : (eightBits & 0x0F0F0F0F) == 0 ? GPU_LA4 : GPU_LA8;
     }
-    return opaque ? GPU_RGB565 : binaryAlpha ? GPU_RGBA5551 : GPU_RGBA8;
+    return opaque ? GPU_RGB565 : (partial & 0xFE) == 0 ? GPU_RGBA5551 : GPU_RGBA8;
 }
 
 // Texels are stored in 8x8 tiles, Morton order inside a tile (RGBA8 as 0xRRGGBBAA little-endian
-// words, the 16-bit formats as little-endian halfwords, LA8 with the alpha in the low byte). The
-// GPU samples the first row in memory at t = 1 (images are stored bottom-up), while the Wii
-// samples its top row at t = 0, so image row y goes to memory row (potHeight - 1 - y). Seen on the
-// strap screen, a single large texture that was shown upside down and cut.
-static void storeTexels(void* data, GPU_TEXCOLOR format, const unsigned long* pPixels, unsigned width, unsigned height, unsigned potWidth,
-                        unsigned potHeight) {
-    u32 tilesPerRow = potWidth / 8;
+// words, the 16-bit formats as little-endian halfwords, LA8 with the alpha in the low byte,
+// LA4 with it in the low half, as texreduce.py writes it). The GPU samples the first row in
+// memory at t = 1 (images are stored bottom-up), while the Wii samples its top row at t = 0, so
+// image row y goes to memory row (potHeight - 1 - y). Seen on the strap screen, a single large
+// texture that was shown upside down and cut.
+//
+// Each format has a loop of its own (storeAs, with the format a constant), which stores 8 texels
+// at known places of their tile. Choosing the format and computing the place for each texel cost
+// most of the time of a new texture.
+static inline __attribute__((always_inline)) void storeTexel(void* data, GPU_TEXCOLOR format,
+                                                             u32 index, u32 p) {
+    const u32 r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
+    switch (format) {
+    case GPU_L8:
+        ((u8*)data)[index] = (u8)r;
+        break;
+    case GPU_LA4:
+        ((u8*)data)[index] = (u8)((r & 0xF0) | (a >> 4));
+        break;
+    case GPU_LA8:
+        ((u16*)data)[index] = (u16)((r << 8) | a);
+        break;
+    case GPU_RGB565:
+        ((u16*)data)[index] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+        break;
+    case GPU_RGBA5551:
+        ((u16*)data)[index] =
+            (u16)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (a >> 7));
+        break;
+    default:
+        ((u32*)data)[index] = p;
+        break;
+    }
+}
+
+static inline __attribute__((always_inline)) void storeAs(
+    void* data, GPU_TEXCOLOR format, u32 size, const unsigned long* pPixels, unsigned width,
+    unsigned height, unsigned potWidth, unsigned potHeight) {
     for (u32 y = 0; y < height; y++) {
-        u32 row = potHeight - 1 - y;
-        for (u32 x = 0; x < width; x++) {
-            u32 tile = (row / 8) * tilesPerRow + (x / 8);
-            u32 index = tile * 64 + mortonOffset(x & 7, row & 7);
-            u32 p = pPixels[y * width + x];
-            u32 r = p >> 24, g = (p >> 16) & 0xFF, b = (p >> 8) & 0xFF, a = p & 0xFF;
-            switch (format) {
-            case GPU_L8:
-                ((u8*)data)[index] = (u8)r;
-                break;
-            case GPU_LA8:
-                ((u16*)data)[index] = (u16)((r << 8) | a);
-                break;
-            case GPU_RGB565:
-                ((u16*)data)[index] = (u16)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
-                break;
-            case GPU_RGBA5551:
-                ((u16*)data)[index] = (u16)(((r >> 3) << 11) | ((g >> 3) << 6) | ((b >> 3) << 1) | (a >> 7));
-                break;
-            default:
-                ((u32*)data)[index] = p;
-                break;
+        const u32 row = potHeight - 1 - y;
+        // Where the row starts in its first tile. The next tile is 64 texels on.
+        u8* out = (u8*)data + ((row / 8) * potWidth * 8 + mortonOffset(0, row & 7)) * size;
+        u32 x = 0;
+        for (; x + 8 <= width; x += 8, pPixels += 8, out += 64 * size) {
+#pragma GCC unroll 8
+            for (u32 k = 0; k < 8; k++) {
+                storeTexel(out, format, mortonOffset(k, 0), pPixels[k]);
             }
         }
+        for (; x < width; x++) {
+            storeTexel(out, format, mortonOffset(x & 7, 0), *pPixels++);
+        }
+    }
+}
+
+static void storeTexels(void* data, GPU_TEXCOLOR format, const unsigned long* pPixels,
+                        unsigned width, unsigned height, unsigned potWidth, unsigned potHeight) {
+    switch (format) {
+    case GPU_L8:
+        storeAs(data, GPU_L8, 1, pPixels, width, height, potWidth, potHeight);
+        break;
+    case GPU_LA4:
+        storeAs(data, GPU_LA4, 1, pPixels, width, height, potWidth, potHeight);
+        break;
+    case GPU_LA8:
+        storeAs(data, GPU_LA8, 2, pPixels, width, height, potWidth, potHeight);
+        break;
+    case GPU_RGB565:
+        storeAs(data, GPU_RGB565, 2, pPixels, width, height, potWidth, potHeight);
+        break;
+    case GPU_RGBA5551:
+        storeAs(data, GPU_RGBA5551, 2, pPixels, width, height, potWidth, potHeight);
+        break;
+    default:
+        storeAs(data, GPU_RGBA8, 4, pPixels, width, height, potWidth, potHeight);
+        break;
     }
 }
 
@@ -683,14 +824,13 @@ void* hostGfxTextureCreate(const unsigned long* pPixels, unsigned width, unsigne
         free(tex);
         return NULL;
     }
-    sFrameOps.textures++;
     memset(tex->data, 0, tex->size);
     storeTexels(tex->data, format, pPixels, width, height, potWidth, potHeight);
-    GSPGPU_FlushDataCache(tex->data, tex->size);
+    writeBack(tex->data, tex->size);
 
     C3D_TexSetWrap(tex, wrapMode(wrapS), wrapMode(wrapT));
     C3D_TexSetFilter(tex, linear ? GPU_LINEAR : GPU_NEAREST, minLinear ? GPU_LINEAR : GPU_NEAREST);
-    return tex;
+    return newTexture(tex);
 }
 
 // ##############################################################################################
@@ -714,20 +854,19 @@ void* hostGfxTextureCreateMipmap(const unsigned long* pPixels, unsigned width, u
         free(tex);
         return NULL;
     }
-    sFrameOps.textures++;
     const unsigned long* level = pPixels;
     for (unsigned l = 0; l < levels; l++) {
         const unsigned w = width >> l, h = height >> l;
         storeTexels(C3D_Tex2DGetImagePtr(tex, (int)l, NULL), format, level, w, h, w, h);
         level += w * h;
     }
-    GSPGPU_FlushDataCache(tex->data, tex->size);
+    writeBack(tex->data, tex->size);
 
     C3D_TexSetWrap(tex, wrapMode(wrapS), wrapMode(wrapT));
     C3D_TexSetFilter(tex, linear ? GPU_LINEAR : GPU_NEAREST, minLinear ? GPU_LINEAR : GPU_NEAREST);
     C3D_TexSetFilterMipmap(tex, mipLinear ? GPU_LINEAR : GPU_NEAREST);
     C3D_TexSetLodBias(tex, lodBias);
-    return tex;
+    return newTexture(tex);
 }
 
 void* hostGfxTextureCreateNative(const void* pData, int nativeFormat, unsigned width, unsigned height, int wrapS, int wrapT, int linear,
@@ -738,15 +877,15 @@ void* hostGfxTextureCreateNative(const void* pData, int nativeFormat, unsigned w
         free(tex);
         return NULL;
     }
-    sFrameOps.textures++;
     memcpy(tex->data, pData, tex->size);
-    GSPGPU_FlushDataCache(tex->data, tex->size);
+    writeBack(tex->data, tex->size);
     C3D_TexSetWrap(tex, wrapMode(wrapS), wrapMode(wrapT));
     C3D_TexSetFilter(tex, linear ? GPU_LINEAR : GPU_NEAREST, minLinear ? GPU_LINEAR : GPU_NEAREST);
-    return tex;
+    return newTexture(tex);
 }
 
 void hostGfxTextureDestroy(void* texture) {
+    forgetNewTexture(texture);
     if (sPendingDeleteCount < MAX_PENDING_DELETES) {
         sPendingDeletes[sPendingDeleteCount++] = texture;
     } else if (!sPendingDeleteOverflowReported) {
@@ -756,6 +895,7 @@ void hostGfxTextureDestroy(void* texture) {
 }
 
 void hostGfxTextureDestroyNow(void* texture) {
+    forgetNewTexture(texture);
     C3D_TexDelete((C3D_Tex*)texture);
     free(texture);
 }
@@ -764,9 +904,9 @@ void hostGfxTextureDestroyNow(void* texture) {
 // # Frame pacing                                                                               #
 // #                                                                                            #
 // # Whether the next loop draws, and the detail level (hostPerfDetail) the rest of the port    #
-// # lowers its work by while the game runs behind: actors clip nearer, fewer particles. With a #
+// # lowers its work by while the game runs behind: fewer particles and ribbon points. With a   #
 // # drawn and an undrawn loop together over 41 ms, one loop in three is drawn, until they are  #
-// # under 37 ms again (DETAILS.md, section 7).                                                 #
+// # under 37 ms again (DETAILS.md, section 7). With 96 MB: HOST_GFX_THIRD_ENTER_LOW_MS below.  #
 // ##############################################################################################
 static void beginFrame(void);
 
@@ -799,7 +939,7 @@ void hostGfxDrawNextFrame(void) {
 }
 
 float hostPerfDetail(void) {
-    return sPerfDetail;
+    return sInJob ? sDrawnDetail : sPerfDetail;
 }
 
 // At the end of a frame: whether the next loop draws, and the detail level. The next loop begins
@@ -809,10 +949,19 @@ static unsigned long sPacingLoops, sPacingDrawn, sPacingLate;
 static unsigned long sPacingVBlank = ~0ul;
 // The game's speed before its smoothness: with a drawn loop and an undrawn one together over about
 // 41 ms (under 80% of its speed; the observatory: 67 ms, at 42-61%), one loop in three is drawn,
-// until the two are under 37 ms. They are measured whichever is in use. Not with 96 MB, which has
-// its own limit (HOST_GFX_LATE_FRAME_LOW_VBLANKS).
+// until the two are under 37 ms. They are measured whichever is in use.
 #define HOST_GFX_THIRD_ENTER_MS 41.0f
 #define HOST_GFX_THIRD_LEAVE_MS 37.0f
+// With 96 MB (light mode) one loop in two is drawn while a drawn and an undrawn one fit 2
+// retraces, else one in three, always at that beat. Until CIA 0.25.45 a loop drew when it began
+// within HOST_GFX_LATE_MS of a retrace, or 8 retraces after the last picture. A game that is
+// always behind begins its loops anywhere in the retrace, so that was chance: 1 to 8 game steps
+// passed between two pictures, and the motion jerked. In a simulation with the festival's loops
+// (33 and 11 ms) pictures came every 65 ms +- 29, and at this beat every 55 +- 8, 3 steps each,
+// at the same game speed. The loops count without their idle time: with the wait for the retrace
+// two loops never take less than 33 ms, and a light scene would stay at one in three.
+#define HOST_GFX_THIRD_ENTER_LOW_MS 32.0f
+#define HOST_GFX_THIRD_LEAVE_LOW_MS 30.0f
 static float sDrawnLoopMs = 16.7f, sUndrawnLoopMs = 16.7f;
 static unsigned long sUndrawnLoops;
 static bool sDrawOneInThree;
@@ -825,6 +974,11 @@ static bool sDrawOneInThree;
 // the game at 81-85%); one in four should bring it to about 90%.
 #define HOST_GFX_FOURTH_ENTER_MS 58.0f
 #define HOST_GFX_FOURTH_LEAVE_MS 52.0f
+// With 96 MB only when far behind (the 3 loops over 71 ms, under 70% of the game's speed), as a
+// picture takes longer there. The Comet Observatory: 67 ms drawn and 15 undrawn, the game at 57%
+// with 11.3 pictures a second (CIA 0.25.62 log). One in four should bring it to 67% with 10.1.
+#define HOST_GFX_FOURTH_ENTER_LOW_MS 71.0f
+#define HOST_GFX_FOURTH_LEAVE_LOW_MS 64.0f
 static bool sDrawOneInFour;
 
 void hostGfxLogPacing(void) {
@@ -848,9 +1002,10 @@ static void planNextFrame(void) {
     sPacingLate += sLoopLate;
 
     const unsigned long next = hostVBlankCount() + (sLoopLate ? 0 : 1);
-    const unsigned long lateVBlanks = hostLowMemory() ? HOST_GFX_LATE_FRAME_LOW_VBLANKS : HOST_GFX_LATE_FRAME_VBLANKS;
-    const unsigned long since = sLastBeginVBlank == ~0ul ? lateVBlanks : next - sLastBeginVBlank;
-    sNextFrameDrawn = since >= lateVBlanks || (since >= HOST_GFX_FRAME_VBLANKS && !sLoopLate);
+    const unsigned long since =
+        sLastBeginVBlank == ~0ul ? HOST_GFX_LATE_FRAME_VBLANKS : next - sLastBeginVBlank;
+    sNextFrameDrawn = since >= HOST_GFX_LATE_FRAME_VBLANKS ||
+                      (since >= HOST_GFX_FRAME_VBLANKS && !sLoopLate);
 
     if (sSkipFrame) {
         sUndrawnLoopMs += (sLoopMs - sUndrawnLoopMs) * 0.125f;
@@ -860,12 +1015,19 @@ static void planNextFrame(void) {
         sUndrawnLoops = 0;
     }
     const float twoLoopsMs = sDrawnLoopMs + sUndrawnLoopMs;
-    sDrawOneInThree = !hostLowMemory() && (sDrawOneInThree ? twoLoopsMs >= HOST_GFX_THIRD_LEAVE_MS : twoLoopsMs > HOST_GFX_THIRD_ENTER_MS);
+    const bool low = OLD3DS_LIGHT_MODE();
+    const float enterMs = low ? HOST_GFX_THIRD_ENTER_LOW_MS : HOST_GFX_THIRD_ENTER_MS;
+    const float leaveMs = low ? HOST_GFX_THIRD_LEAVE_LOW_MS : HOST_GFX_THIRD_LEAVE_MS;
+    sDrawOneInThree = sDrawOneInThree ? twoLoopsMs >= leaveMs : twoLoopsMs > enterMs;
     const float threeLoopsMs = sDrawnLoopMs + 2.0f * sUndrawnLoopMs;
+    const float fourthEnterMs = low ? HOST_GFX_FOURTH_ENTER_LOW_MS : HOST_GFX_FOURTH_ENTER_MS;
+    const float fourthLeaveMs = low ? HOST_GFX_FOURTH_LEAVE_LOW_MS : HOST_GFX_FOURTH_LEAVE_MS;
     sDrawOneInFour = sDrawOneInThree &&
-                     (sDrawOneInFour ? threeLoopsMs >= HOST_GFX_FOURTH_LEAVE_MS : threeLoopsMs > HOST_GFX_FOURTH_ENTER_MS);
+                     (sDrawOneInFour ? threeLoopsMs >= fourthLeaveMs : threeLoopsMs > fourthEnterMs);
     if (sDrawOneInThree) {
         sNextFrameDrawn = sUndrawnLoops >= (sDrawOneInFour ? 3u : 2u);
+    } else if (low) {
+        sNextFrameDrawn = sUndrawnLoops >= 1;
     }
     if (sDrawNextFrame) {
         sNextFrameDrawn = true;  // its views are calculated (GameScene::calcAnim)
@@ -886,7 +1048,7 @@ static void planNextFrame(void) {
 // # the GPU has finished.                                                                      #
 // ##############################################################################################
 unsigned long hostGfxFrameId(void) {
-    return sGpuFrameEndCount + 1;
+    return (sInJob ? sDrawnFrame : sGpuFrameEndCount) + 1;
 }
 
 unsigned long hostGfxCompletedFrameId(void) {
@@ -897,14 +1059,15 @@ unsigned long hostGfxLinearFree(void) {
     return (unsigned long)linearSpaceFree();
 }
 
-// Called when C3D_FrameBegin succeeds, that is when the GPU has finished every submitted frame:
-// textures released since the previous call can no longer be read by it.
-static void deletePendingTextures(void) {
-    for (int i = 0; i < sPendingDeleteCount; i++) {
+// The first count textures released: those the GPU can no longer read (waitForGpu).
+static void deletePendingTextures(int count) {
+    for (int i = 0; i < count; i++) {
         C3D_TexDelete(sPendingDeletes[i]);
         free(sPendingDeletes[i]);
     }
-    sPendingDeleteCount = 0;
+    sPendingDeleteCount -= count;
+    memmove(sPendingDeletes, sPendingDeletes + count,
+            sPendingDeleteCount * sizeof(sPendingDeletes[0]));
 }
 
 // ##############################################################################################
@@ -953,8 +1116,59 @@ void hostGfxSaveTexture(void* texture, const char* path) {
 // # GPU_BUSY_TIMEOUT_MS. A frame that begins frees the textures released before it, empties    #
 // # the persistent arena if it was full, clears the target and forgets the state last sent:    #
 // # the first draw sends it in full.                                                           #
+// #                                                                                            #
+// # Core 0 waits neither for the GPU to finish the last frame nor for the worker to end it:    #
+// # the start is an op too (runFrameBegin), and core 0 goes on with the frame's draws. It      #
+// # waits (waitForGpu) where it needs what the last frame's draws read: to write over their    #
+// # vertices, free their textures or read the copy of the frame buffer. In the attack on the   #
+// # festival both waits, at every start, took 250 ms of every 2350 (CIA 0.25.59 log).          #
 // ##############################################################################################
 #define GPU_BUSY_TIMEOUT_MS 2000
+// The frame's own vertices and indices go after the last frame's when that ended before these
+// (most take fewer than 1000 vertices), else from the start.
+#define FRAME_FEW_VERTICES 4096
+#define FRAME_FEW_INDICES 16384
+
+static bool sStartPending;  // the last start may not have run yet: the GPU may still draw
+static u32 sStartOp;
+static unsigned long sStartEnds;  // frames ended before it
+static int sStartDeletes;         // textures released before it
+static u32 sLastTransient[2], sLastIndices[2];  // the last frame's own, from and to
+static void recordFrameBegin(void);
+static void waitForRun(u32 seq);
+
+// Core 0: until the GPU has finished the last frame.
+static void waitForGpu(void) {
+    if (!sStartPending) {
+        return;
+    }
+    const unsigned long long start = hostGetTick();
+    waitForRun(sStartOp + 1);
+    sGpuWaitTicks += hostGetTick() - start;
+    sStartPending = false;
+    if (sGpuBusyFrames != 0) {
+        return;  // it never did
+    }
+    if (sStartEnds != 0) {
+        float gpuMs = C3D_GetDrawingTime();
+        sGpuDrawMsSum += gpuMs;
+        sGpuDrawMsMax = gpuMs > sGpuDrawMsMax ? gpuMs : sGpuDrawMsMax;
+        sGpuDrawSamples++;
+    }
+    sCompletedFrames = sStartEnds;
+    deletePendingTextures(sStartDeletes);
+}
+
+void hostGfxWaitForGpu(void) {
+    waitForGpu();
+}
+
+// Core 0, about to write count of the frame's vertices or indices.
+static void beforeWriting(u32 from, u32 count, const u32* last) {
+    if (from < last[1] && from + count > last[0]) {
+        waitForGpu();
+    }
+}
 
 static void beginFrame(void) {
     if (sInFrame) {
@@ -970,12 +1184,10 @@ static void beginFrame(void) {
     // A frame planned as undrawn has no view calculation (GameScene::calcAnim): it is not drawn.
     sSkipFrame = hostDebugTurbo() || !sNextFrameDrawn || vblank == sLastFrameVBlank ||
                  (sLastBeginVBlank != ~0ul && vblank - sLastBeginVBlank < HOST_GFX_FRAME_VBLANKS);
-#if SMG_SHOWCASE
     // Submit an initial clear even while the title scene is still loading.
-    if (sGpuFrameEndCount == 0) {
+    if (gHostShowcase && sGpuFrameEndCount == 0) {
         sSkipFrame = false;
     }
-#endif
     if (sShotNextFrame[0] != '\0' && sNextFrameDrawn) {
         // A frame to screenshot is always drawn.
         memcpy(sShotRequested, sShotNextFrame, sizeof(sShotRequested));
@@ -991,108 +1203,31 @@ static void beginFrame(void) {
     if (sSkipFrame) {
         return;
     }
-    // Citro3D is the render worker's while it runs: the frame begins once it is idle, with the
-    // last drawn frame's draws and end (OP_FRAME_END) done. This is core 0's one wait for it in a
-    // drawn loop, and the GPU is waited for right after anyway.
-    renderIdle();
-
+    waitForGpu();  // for the start before this one: no more than 2 frames are under way
     sLastBeginVBlank = vblank;
-    sTarget = sOutputTarget;
-    // The loading screen (loading.c) writes the top screen itself until the first scene starts:
-    // meanwhile the frames drawn here do not go there (linked again once it lets go).
-    {
-        static bool sTopUnlinked;
-        const bool loading = hostLoadingOwnsTop() != 0;
-        if (loading != sTopUnlinked) {
-            C3D_RenderTargetSetOutput(loading ? NULL : sOutputTarget, GFX_TOP, GFX_LEFT, DISPLAY_TRANSFER_FLAGS);
-            sTopUnlinked = loading;
-        }
-    }
-    unsigned long long waitStart = hostGetTick();
-    hostDebugTrace("Citro3D FrameBegin", sFrameNumber, hostVBlankCount(), 0);
-    // Wait for the GPU to finish the previous frame (about 38 ms in Good Egg) rather than drop
-    // this one: a dropped frame threw away the game's whole update and draw (about 100 ms of CPU,
-    // every other frame in CIA 0.10.15). Only a GPU stuck for GPU_BUSY_TIMEOUT_MS drops it.
-    bool begun = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
-    while (!begun && hostGetTick() - waitStart < hostGetTickFrequency() / 1000 * GPU_BUSY_TIMEOUT_MS) {
-        svcSleepThread(250000);
-        begun = C3D_FrameBegin(C3D_FRAME_NONBLOCK);
-    }
-    if (!begun) {
-        sGpuWaitTicks += hostGetTick() - waitStart;
-        sGpuBusyFrames++;
-        sSkipFrame = true;
-        hostDebugTrace("Citro3D queue busy", sFrameNumber, hostVBlankCount(), sGpuBusyFrames);
-        if (sGpuBusyFrames == 30) {
-            reportGpuStall();
-        }
-        if (sGpuBusyFrames == 1 || sGpuBusyFrames % 60 == 0) {
-            hostLog("gfx: skipping frame, Citro3D queue still busy (%lu dropped), begin successes %lu, ends %lu\n",
-                    sGpuBusyFrames, sGpuFrameBeginCount, sGpuFrameEndCount);
-            logGpuProgress("frame begin busy");
-        }
-        return;
-    }
-    sGpuWaitTicks += hostGetTick() - waitStart;
-    sLastKickTick = hostGetTick();
-    if (sGpuFrameEndCount != 0) {
-        float gpuMs = C3D_GetDrawingTime();
-        sGpuDrawMsSum += gpuMs;
-        sGpuDrawMsMax = gpuMs > sGpuDrawMsMax ? gpuMs : sGpuDrawMsMax;
-        sGpuDrawSamples++;
-    }
-    hostDebugTrace("Citro3D FrameBegin returned", sFrameNumber, (unsigned long)(hostGetTick() - waitStart), 0);
-    sGpuFrameBeginCount++;
-    sCompletedFrames = sGpuFrameEndCount;
-    deletePendingTextures();
-    memset(&sFrameOps, 0, sizeof(sFrameOps));
-    sDrawRecordCount = 0;
-    sDrawsSinceSplit = 0;
-    sFrameCmdBase = gpuCmdBuf;
-    if (sGpuFrameBeginCount <= 4) {
-        hostLog("gfx: Citro3D FrameBegin success #%lu frame %lu vblank %lu\n", sGpuFrameBeginCount,
-                sFrameNumber, hostVBlankCount());
-        logGpuProgress("frame begin success");
-    }
-    if (sGpuBusyFrames != 0) {
-        hostLog("gfx: Citro3D queue resumed after %lu dropped frames\n", sGpuBusyFrames);
-        sGpuBusyFrames = 0;
-        logGpuProgress("queue resumed");
-    }
-    if (sShotPending[0] != '\0') {
-        saveShot(sShotPending);
-        sShotPending[0] = '\0';
-    }
-    C3D_RenderTargetClear(sTarget, C3D_CLEAR_ALL, sBlackScreen ? 0x000000FF : sClearColor, 0);
-    C3D_FrameDrawOn(sTarget);
-    C3D_SetViewport(0, 0, 240, 400);
-    sTransientUsed = sTransientFlushed = sTransientPublished = 0;
-    sIndexCount = sIndicesFlushed = sIndicesPublished = 0;
-    sJobTransientUsed = sJobTransientFlushed = sJobIndexUsed = sJobIndexFlushed = 0;
     sNativeDrawsThisFrame = 0;
-    sDrawCallsThisFrame = 0;
     sDroppedDrawsThisFrame = 0;
     sNativeBudgetReported = false;
-    sBoundWindow = -1;
+    sLastTransient[0] = sTransientFrom;
+    sLastTransient[1] = sTransientUsed;
+    sTransientFrom = sTransientUsed = sTransientUsed < FRAME_FEW_VERTICES ? sTransientUsed : 0;
+    sLastIndices[0] = sIndicesFrom;
+    sLastIndices[1] = sIndexCount;
+    sIndicesFrom = sIndexCount = sIndexCount < FRAME_FEW_INDICES ? sIndexCount : 0;
+    sStartEnds = sGpuFrameEndCount;
+    sStartDeletes = sPendingDeleteCount;
+    recordFrameBegin();
+    sArenaFrame++;
+    sWindowsLeft = false;
     if (sArenaResetPending) {
-        // The GPU has finished the previous frame: the cached vertices can go.
-        sArenaPeakVertices = sPersistentUsed > sArenaPeakVertices ? sPersistentUsed : sArenaPeakVertices;
-        sArenaPeakIndices = sPersistentIndexUsed > sArenaPeakIndices ? sPersistentIndexUsed : sArenaPeakIndices;
-        sArenaPeakCompact = sCompactUsed > sArenaPeakCompact ? sCompactUsed : sArenaPeakCompact;
-        sArenaPeakBytes = sArenaPoolUsed > sArenaPeakBytes ? sArenaPoolUsed : sArenaPeakBytes;
+        // Once the GPU has finished the last frame the cached vertices can go.
+        waitForGpu();
         sArenaResetPending = false;
-        sPersistentUsed = 0;
-        sCompactUsed = 0;
-        sWindowCount = 0;
-        sArenaPoolUsed = 0;
-        sOpenWindow[0] = sOpenWindow[1] = -1;
-        sPersistentIndexUsed = 0;
+        for (u32 w = 0; w < ARENA_MAX_WINDOWS; w++) {
+            sWindows[w].bytes = sWindows[w].epoch = 0;
+        }
         sArenaEpoch++;
     }
-    sLastStateValid = false;
-    sStencilAppliedValid = false;
-    sMode = MODE_NONE;  // uniforms are sent again in full
-    sTransformValid = false;
 }
 
 // ##############################################################################################
@@ -1102,6 +1237,14 @@ static void beginFrame(void) {
 // # destination alpha (the alpha written to the frame buffer is a constant) becomes one more   #
 // # stage that replaces the alpha with it.                                                     #
 // ##############################################################################################
+// The stages past stageCount are whatever they were (rvlNativeDrawSubmit does not copy them).
+static bool isSameState(const HostGfxState* pOne, const HostGfxState* pTwo) {
+    const size_t used = offsetof(HostGfxState, stages) + pOne->stageCount * sizeof(HostGfxStage);
+    return memcmp(pOne, pTwo, used) == 0 &&
+           memcmp(pOne->scissor, pTwo->scissor,
+                  sizeof(HostGfxState) - offsetof(HostGfxState, scissor)) == 0;
+}
+
 static u32 effectiveStageCount(const HostGfxState* pState) {
     u32 count = pState->stageCount;
     if (pState->dstAlphaEnable && count < HOST_GFX_STAGES) {
@@ -1140,12 +1283,21 @@ void hostGfxClearAgain(void) {
 }
 
 void hostGfxClearFrame(unsigned long clearColor) {
+    const bool begins = !sInFrame;
     beginFrame();
     if (sSkipFrame) {
         return;
     }
+    // The game clears at the start of every picture, and the start does it already
+    // (runFrameBegin). To clear again here core 0 had to finish the last picture itself: a
+    // quarter of its draws and the 8 ms of the GPU (Old 3DS, CIA 0.25.68 log).
+    if (begins && clearColor == (sBlackScreen ? 0x000000FF : sClearColor)) {
+        return;
+    }
     renderIdle();
-    C3D_RenderTargetClear(sTarget, C3D_CLEAR_ALL, clearColor, 0);
+    if (!sFrameLost) {
+        C3D_RenderTargetClear(sTarget, C3D_CLEAR_ALL, clearColor, 0);
+    }
 }
 
 static void applyStages(const HostGfxState* pState) {
@@ -1328,6 +1480,10 @@ static u32 diagnosticFloatBits(const float* value) {
     return bits;
 }
 
+static const u32* sDrawnList;  // the command list Citro3D's own C3D_DrawElements drew in
+static u32 sBufferBase;        // where its indices count from
+void hostGpuDrawElements(int primitive, u32 count, u32 place);  // gpu_commands.c
+
 static void drawElements(GPU_Primitive_t primitive, u32 count, const u16* indices) {
     if (SMG_DIAG_FIRST_DRAW_ONLY && sFrameNumber == 1 && sDiagnosticDrawInputCount++ == 0) {
         C3D_BufInfo* info = C3D_GetBufInfo();
@@ -1396,7 +1552,13 @@ static void drawElements(GPU_Primitive_t primitive, u32 count, const u16* indice
         }
         sDrawsSinceSplit++;
     }
-    C3D_DrawElements(primitive, count, C3D_UNSIGNED_SHORT, indices);
+    if (sDrawnList != gpuCmdBuf) {  // the first of this list
+        sDrawnList = gpuCmdBuf;
+        sBufferBase = C3D_GetBufInfo()->base_paddr;  // marks them to be sent, as all is then
+        C3D_DrawElements(primitive, count, C3D_UNSIGNED_SHORT, indices);
+    } else {
+        hostGpuDrawElements(primitive, count, osConvertVirtToPhys(indices) - sBufferBase);
+    }
 }
 
 static void flushPendingDraw(void) {
@@ -1409,6 +1571,9 @@ static void flushPendingDraw(void) {
 }
 
 void hostGfxSetBlack(int black) {
+    if (sBlackScreen == (black != 0)) {
+        return;
+    }
     renderIdle();  // the worker's merged draw reads it
     sBlackScreen = black != 0;
 }
@@ -1441,9 +1606,9 @@ static void setStencilAmbient(const StencilState* s) {
 // ##############################################################################################
 // # Vertex arena                                                                               #
 // #                                                                                            #
-// # Allocating arena vertices and indices. Persistent allocations never straddle a window and  #
-// # skip the transient part; when the arena or the persistent indices are full, the request    #
-// # fails and the arena is emptied at the next frame's start (the caller uploads again then).  #
+// # Allocating arena vertices and indices. Persistent ones take a window (The pieces of the    #
+// # kept models): when none has room and none is idle, the request fails and the arena is      #
+// # emptied at the next frame's start (the caller uploads again then).                         #
 // # Transient vertices fail while the frame is dropped: the GPU may still read the last        #
 // # frame's.                                                                                   #
 // ##############################################################################################
@@ -1483,57 +1648,98 @@ static void bindWindow(int window, int swap) {
     sBoundSwap = swap;
 }
 
-// A persistent allocation of count vertices of stride bytes: in the open window of that size, or
-// in a new one cut from the pool. Sets *ppOut to the first's bytes.
-static unsigned long allocPersistent(unsigned long count, u32 stride, u8** ppOut) {
-    const int form = stride == sizeof(HostGfxModelVertex) ? 0 : 1;
-    int w = sOpenWindow[form];
-    if (w < 0 || sWindows[w].used + count > sWindows[w].capacity) {
-        u32 capacity = count > ARENA_SLICE ? count : ARENA_SLICE;
-        const u32 room = (sArenaPoolBytes - sArenaPoolUsed) / stride;
-        if (capacity > room) {
-            capacity = room;  // the last window takes what is left
+// A new window over pieces in a row with room for bytes, or NULL.
+static ArenaWindow* cutWindow(u32 bytes, u32 stride) {
+    const u32 wanted = (bytes + ARENA_PIECE - 1) / ARENA_PIECE;
+    for (u32 p = 0; p + wanted <= sArenaPieces;) {
+        if (sWindows[p].bytes != 0) {
+            p += sWindows[p].bytes / ARENA_PIECE;
+            continue;
         }
-        if (sWindowCount >= ARENA_MAX_WINDOWS || capacity < count) {
-            // Full: emptied at the start of the next drawn frame (the GPU has finished with it then).
-            if (!sArenaResetPending) {
-                sArenaFullVertices++;
+        u32 free = 1;
+        while (free < wanted && sWindows[p + free].bytes == 0) {
+            free++;
+        }
+        if (free < wanted) {
+            p += free;
+            continue;
+        }
+        // Its number's low byte is no other window's: native_clip.cpp finds grids by it.
+        for (u32 w = 0; w < sArenaPieces; w++) {
+            if (w == 0) {
+                sLastEpoch++;
             }
+            if (sLastEpoch == 0 || ((sWindows[w].epoch ^ sLastEpoch) & 0xFF) == 0) {
+                w = ~0u;  // from the start again with the next number
+            }
+        }
+        sWindows[p] = (ArenaWindow){sArenaPool + p * ARENA_PIECE, 0, stride,
+                                    wanted * ARENA_PIECE, 0, sLastEpoch, sArenaFrame};
+        return &sWindows[p];
+    }
+    return NULL;
+}
+
+// Gives back the pieces of the window drawn longest ago. False when all were drawn lately.
+static bool freeIdleWindow(void) {
+    ArenaWindow* oldest = NULL;
+    for (u32 w = 0; w < sArenaPieces; w++) {
+        if (sWindows[w].bytes != 0 && sArenaFrame - sWindows[w].lastDrawn > ARENA_IDLE_FRAMES &&
+            (oldest == NULL ||
+             sArenaFrame - sWindows[w].lastDrawn > sArenaFrame - oldest->lastDrawn)) {
+            oldest = &sWindows[w];
+        }
+    }
+    if (oldest != NULL) {
+        oldest->bytes = oldest->epoch = 0;
+        sWindowsFreed++;
+        sWindowsLeft = true;
+    }
+    return oldest != NULL;
+}
+
+unsigned long hostGfxArenaAllocKept(unsigned long count, unsigned long indexCount, int compact,
+                                    unsigned char** ppOut, unsigned short** ppIndices) {
+    beginFrame();
+    const u32 stride = compact ? HOST_GFX_COMPACT_VERTEX : sizeof(HostGfxModelVertex);
+    const u32 indexBytes = (indexCount * sizeof(u16) + 3) & ~3u;
+    const u32 bytes = count * stride + indexBytes;
+    if (count == 0 || count > ARENA_WINDOW || indexCount > sArenaPieces * ARENA_PIECE / 2 ||
+        bytes > sArenaPieces * ARENA_PIECE) {
+        return HOST_GFX_NO_ARENA;
+    }
+    ArenaWindow* win = NULL;
+    for (u32 w = 0; w < sArenaPieces && win == NULL; w++) {
+        ArenaWindow* open = &sWindows[w];
+        if (open->bytes != 0 && open->stride == stride && open->used + count <= ARENA_WINDOW &&
+            open->used * stride + open->indexBytes + bytes <= open->bytes) {
+            win = open;
+        }
+    }
+    while (win == NULL && (win = cutWindow(bytes, stride)) == NULL) {
+        if (!freeIdleWindow()) {
+            // Emptied at the start of the next drawn frame (the GPU has finished with it then).
+            sArenaEmptied += !sArenaResetPending;
             sArenaResetPending = true;
             return HOST_GFX_NO_ARENA;
         }
-        w = (int)sWindowCount++;
-        sWindows[w].base = sArenaPool + sArenaPoolUsed;
-        sWindows[w].capacity = capacity;
-        sWindows[w].used = 0;
-        sWindows[w].stride = stride;
-        sArenaPoolUsed += capacity * stride;
-        sOpenWindow[form] = w;
     }
-    ArenaWindow* win = &sWindows[w];
     const u32 first = win->used;
     win->used += count;
-    u8* bytes = win->base + first * stride;
-    const u32 lo = (u32)(bytes - sArenaPool), hi = lo + count * stride;
+    win->indexBytes += indexBytes;
+    win->lastDrawn = sArenaFrame;
+    *ppOut = win->base + first * stride;
+    *ppIndices = (u16*)(win->base + win->bytes - win->indexBytes);
+    const u32 lo = (u32)(*ppOut - sArenaPool), hi = lo + count * stride;
     sPersistentDirtyLo = lo < sPersistentDirtyLo ? lo : sPersistentDirtyLo;
     sPersistentDirtyHi = hi > sPersistentDirtyHi ? hi : sPersistentDirtyHi;
-    sPersistentUsed += count;
-    if (form != 0) {
-        sCompactUsed += count;
-    }
-    *ppOut = bytes;
-    return (unsigned long)w * ARENA_WINDOW + first;
+    const u32 from = (u32)((u8*)*ppIndices - sArenaPool), to = from + indexBytes;
+    sPersistentIndexDirtyLo = from < sPersistentIndexDirtyLo ? from : sPersistentIndexDirtyLo;
+    sPersistentIndexDirtyHi = to > sPersistentIndexDirtyHi ? to : sPersistentIndexDirtyHi;
+    return (unsigned long)(win - sWindows) * ARENA_WINDOW + first;
 }
 
-unsigned long hostGfxArenaAllocCompact(unsigned long count, unsigned char** ppOut) {
-    beginFrame();
-    if (count == 0 || count > ARENA_WINDOW) {
-        return HOST_GFX_NO_ARENA;
-    }
-    return allocPersistent(count, HOST_GFX_COMPACT_VERTEX, ppOut);
-}
-
-unsigned long hostGfxArenaAlloc(unsigned long count, int persistent, HostGfxModelVertex** ppOut) {
+unsigned long hostGfxArenaAlloc(unsigned long count, int kind, HostGfxModelVertex** ppOut) {
     if (!sInJob) {
         beginFrame();  // on core 0 only: a native job runs inside a frame core 0 began
     }
@@ -1541,67 +1747,39 @@ unsigned long hostGfxArenaAlloc(unsigned long count, int persistent, HostGfxMode
         return HOST_GFX_NO_ARENA;
     }
     unsigned long first;
-    if (persistent == HOST_GFX_ARENA_KEEP) {
-        u8* bytes;
-        first = allocPersistent(count, sizeof(HostGfxModelVertex), &bytes);
-        if (first != HOST_GFX_NO_ARENA) {
-            *ppOut = (HostGfxModelVertex*)bytes;
-        }
-        return first;
-    } else {
-        // This frame's vertices: nothing while the frame is dropped (the GPU may still read the
-        // previous frame's).
-        if (sInJob) {
-            // A native job's, on the render worker.
-            // (No sSkipFrame here: the job was taken in a drawn frame, and sSkipFrame is core 0's.)
-            if (sJobTransientUsed + count > ARENA_JOB_TRANSIENT) {
-                static int sJobReports;
-                if (sJobReports < 3) {
-                    sJobReports++;
-                    hostLog("gfx: render worker's transient vertices full (frame %lu)\n", sFrameNumber);
-                }
-                return HOST_GFX_NO_ARENA;
-            }
-            const u32 at = ARENA_TRANSIENT + sJobTransientUsed;
-            *ppOut = &sArena[at];
-            sJobTransientUsed += count;
-            return (unsigned long)ARENA_TRANSIENT_WINDOW * ARENA_WINDOW + at;
-        }
-        u32 limit = persistent == HOST_GFX_ARENA_MODEL_FRAME ? ARENA_TRANSIENT - ARENA_2D_RESERVE : ARENA_TRANSIENT;
-        if (sSkipFrame || sTransientUsed + count > limit) {
-            if (!sSkipFrame) {
-                static int sReports;
-                if (sReports < 3) {
-                    sReports++;
-                    hostLog("gfx: transient vertices full (frame %lu)\n", sFrameNumber);
-                }
-            }
+    if (sInJob) {
+        // A native job's, on the render worker.
+        // (No sSkipFrame here: the job was taken in a drawn frame, and sSkipFrame is core 0's.)
+        const bool keep = kind == HOST_GFX_ARENA_KEEP;
+        if (sJobKeptUsed + sJobTransientUsed + count > ARENA_JOB_TRANSIENT) {
+            sJobKeptFull = true;
             return HOST_GFX_NO_ARENA;
         }
-        *ppOut = &sArena[sTransientUsed];
-        first = (unsigned long)ARENA_TRANSIENT_WINDOW * ARENA_WINDOW + sTransientUsed;
-        sTransientUsed += count;
+        const u32 at = ARENA_TRANSIENT +
+                       (keep ? sJobKeptUsed : ARENA_JOB_TRANSIENT - sJobTransientUsed - count);
+        *(keep ? &sJobKeptUsed : &sJobTransientUsed) += count;
+        *ppOut = &sArena[at];
+        return (unsigned long)ARENA_TRANSIENT_WINDOW * ARENA_WINDOW + at;
     }
-    return first;
-}
-
-unsigned short* hostGfxIndexAlloc(unsigned long count) {
-    if (sPersistentIndexUsed + count > sPersistentIndexSize) {
-        if (!sArenaResetPending) {
-            sArenaFullIndices++;
+    // This frame's vertices: nothing while the frame is dropped (the GPU may still read the
+    // previous frame's).
+    const u32 limit = ARENA_TRANSIENT -
+                      (kind == HOST_GFX_ARENA_MODEL_FRAME ? ARENA_2D_RESERVE : 0);
+    if (sSkipFrame || sTransientUsed + count > limit) {
+        if (!sSkipFrame) {
+            static int sReports;
+            if (sReports < 3) {
+                sReports++;
+                hostLog("gfx: transient vertices full (frame %lu)\n", sFrameNumber);
+            }
         }
-        sArenaResetPending = true;
-        return NULL;
+        return HOST_GFX_NO_ARENA;
     }
-    u32 first = sPersistentIndexUsed;
-    sPersistentIndexUsed += count;
-    if (first < sPersistentIndexDirtyLo) {
-        sPersistentIndexDirtyLo = first;
-    }
-    if (first + count > sPersistentIndexDirtyHi) {
-        sPersistentIndexDirtyHi = first + count;
-    }
-    return &sPersistentIndices[first];
+    beforeWriting(sTransientUsed, count, sLastTransient);
+    *ppOut = &sArena[sTransientUsed];
+    first = (unsigned long)ARENA_TRANSIENT_WINDOW * ARENA_WINDOW + sTransientUsed;
+    sTransientUsed += count;
+    return first;
 }
 
 unsigned short* hostGfxIndexAllocTransient(unsigned long count) {
@@ -1619,6 +1797,7 @@ unsigned short* hostGfxIndexAllocTransient(unsigned long count) {
     if (count == 0 || sIndexCount + count > jobIndexBase()) {
         return NULL;
     }
+    beforeWriting(sIndexCount, count, sLastIndices);
     u16* first = &sIndices[sIndexCount];
     sIndexCount += count;
     return first;
@@ -1641,14 +1820,43 @@ void hostGfxArenaReadVertex(unsigned long index, HostGfxModelVertex* pOut) {
     }
 }
 
+int hostGfxArenaIsKept(unsigned long index) {
+    return index / ARENA_WINDOW != ARENA_TRANSIENT_WINDOW;
+}
+
+unsigned long hostGfxJobVertexEpoch(void) {
+    return sJobKeptEpoch;
+}
+
+unsigned long hostGfxArenaEpochOf(unsigned long index) {
+    return sWindows[index / ARENA_WINDOW].epoch;
+}
+
+int hostGfxArenaHolds(unsigned long index, unsigned long epoch) {
+    // The frame's start may empty the persistent arena: vertices found before it would be drawn
+    // while this frame overwrites them.
+    beginFrame();
+    return epoch != 0 && sWindows[index / ARENA_WINDOW].epoch == epoch;
+}
+
+int hostGfxArenaUse(unsigned long index, unsigned long epoch) {
+    if (!hostGfxArenaHolds(index, epoch)) {
+        return 0;
+    }
+    sWindows[index / ARENA_WINDOW].lastDrawn = sArenaFrame;
+    return 1;
+}
+
+unsigned long hostGfxArenaFreed(void) {
+    return sWindowsFreed;
+}
+
 void hostGfxArenaReset(void) {
     sArenaResetPending = true;
 }
 
 unsigned long hostGfxArenaEpoch(void) {
-    // The frame's start may empty the persistent arena (a new epoch): an upload checked against
-    // the epoch before it would be drawn from vertices this frame then overwrites.
-    beginFrame();
+    beginFrame();  // which may empty it
     return sArenaEpoch;
 }
 
@@ -1659,34 +1867,51 @@ unsigned long hostGfxArenaEpoch(void) {
 // # flushed before the GPU can read it (before each early start of the GPU, copies and the     #
 // # frame end).                                                                                #
 // ##############################################################################################
+// Writes the cache back for one piece of memory. The kernel does it at once. GSPGPU_FlushDataCache
+// asks another process on the second core, which first waits for the sound's turn there, and the
+// game waits with it, 5 or 6 times a picture. A homebrew launcher's title may not have the call.
+static void writeBack(const void* from, u32 bytes) {
+    if (envIsHomebrew()) {
+        GSPGPU_FlushDataCache(from, bytes);
+    } else {
+        svcFlushProcessDataCache(CUR_PROCESS_HANDLE, (u32)from, bytes);
+    }
+}
+
 // Writes the CPU's data cache back for everything the GPU reads that changed since the last
 // time: new arena vertices and this frame's indices.
 static void flushWrittenData(void) {
     if (sFlushVertexHi > sFlushVertexLo) {
-        GSPGPU_FlushDataCache(sArenaPool + sFlushVertexLo, sFlushVertexHi - sFlushVertexLo);
+        writeBack(sArenaPool + sFlushVertexLo, sFlushVertexHi - sFlushVertexLo);
     }
     sFlushVertexLo = ~0u;
     sFlushVertexHi = 0;
     if (sFlushIndexHi > sFlushIndexLo) {
-        GSPGPU_FlushDataCache(&sPersistentIndices[sFlushIndexLo], (sFlushIndexHi - sFlushIndexLo) * sizeof(u16));
+        writeBack(sArenaPool + sFlushIndexLo, sFlushIndexHi - sFlushIndexLo);
     }
     sFlushIndexLo = ~0u;
     sFlushIndexHi = 0;
     if (sTransientPublished > sTransientFlushed) {
-        GSPGPU_FlushDataCache(&sArena[sTransientFlushed], (sTransientPublished - sTransientFlushed) * sizeof(HostGfxModelVertex));
+        writeBack(&sArena[sTransientFlushed], (sTransientPublished - sTransientFlushed) * sizeof(HostGfxModelVertex));
         sTransientFlushed = sTransientPublished;
     }
     if (sIndicesPublished > sIndicesFlushed) {
-        GSPGPU_FlushDataCache(&sIndices[sIndicesFlushed], (sIndicesPublished - sIndicesFlushed) * sizeof(u16));
+        writeBack(&sIndices[sIndicesFlushed], (sIndicesPublished - sIndicesFlushed) * sizeof(u16));
         sIndicesFlushed = sIndicesPublished;
     }
     // The native jobs' own (written on this core, or on core 0 with the worker idle).
     if (sJobTransientUsed > sJobTransientFlushed) {
-        GSPGPU_FlushDataCache(&sArena[ARENA_TRANSIENT + sJobTransientFlushed], (sJobTransientUsed - sJobTransientFlushed) * sizeof(HostGfxModelVertex));
+        writeBack(&sArena[ARENA_TRANSIENT_ALL - sJobTransientUsed],
+                              (sJobTransientUsed - sJobTransientFlushed) * sizeof(HostGfxModelVertex));
         sJobTransientFlushed = sJobTransientUsed;
     }
+    if (sJobKeptUsed > sJobKeptFlushed) {
+        writeBack(&sArena[ARENA_TRANSIENT + sJobKeptFlushed],
+                              (sJobKeptUsed - sJobKeptFlushed) * sizeof(HostGfxModelVertex));
+        sJobKeptFlushed = sJobKeptUsed;
+    }
     if (sJobIndexUsed > sJobIndexFlushed) {
-        GSPGPU_FlushDataCache(&sIndices[jobIndexBase() + sJobIndexFlushed], (sJobIndexUsed - sJobIndexFlushed) * sizeof(u16));
+        writeBack(&sIndices[jobIndexBase() + sJobIndexFlushed], (sJobIndexUsed - sJobIndexFlushed) * sizeof(u16));
         sJobIndexFlushed = sJobIndexUsed;
     }
 }
@@ -1740,6 +1965,22 @@ static void publishWritten(void) {
 // before C3D_FrameEnd flushes the linear heap: every split sends its list flushed
 // (GX_CMDLIST_FLUSH), after the vertices and indices (flushWrittenData).
 #define GPU_KICK_MS 2
+// With the 96 MB of an Old 3DS: every 16 ms. Its GPU drew 3-10 ms of a festival frame the CPU
+// took about 95 ms over, yet the frame had about 75 kicks of about 0.16 ms each, and each sent
+// the whole state again (CIA 0.25.32 log: 362 of 546 ms of draw state in kicks).
+#define GPU_KICK_MS_LOW_MEMORY 16
+// There the clock is read only every GPU_KICK_CHECK_LOW_MEMORY draws: a read is a kernel call
+// (svcGetSystemTick, 3dbrew SVC 0x28), and a festival draw took about 0.3 ms, so a kick comes at
+// most about 2.4 ms late.
+#define GPU_KICK_CHECK_LOW_MEMORY 8
+static unsigned long long sKickTicks;  // the interval in ticks, set once (setKickInterval)
+static unsigned sKickCheckEvery = 1, sKickCheckCount;
+
+static void setKickInterval(void) {
+    const bool low = OLD3DS_LIGHT_MODE();
+    sKickTicks = hostGetTickFrequency() / 1000 * (low ? GPU_KICK_MS_LOW_MEMORY : GPU_KICK_MS);
+    sKickCheckEvery = low ? GPU_KICK_CHECK_LOW_MEMORY : 1;
+}
 // Kicks stop once this many queue entries are taken, the rest kept for the frame (EFB copies,
 // the final list, the EFB read copy, the screen transfer): as many kicks as with the 128-entry
 // queue (80 entries), the larger queue left to the copies.
@@ -1772,6 +2013,17 @@ static void holdKicks(int hold) {
     }
 }
 
+// Everything drawn so far reaches the render target before what is queued next, a copy of it.
+// The split restarts the GPU state: the shader program is configured again, which resets its
+// boolean uniforms (lit, divide0...), so the mode and the transform are sent again.
+static void endListForCopy(void) {
+    flushPendingDraw();
+    flushWrittenData();
+    C3D_FrameSplit(GX_CMDLIST_FLUSH);  // flushed: the queue may be running (kickGpu)
+    sFrameOps.splits++;
+    forgetStateAfterSplit();
+}
+
 static void recordHoldKicks(int hold);
 
 void hostGfxHoldKicks(int hold) {
@@ -1799,11 +2051,15 @@ static void kickGpu(void) {
 // draw phase, when the GPU may have drawn part of the frame. They read the last finished frame,
 // as before the GPU started early: a copy of the target's colour and depth the GPU makes at the
 // end of each frame (while reads keep coming), done before the next C3D_FrameBegin returns.
+// Each is made only while someone reads it: the pointer and the sun read the depth of a pixel,
+// hardly anything the colour. On an Old 3DS the depth's is in the video memory.
 #define EFB_COPY_FRAMES 120  // frames the copy goes on after the last read
 static void* sEfbCopy[2];    // colour, depth
 static u32 sEfbCopySize[2];
-static volatile unsigned long sEfbCopyFrame = ~0ul;  // set by the frame end (the render worker)
-static unsigned long sLastEfbReadFrame = ~0ul;
+// The frame of each: set by the frame end (the render worker), and once the GPU has made it.
+static volatile unsigned long sEfbCopyFrame[2] = {~0ul, ~0ul};
+static volatile unsigned long sEfbDoneFrame[2] = {~0ul, ~0ul};
+static unsigned long sLastEfbReadFrame[2] = {~0ul, ~0ul};
 static unsigned long sDepthKeptFrame = ~0ul;  // hostGfxKeepDepthForReads: this frame's depth is copied
 
 int rvl3DSFreeOneTexture(void);  // rvl/jut_texture.cpp: frees one cached texture the GPU no longer reads
@@ -1826,30 +2082,28 @@ static void efbSources(void** sources, u32* sizes) {
     sizes[1] = C3D_CalcDepthBufSize(sTarget->frameBuf.width, sTarget->frameBuf.height, sTarget->frameBuf.depthFmt);
 }
 
-// Core 0, at the frame end: whether the frame buffer is copied for the next reads, with the
-// copies' buffers made (linearAlloc stays on core 0).
-static bool prepareEfbCopies(void) {
-    if (sLastEfbReadFrame == ~0ul || sFrameNumber - sLastEfbReadFrame > EFB_COPY_FRAMES) {
+// Core 0: whether the colour (0) or the depth (1) of this frame is copied for the next reads,
+// with the copy's buffer made (linearAlloc and vramAlloc stay on core 0).
+static bool prepareEfbCopy(int i) {
+    if (sLastEfbReadFrame[i] == ~0ul || sFrameNumber - sLastEfbReadFrame[i] > EFB_COPY_FRAMES) {
         return false;
     }
     void* sources[2];
     u32 sizes[2];
     efbSources(sources, sizes);
-    for (int i = 0; i < 2; i++) {
+    if (sEfbCopy[i] == NULL) {
+        sEfbCopy[i] = i == 1 && videoRoomFor(sizes[i]) ? vramAlloc(sizes[i]) : NULL;
         if (sEfbCopy[i] == NULL) {
             sEfbCopy[i] = linearAllocFreeingTextures(sizes[i]);
-            sEfbCopySize[i] = sizes[i];
         }
-        if (sEfbCopy[i] == NULL || sources[i] == NULL || sEfbCopySize[i] != sizes[i]) {
-            return false;
-        }
+        sEfbCopySize[i] = sizes[i];
     }
-    return true;
+    return sEfbCopy[i] != NULL && sources[i] != NULL && sEfbCopySize[i] == sizes[i];
 }
 
 // The frame end's side (the render worker): queues the copies of frame `frame`, the depth only
 // when hostGfxKeepDepthForReads has not copied it already.
-static void copyEfbForReads(unsigned long frame, bool depth) {
+static void copyEfbForReads(unsigned long frame, const bool* wanted, bool depthKept) {
     // Two copies and the screen transfer still to come in the queue.
     if (__C3D_Context.numEntries + 4 > __C3D_Context.maxEntries) {
         return;
@@ -1858,21 +2112,31 @@ static void copyEfbForReads(unsigned long frame, bool depth) {
     u32 sizes[2];
     efbSources(sources, sizes);
     for (int i = 0; i < 2; i++) {
-        if (i == 1 && !depth) {
+        if (!wanted[i]) {
             continue;
         }
-        GX_TextureCopy((u32*)sources[i], GX_BUFFER_DIM(sizes[i] / 16, 0), (u32*)sEfbCopy[i], GX_BUFFER_DIM(sizes[i] / 16, 0),
-                       sizes[i], 8);
+        if (i == 0 || !depthKept) {
+            const u32 line = GX_BUFFER_DIM(sizes[i] / 16, 0);
+            GX_TextureCopy((u32*)sources[i], line, (u32*)sEfbCopy[i], line, sizes[i], 8);
+        }
+        sEfbCopyFrame[i] = frame;
     }
-    sEfbCopyFrame = frame;
 }
 
-// The buffer an EFB read takes (colour or depth): the copy of the last frame, else the target.
+// The buffer an EFB read takes (colour or depth): the copy of the last frame, or of the one
+// before while the GPU still draws the last. Without either, the target once the GPU is done.
 static const u32* efbReadSource(int depth) {
-    sLastEfbReadFrame = sFrameNumber;
-    if (sEfbCopyFrame + 1 == sFrameNumber && sEfbCopy[depth ? 1 : 0] != NULL) {
-        return (const u32*)sEfbCopy[depth ? 1 : 0];
+    const int i = depth ? 1 : 0;
+    sLastEfbReadFrame[i] = sFrameNumber;
+    if (sEfbCopy[i] != NULL) {
+        if (sFrameNumber - sEfbDoneFrame[i] > 2) {
+            waitForGpu();
+        }
+        if (sFrameNumber - sEfbDoneFrame[i] <= 2) {
+            return (const u32*)sEfbCopy[i];
+        }
     }
+    waitForGpu();
     return (const u32*)(depth ? sTarget->frameBuf.depthBuf : sTarget->frameBuf.colorBuf);
 }
 
@@ -1896,13 +2160,49 @@ void hostGfxTakeSubmitStats(unsigned long* pCalls, unsigned long long* pStateTic
     sSubmitStateTicks = sSubmitDrawTicks = 0;
 }
 
-static void setVec(s8 base, int count, float (*values)[4], float (*uploaded)[4], bool all) {
-    for (int i = 0; i < count; i++) {
-        if (all || memcmp(values[i], uploaded[i], sizeof(values[i])) != 0) {
+// The rows of values that differ, bit by bit, from Citro3D's copy of the uniforms (C3D_FVUnif,
+// stored w to x) go to it, each with its changed flag. Returns how many did. ARM assembly: a row
+// is one load of 4 registers a side and 4 compares, where memcmp was a call of about 40
+// instructions for each of a draw's 20 to 60 rows. Test: tools/3ds/tests/draw. count must not
+// be 0.
+__attribute__((naked, noinline)) static u32
+setChangedRows(const float (*values)[4], C3D_FVec* uniforms, u32 count, bool* changed) {
+    __asm__("push {r4-r11, lr}\n"
+            "mov lr, #0\n"  // rows sent
+            "1:\n"
+            "ldmia r0!, {r4-r7}\n"
+            "ldmia r1, {r8-r11}\n"
+            "cmp r4, r11\n"
+            "cmpeq r5, r10\n"
+            "cmpeq r6, r9\n"
+            "cmpeq r7, r8\n"
+            "beq 2f\n"
+            "mov r8, r7\n"
+            "mov r9, r6\n"
+            "mov r10, r5\n"
+            "mov r11, r4\n"
+            "stmia r1, {r8-r11}\n"
+            "mov r12, #1\n"
+            "strb r12, [r3]\n"
+            "add lr, lr, #1\n"
+            "2:\n"
+            "add r1, r1, #16\n"
+            "add r3, r3, #1\n"
+            "subs r2, r2, #1\n"
+            "bne 1b\n"
+            "mov r0, lr\n"
+            "pop {r4-r11, pc}\n");
+}
+
+static void setVec(int base, int count, const float (*values)[4], bool all) {
+    if (all) {
+        for (int i = 0; i < count; i++) {
             sSubmitVectors++;
             C3D_FVUnifSet(GPU_VERTEX_SHADER, base + i, values[i][0], values[i][1], values[i][2], values[i][3]);
-            memcpy(uploaded[i], values[i], sizeof(values[i]));
         }
+    } else if (count != 0) {
+        sSubmitVectors += setChangedRows(values, &C3D_FVUnif[GPU_VERTEX_SHADER][base], (u32)count,
+                                         &C3D_FVUnifDirty[GPU_VERTEX_SHADER][base]);
     }
 }
 
@@ -1917,94 +2217,89 @@ static bool unitsMergeable(const HostGfxTransform* t) {
     return t->unitCount != 0;
 }
 
-// The shader's texmtx, texpost and texfinal of each unit as one matrix (shaders/gx.v.pica,
-// "Merged units"). The unit's input has w 1, as has the coordinate texpost reads, so texpost's
-// w column joins the constant column. texfinal reads (s, t, q) with divide and (s, t, 1)
-// without: as rows over (s, t, q) it is the same divided by q. Row 2 is q.
-static void mergeUnits(const HostGfxTransform* t, float (*out)[4]) {
-    for (int unit = 0; unit < t->unitCount; unit++) {
-        const float(*m)[4] = &t->texmtx[unit * 3];
-        const float(*p)[4] = &t->texpost[unit * 3];
-        const float(*f)[4] = &t->texfinal[unit * 2];
-        float a[3][4];
-        for (int r = 0; r < 3; r++) {
-            for (int c = 0; c < 4; c++) {
-                a[r][c] = p[r][0] * m[0][c] + p[r][1] * m[1][c] + p[r][2] * m[2][c] + (c == 3 ? p[r][3] : 0.0f);
-            }
+// A unit's texmtx and texfinal as one matrix (shaders/gx.v.pica, "Merged units"). The unit's
+// input has w 1. texfinal reads (s, t, q) with divide and (s, t, 1) without: as rows over
+// (s, t, q) it is the same divided by q. Row 2 is q.
+static void mergeUnit(const HostGfxTransform* t, int unit, float (*out)[4]) {
+    const float(*m)[4] = &t->texmtx[unit * 3];
+    const float(*f)[4] = &t->texfinal[unit * 2];
+    for (int k = 0; k < 2; k++) {
+        for (int c = 0; c < 4; c++) {
+            const float third = t->divide[unit] ? m[2][c] : (c == 3 ? 1.0f : 0.0f);
+            out[k][c] = f[k][0] * m[0][c] + f[k][1] * m[1][c] + f[k][2] * third;
         }
-        float (*o)[4] = &out[unit * 3];
-        for (int k = 0; k < 2; k++) {
-            for (int c = 0; c < 4; c++) {
-                const float third = t->divide[unit] ? a[2][c] : (c == 3 ? 1.0f : 0.0f);
-                o[k][c] = f[k][0] * a[0][c] + f[k][1] * a[1][c] + f[k][2] * third;
-            }
-        }
-        memcpy(o[2], a[2], sizeof(o[2]));
     }
+    memcpy(out[2], m[2], sizeof(out[2]));
 }
+
+// Rows that change nothing: the shader's texpost always (no draw has a dual transform of its
+// own left), and its texfinal for the units outside finalMask.
+static const float kSameRows[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
 
 // Sends the uniforms of a model draw that differ from the last ones sent. merged: the draw
 // uses the merged units' entry point (unitsMergeable).
-static void uploadTransform(const HostGfxTransform* pTransform, bool merged) {
-    HostGfxTransform* t = (HostGfxTransform*)pTransform;
-    HostGfxTransform* u = &sUploaded;
-    bool all = !sTransformValid;
-    setVec(sLocClip, 4, t->clip, u->clip, all);
+static void uploadTransform(const HostGfxTransform* t, bool merged) {
+    const bool all = !sTransformValid;
+    setVec(sLocClip, 4, t->clip, all);
     // Rows past the ones the vertices use are left as they are: a native draw uses 3 to 30.
     const int paletteRows = t->paletteRows != 0 && t->paletteRows < 30 ? t->paletteRows : 30;
-    setVec(sLocPalette, paletteRows, t->palette, u->palette, all);
+    setVec(sLocPalette, paletteRows, t->palette, all);
     // Only the units the draw uses: its shader entry point reads no other (beginDraw). Merged,
-    // the units' rows go in texmtx and texpost and texfinal are not read. sUploaded keeps
-    // what the registers hold either way.
-    if (merged) {
-        float rows[9][4];
-        mergeUnits(t, rows);
-        setVec(sLocTexMtx, t->unitCount * 3, rows, u->texmtx, all);
-    } else {
-        setVec(sLocTexMtx, t->unitCount * 3, t->texmtx, u->texmtx, all);
-        setVec(sLocTexPost, t->unitCount * 3, t->texpost, u->texpost, all);
-        setVec(sLocTexFinal, t->unitCount * 2, t->texfinal, u->texfinal, all);
+    // the units' rows go in texmtx and texpost and texfinal are not read.
+    for (int unit = 0; unit < t->unitCount; unit++) {
+        const float(*rows)[4] = &t->texmtx[unit * 3];
+        const bool final = (t->finalMask >> unit & 1) != 0;
+        float one[3][4];
+        if (merged && final) {
+            mergeUnit(t, unit, one);
+            rows = one;
+        }
+        setVec(sLocTexMtx + unit * 3, 3, rows, all);
+        if (!merged) {
+            setVec(sLocTexPost + unit * 3, 3, kSameRows, all);
+            setVec(sLocTexFinal + unit * 2, 2, final ? &t->texfinal[unit * 2] : kSameRows, all);
+        }
     }
-    setVec(sLocMaterial, 1, &t->material, &u->material, all);
-    setVec(sLocAmbient, 1, &t->ambient, &u->ambient, all);
-    setVec(sLocMaskMat, 1, &t->maskmat, &u->maskmat, all);
-    setVec(sLocMaskAmb, 1, &t->maskamb, &u->maskamb, all);
-    setVec(sLocMaskLit, 1, &t->masklit, &u->masklit, all);
-    setVec(sLocSrtg, 1, &t->srtg, &u->srtg, all);
-    setVec(sLocLights, t->lightCount * 5, t->lights, u->lights, all);
-    if (all || t->lit != u->lit) {
+    setVec(sLocMaterial, 1, &t->material, all);
+    setVec(sLocAmbient, 1, &t->ambient, all);
+    setVec(sLocMaskMat, 1, &t->maskmat, all);
+    setVec(sLocMaskAmb, 1, &t->maskamb, all);
+    setVec(sLocMaskLit, 1, &t->masklit, all);
+    setVec(sLocSrtg, 1, &t->srtg, all);
+    setVec(sLocLights, t->lightCount * 5, t->lights, all);
+    if (all || t->lit != sSent.lit) {
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocLit, t->lit);
     }
-    if (all || t->lightCount != u->lightCount) {
+    if (all || t->lightCount != sSent.lightCount) {
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocHasLights, t->lightCount != 0);
         if (t->lightCount != 0) {
             C3D_IVUnifSet(GPU_VERTEX_SHADER, sLocLightLoop, t->lightCount - 1, 0, 5, 0);
         }
     }
     for (int i = 0; i < 3; i++) {
-        if (all || t->normalize[i] != u->normalize[i]) {
+        if (all || t->normalize[i] != sSent.normalize[i]) {
             C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocNormalize[i], t->normalize[i]);
         }
-        if (all || t->divide[i] != u->divide[i]) {
+        if (all || t->divide[i] != sSent.divide[i]) {
             C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocDivide[i], t->divide[i]);
         }
-        if (all || t->vtxmtx[i] != u->vtxmtx[i]) {
+        if (all || t->vtxmtx[i] != sSent.vtxmtx[i]) {
             C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocVtxMtx[i], t->vtxmtx[i]);
         }
     }
-    if (all || t->nrmpalette != u->nrmpalette) {
+    if (all || t->nrmpalette != sSent.nrmpalette) {
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocNrmPalette, t->nrmpalette);
     }
-    u->nrmpalette = t->nrmpalette;
-    if (all || t->nrmcofactor != u->nrmcofactor) {
+    sSent.nrmpalette = t->nrmpalette;
+    if (all || t->nrmcofactor != sSent.nrmcofactor) {
         C3D_BoolUnifSet(GPU_VERTEX_SHADER, sLocNrmCofactor, t->nrmcofactor);
     }
-    u->nrmcofactor = t->nrmcofactor;
-    u->lit = t->lit;
-    u->lightCount = t->lightCount;
-    memcpy(u->normalize, t->normalize, sizeof(u->normalize));
-    memcpy(u->divide, t->divide, sizeof(u->divide));
-    memcpy(u->vtxmtx, t->vtxmtx, sizeof(u->vtxmtx));
+    sSent.nrmcofactor = t->nrmcofactor;
+    sSent.lit = t->lit;
+    sSent.lightCount = t->lightCount;
+    memcpy(sSent.normalize, t->normalize, sizeof(sSent.normalize));
+    memcpy(sSent.divide, t->divide, sizeof(sSent.divide));
+    memcpy(sSent.vtxmtx, t->vtxmtx, sizeof(sSent.vtxmtx));
     sTransformValid = true;
 }
 
@@ -2019,6 +2314,153 @@ static void uploadTransform(const HostGfxTransform* pTransform, bool merged) {
 // Sets up the GPU for a draw of indexCount indices: returns false to drop it, and sets *pMerge
 // when the indices extend the pending triangle list.
 // indexOffset: where the draw's indices start in sIndices (its arena draws), for merging.
+// ##############################################################################################
+// # Draw state time by part                                                                    #
+// #                                                                                            #
+// # With profile=1 the time of each part of beginDraw, the CPU side of every draw: on an Old   #
+// # 3DS each draw cost about 0.1 ms of state and uniforms whatever its size, the largest share #
+// # of a festival frame (CIA 0.25.30 log: 502 ms for 4736 draws). Runs: how often the part did #
+// # work (a program or transform change, a texture bind).                                      #
+// ##############################################################################################
+enum {
+    DP_PENDING, DP_CHECKS, DP_WINDOW, DP_PROGRAM, DP_TRANSFORM, DP_TEXTURES, DP_STAGES, DP_FOG,
+    DP_PIXEL, DP_COUNT
+};
+static const char* const kDrawPartNames[DP_COUNT] = {
+    "merged draw", "checks and kicks", "vertex window", "program", "transform uniforms",
+    "textures", "combiners", "fog", "depth, alpha, stencil, scissor, blend"};
+static bool sProfileTicks;
+static u64 sDrawPartMark;
+static u64 sDrawPartTicks[DP_COUNT];
+static u32 sDrawPartRuns[DP_COUNT];
+
+static void drawPartLap(int part, bool ran) {
+    if (sProfileTicks) {
+        const u64 now = svcGetSystemTick();
+        sDrawPartTicks[part] += now - sDrawPartMark;
+        sDrawPartRuns[part] += ran ? 1 : 0;
+        sDrawPartMark = now;
+    }
+}
+
+void hostGfxLogDrawParts(void) {
+    const u64 ms = SYSCLOCK_ARM11 / 1000;
+    hostLog("gfx: draw state ms (runs):");
+    for (int i = 0; i < DP_COUNT; i++) {
+        hostLog(" %s %lu (%lu)%s", kDrawPartNames[i], (unsigned long)(sDrawPartTicks[i] / ms),
+                (unsigned long)sDrawPartRuns[i], i + 1 < DP_COUNT ? "," : "\n");
+        sDrawPartTicks[i] = 0;
+        sDrawPartRuns[i] = 0;
+    }
+}
+
+// ##############################################################################################
+// # A layout draw's state commands kept (Old 3DS)                                              #
+// #                                                                                            #
+// # Every draw inside a layout sends the whole GPU state (the hold in beginDraw), and on an    #
+// # Old 3DS making those commands was a third of the cost of the interface (37 draws,          #
+// # tools/3ds/tests/layout). The commands depend only on what StateCommands holds, and most    #
+// # draws repeat between pictures, so they are kept and copied: the GPU gets the same words in #
+// # the same order. Citro3D's own record of the state is left as it was, so sLastState stays   #
+// # invalid after a copy and the next draw sends all of its state, in a layout or out of it.   #
+// #                                                                                            #
+// # A draw that changes the vertex window or the program is not kept. The 2 functions stay out #
+// # of beginDraw (noinline): inside it they pushed the 3D draws' code out of the small cache.  #
+// ##############################################################################################
+#ifdef __OLD3DS__
+void C3Di_UpdateContext(void);  // Citro3D: writes the commands of what changed
+
+#define STATE_COMMAND_SLOTS 64   // a power of 2
+#define STATE_COMMAND_PROBES 4   // slots looked at from the state's own
+#define STATE_COMMAND_WORDS 224  // a layout draw's take about 190
+
+typedef struct {
+    u32 hash;
+    u32 count;  // words, 0 when the slot is free
+    HostGfxState state;
+    C3D_Tex textures[3];  // a texture's address and size change behind the same pointer
+    StencilState stencil;
+    u32 words[STATE_COMMAND_WORDS];
+} StateCommands;
+
+static StateCommands sStateCommands[STATE_COMMAND_SLOTS];
+static u32 sStateCommandsNext;  // which of a full set's slots is given away
+static u32 sKeepFrom;           // where the commands being kept start
+
+static u32 stateHash(const HostGfxState* pState) {
+    const u32* words = (const u32*)pState;
+    u32 hash = 0;
+    for (u32 i = 0; i < sizeof(*pState) / sizeof(u32); i++) {
+        hash = (hash ^ words[i]) * 0x9E3779B1u;
+        hash ^= hash >> 15;
+    }
+    return hash;
+}
+
+static bool sameStateCommands(const StateCommands* c, u32 hash, const HostGfxState* pState) {
+    if (c->count == 0 || c->hash != hash || memcmp(&c->state, pState, sizeof(*pState)) != 0 ||
+        memcmp(&c->stencil, &sStencilAmbient, sizeof(c->stencil)) != 0) {
+        return false;
+    }
+    for (int unit = 0; unit < 3; unit++) {
+        const C3D_Tex* tex = (const C3D_Tex*)pState->textures[unit];
+        if (tex != NULL && memcmp(&c->textures[unit], tex, sizeof(*tex)) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Writes the kept commands of this state and returns true. Otherwise returns false, and *ppKeep
+// is the slot keepStateCommands fills once beginDraw has set the state.
+static __attribute__((noinline)) bool sendKeptState(int window, const HostGfxState* pState,
+                                                    int mode, StateCommands** ppKeep) {
+    if (!OLD3DS_LIGHT_MODE() || mode != MODE_PRETRANSFORMED ||
+        window != ARENA_TRANSIENT_WINDOW || sVariant != VARIANT_PRETRANSFORMED) {
+        return false;
+    }
+    C3Di_UpdateContext();  // what is left from before the draw goes first, and is not kept
+    const u32 hash = stateHash(pState);
+    for (u32 i = 0; i < STATE_COMMAND_PROBES; i++) {
+        StateCommands* c = &sStateCommands[(hash + i) % STATE_COMMAND_SLOTS];
+        if (sameStateCommands(c, hash, pState)) {
+            memcpy(gpuCmdBuf + gpuCmdBufOffset, c->words, c->count * sizeof(u32));
+            gpuCmdBufOffset += c->count;
+            return true;
+        }
+        if (*ppKeep == NULL && c->count == 0) {
+            *ppKeep = c;
+        }
+    }
+    if (*ppKeep == NULL) {
+        const u32 i = sStateCommandsNext++ % STATE_COMMAND_PROBES;
+        *ppKeep = &sStateCommands[(hash + i) % STATE_COMMAND_SLOTS];
+    }
+    (*ppKeep)->count = 0;
+    (*ppKeep)->hash = hash;
+    sKeepFrom = gpuCmdBufOffset;
+    return false;
+}
+
+static __attribute__((noinline)) void keepStateCommands(StateCommands* c,
+                                                        const HostGfxState* pState) {
+    C3Di_UpdateContext();  // now instead of in the draw call: the same place in the commands
+    const u32 count = gpuCmdBufOffset - sKeepFrom;
+    if (count > STATE_COMMAND_WORDS) {
+        return;  // a fog table
+    }
+    memcpy(c->words, gpuCmdBuf + sKeepFrom, count * sizeof(u32));
+    c->state = *pState;
+    c->stencil = sStencilAmbient;
+    for (int unit = 0; unit < 3; unit++) {
+        if (pState->textures[unit] != NULL) {
+            c->textures[unit] = *(const C3D_Tex*)pState->textures[unit];
+        }
+    }
+    c->count = count;
+}
+#endif
+
 static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxState* pState, int mode,
                       const HostGfxTransform* pTransform, unsigned long version, bool* pMerge) {
     *pMerge = false;
@@ -2061,11 +2503,16 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
     bool sameTransform = mode == sMode && (mode == MODE_PRETRANSFORMED || (sTransformValid && version == sTransformVersion)) &&
                          (mode != MODE_MODEL || pTransform == NULL || pTransform->inputSwap == sBoundSwap);
     if (sPendingDraw && primitive == HOST_GFX_TRIANGLES && hostDebugMerge() && sLastStateValid && sameTransform && window == sBoundWindow &&
-        sPendingFirstIndex + sPendingIndexCount == indexOffset && memcmp(pState, &sLastState, sizeof(HostGfxState)) == 0) {
+        sPendingFirstIndex + sPendingIndexCount == indexOffset && isSameState(pState, &sLastState)) {
         *pMerge = true;
         return true;
     }
+    if (sProfileTicks) {
+        sDrawPartMark = svcGetSystemTick();
+    }
+    const bool pending = sPendingDraw;
     flushPendingDraw();
+    drawPartLap(DP_PENDING, pending);
 
     // Past this point a draw could overflow the command buffer (libctru stops the program):
     // drop the rest of the frame. C3D_GetCmdBufUsage() is only updated when a frame is
@@ -2089,12 +2536,24 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
         sDrawsSinceSplit = 0;
         forgetStateAfterSplit();
     }
-    if (hostDebugGpuKick() && sKickHolds == 0 && hostGetTick() - sLastKickTick >= hostGetTickFrequency() / 1000 * GPU_KICK_MS &&
-        __C3D_Context.numEntries < GPU_KICK_LIMIT) {
-        kickGpu();
+    if (++sKickCheckCount >= sKickCheckEvery) {
+        sKickCheckCount = 0;
+        const bool room = sKickHolds == 0 && __C3D_Context.numEntries < GPU_KICK_LIMIT;
+        if (hostDebugGpuKick() && room && hostGetTick() - sLastKickTick >= sKickTicks) {
+            kickGpu();
+        }
     }
+    drawPartLap(DP_CHECKS, false);
+#ifdef __OLD3DS__
+    StateCommands* keep = NULL;
+    if (sKickHolds > 0 && sendKeptState(window, pState, mode, &keep)) {
+        drawPartLap(DP_PIXEL, false);
+        return true;
+    }
+#endif
 
     bindWindow(window, mode == MODE_MODEL && pTransform != NULL ? pTransform->inputSwap : 0);
+    drawPartLap(DP_WINDOW, false);
     sMode = mode;
     // The entry point for this draw: a change sends the entry point, the outputs and one
     // constant, no code (the variants share one program).
@@ -2102,21 +2561,27 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
     const int variant = mode != MODE_MODEL || pTransform == NULL ? VARIANT_PRETRANSFORMED
                         : merged                                ? VARIANT_SIMPLE1 + pTransform->unitCount - 1
                                                                 : VARIANT_MODEL0 + pTransform->unitCount;
-    if (variant != sVariant) {
+    const bool program = variant != sVariant;
+    if (program) {
         C3D_BindProgram(&sShaders[variant]);
         sVariant = variant;
     }
-    if (mode == MODE_MODEL && (!sTransformValid || version != sTransformVersion)) {
+    drawPartLap(DP_PROGRAM, program);
+    const bool transform =
+        mode == MODE_MODEL && (!sTransformValid || version != sTransformVersion);
+    if (transform) {
         uploadTransform(pTransform, merged);
         sTransformVersion = version;
     }
+    drawPartLap(DP_TRANSFORM, transform);
 
     // A projective coordinate on unit 0 (GX's s/q, t/q): the shader sends q as texcoord0w and
     // unit 0, the only one able to, divides per pixel in projection mode. A copy of the texture
     // carries that mode, so the shared one keeps 2D for other draws.
     // Pretransformed draws ask for it in their state (projectUnit0, q0 in texcoord0w).
-    const bool projection = (mode == MODE_MODEL && pTransform != NULL && pTransform->divide[0]) ||
-                            (mode == MODE_PRETRANSFORMED && pState->projectUnit0);
+    const bool projection =
+        (mode == MODE_MODEL && pTransform != NULL && pTransform->divide[0]) ||
+        (mode == MODE_PRETRANSFORMED && pState->projectUnit0);
     static C3D_Tex sProjectionTexture;
     static bool sBoundProjection;
     for (int unit = 0; unit < 3; unit++) {
@@ -2134,18 +2599,25 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
             }
             C3D_TexBind(unit, tex);
             sSubmitBinds++;
+            sDrawPartRuns[DP_TEXTURES]++;
             if (unit == 0) {
                 sBoundProjection = projection;
             }
         }
     }
 
+    drawPartLap(DP_TEXTURES, false);
+
     applyStages(pState);
+    drawPartLap(DP_STAGES, false);
 
     const HostGfxState* last = sLastStateValid ? &sLastState : NULL;
-    if (!last || memcmp(&pState->fogParamA, &last->fogParamA, 5 * sizeof(pState->fogParamA)) != 0) {
+    const size_t fogBytes = 5 * sizeof(pState->fogParamA);
+    const bool fog = !last || memcmp(&pState->fogParamA, &last->fogParamA, fogBytes) != 0;
+    if (fog) {
         applyFog(pState);
     }
+    drawPartLap(DP_FOG, fog);
     if (!last || pState->depthTest != last->depthTest || pState->depthFunc != last->depthFunc || pState->writeMask != last->writeMask) {
         C3D_DepthTest(pState->depthTest, pState->depthFunc, pState->writeMask);
     }
@@ -2202,13 +2674,19 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
                            pState->blendSrc, pState->blendDst);
         }
     }
+#ifdef __OLD3DS__
+    if (keep != NULL) {
+        keepStateCommands(keep, pState);
+    }
+#endif
     sLastState = *pState;
     sLastStateValid = true;
+    drawPartLap(DP_PIXEL, false);
     return true;
 }
 
 // ##############################################################################################
-// # The render worker on core 2                                                                #
+// # The render worker                                                                          #
 // #                                                                                            #
 // # On a New 3DS the draws reach the GPU from the third core: core 0 runs the game, works out  #
 // # each draw (gx/native.cpp, particles, layouts) and hands it over as a RenderOp, and the     #
@@ -2222,39 +2700,67 @@ static bool beginDraw(u32 indexOffset, int primitive, int window, const HostGfxS
 // # textures) and fills vertices and indices before it hands a draw over; the op carries what  #
 // # was written (WrittenData) for the worker's cache writeback, a copy of the draw's state and #
 // # its transform (a slot of sTransforms, copied when transformVersion changes). Citro3D is    #
-// # the worker's while it has ops: whatever else touches it on core 0 (the frame's start,      #
-// # clears, copies of the frame buffer) first waits for it to be idle (renderIdle); the        #
-// # frame's end is an op too (OP_FRAME_END). The kick holds and the ambient stencil go over as #
-// # ops too, in order with the draws.                                                          #
+// # the worker's while it has ops: whatever else touches it on core 0 (clears) first waits for #
+// # it to be idle (renderIdle). The frame's start and end, the copies of the frame buffer, the #
+// # kick holds and the ambient stencil are ops too, in order with the draws.                   #
 // #                                                                                            #
-// # Without the worker (an Old 3DS, debug.txt renderthread=0, or the system refusing the       #
-// # thread) each op runs at once on core 0, the same code as before.                           #
+// # An Old 3DS has its worker on core 1 ("The worker of an Old 3DS" below). Without one        #
+// # (debug.txt renderthread=0, or the system refusing the thread) core 0 runs the ops itself:  #
+// # the native jobs together ("Native jobs together" below), any other op at once.             #
 // ##############################################################################################
-#define RENDER_OPS 256
+#define RENDER_OPS 384  // a picture's draws and what is around them
 #define RENDER_TRANSFORMS 128
-enum { OP_ARENA, OP_CACHED, OP_HOLD_KICKS, OP_STENCIL, OP_JOB, OP_FRAME_END };
+enum {
+    OP_ARENA, OP_CACHED, OP_JOB, OP_COPY, OP_KEEP_DEPTH,  // nothing in a lost frame (sFrameLost)
+    OP_HOLD_KICKS, OP_STENCIL, OP_FRAME_BEGIN, OP_FRAME_END, OP_MOVE_TEXTURE
+};
+
+// What the frame's start (OP_FRAME_BEGIN) takes from core 0.
+typedef struct {
+    bool loading, emptied;  // the loading screen has the top screen, the persistent arena goes
+    u32 clear, transient, indices;
+    unsigned long frame, ends;  // sFrameNumber, sGpuFrameEndCount
+    float detail;
+} FrameBegin;
 
 // What the frame end (OP_FRAME_END) takes from core 0: the loop drew or not, and for a drawn
 // frame its numbers and whether the frame buffer is copied for reads.
 typedef struct {
-    bool drawn, efbCopy, efbDepth;
+    bool drawn, efbCopy[2], efbDepthKept;  // efbCopy: colour, depth
     unsigned long frame, gpuFrame;  // sFrameNumber, sGpuFrameEndCount before this end
     u32 indices, transient, nativeDraws, droppedDraws;
 } FrameEnd;
+
+// A copy of part of the frame buffer (OP_COPY): whole tiles of the target into a texture. In
+// pixels of the target, which is the screen on its side, and of the texture.
+typedef struct {
+    u8* to;
+    u32 rowLo, colLo, width, height, potW, potH;
+} ScreenCopy;
+
+// A texture to the video memory (OP_MOVE_TEXTURE). `left` holds the new place until the copy is
+// queued and the old one after: what the texture leaves goes when `left` is deleted.
+typedef struct {
+    C3D_Tex *tex, *left;
+    u32 bytes;
+} TextureMove;
 
 typedef struct {
     u8 kind, primitive, mode, native;
     u32 first;                         // arena index of the vertices (their window)
     u32 offset;                        // OP_ARENA: the draw's first index in sIndices
     const u16* indices;                // OP_CACHED: persistent or transient indices
-    u32 count;
+    u32 count;                         // OP_KEEP_DEPTH: bytes
     unsigned long version;             // transformVersion
     const HostGfxTransform* transform;  // a slot of sTransforms (the caller's own without the worker)
     int hold;                          // OP_HOLD_KICKS
     StencilState stencil;              // OP_STENCIL
     void (*job)(void*);                // OP_JOB (hostGfxRunNativeJob)
     void* jobArg;
+    FrameBegin begin;                  // OP_FRAME_BEGIN
     FrameEnd end;                      // OP_FRAME_END
+    ScreenCopy copy;                   // OP_COPY
+    TextureMove move;                  // OP_MOVE_TEXTURE
     WrittenData written;
     HostGfxState state;
 } RenderOp;
@@ -2269,14 +2775,24 @@ static unsigned long sTransformSlotVersion;
 static volatile u32 sOpsRecorded = 1, sOpsRun = 1;
 static LightEvent sOpsReady, sOpsDone;
 static bool sWorker;
-static void* sWorkerThread;          // hostCore2WorkerCreate
+static bool sOnWorker;               // the op that runs is run by the worker
+static void* sWorkerThread;          // hostWorkerCreate
 static volatile bool sWorkerQuit;    // hostGfxStopWorker
-// For the log (every 300 frames): ops, the worker's busy time, core 0's waits for it.
-static unsigned long sWorkerOps, sIdleWaits;
+static bool sHelps;                  // "The worker of an Old 3DS": core 0 runs ops too
+static volatile bool sHelping;       // core 0 wants the list
+static LightLock sRunLock = 1;       // free. sHelps: held by the side that runs ops
+// For the log (every 300 frames): ops, the worker's busy time, core 0's waits for it, the ops
+// core 0 ran.
+static unsigned long sWorkerOps, sIdleWaits, sHelpedOps;
 static unsigned long long sWorkerBusyTicks, sIdleWaitTicks;
+static unsigned long long sWorkerGpuTicks;  // busy waiting for the GPU (runFrameBegin)
 
 static void runOp(const RenderOp* op);
+static void runFrameBegin(const FrameBegin* b);
 static void runFrameEnd(const FrameEnd* e);
+static void runTextureMove(const TextureMove* m);
+static void runCopy(const ScreenCopy* c);
+static void runKeepDepth(u32 size);
 
 // Both sides look at the counters again at least this often, so a signal that is ever lost
 // costs a millisecond instead of a frozen game.
@@ -2307,29 +2823,108 @@ static void wakeWorker(void) {
     LightEvent_Signal(&sOpsReady);
 }
 
+static void runNextOp(void) {
+    __sync_synchronize();  // the op and what it points at were written before it was counted
+    runOp(&sOps[sOpsRun % RENDER_OPS]);
+    __sync_synchronize();
+    sOpsRun = sOpsRun + 1;
+}
+
 static void renderWorker(void* arg) {
     (void)arg;
+    sOnWorker = !sHelps;
     for (;;) {
-        while (sOpsRun == sOpsRecorded) {
+        while (sOpsRun == sOpsRecorded || sHelping) {
             if (sWorkerQuit) {
                 return;  // every op has run (hostGfxStopWorker)
             }
             LightEvent_WaitTimeout(&sOpsReady, OP_WAIT_NS);
         }
-        __sync_synchronize();
         const u64 start = svcGetSystemTick();
-        runOp(&sOps[sOpsRun % RENDER_OPS]);
+        if (sHelps) {
+            LightLock_Lock(&sRunLock);
+            sOnWorker = true;
+            while (sOpsRun != sOpsRecorded && !sHelping) {
+                runNextOp();
+            }
+            sOnWorker = false;
+            LightLock_Unlock(&sRunLock);
+        } else {
+            runNextOp();
+            __sync_synchronize();  // counted before the signal reads the event (see wakeWorker)
+            LightEvent_Signal(&sOpsDone);
+        }
         sWorkerBusyTicks += svcGetSystemTick() - start;
-        __sync_synchronize();
-        sOpsRun = sOpsRun + 1;
-        __sync_synchronize();  // counted before the signal reads the event (see wakeWorker)
-        LightEvent_Signal(&sOpsDone);
     }
 }
 
-// Core 0: until the worker has run every op up to (not including) seq.
+// ##############################################################################################
+// # Native jobs together                                                                       #
+// #                                                                                            #
+// # The code that prepares a native draw (gx/native.cpp) and the code that sends it to the GPU #
+// # (runJob, beginDraw, Citro3D) do not fit together in the 16 KB code cache of an Old 3DS.    #
+// # Taking turns at every draw, each half pushed the other out: about 650 lines of code were   #
+// # read from memory again for each draw, more than half of its time                           #
+// # (tools/3ds/tests/models). Without the worker core 0 now lets the jobs wait and runs them   #
+// # one after the other, when any other op comes, when something waits for them (waitForRun,   #
+// # renderIdle, the same places that wait for the worker on a New 3DS), or when their places   #
+// # are all taken (rvlNativeDrawSubmit). The order of the draws is the same. 256 jobs take     #
+// # about 40 ms, so the sound gets its turn between them (rvl/os_thread.cpp).                  #
+// ##############################################################################################
+void rvlPollAudioInterrupts(void);
+
+// Core 0: runs every op up to (not including) seq.
+static void runOpsUntil(u32 seq) {
+    while ((s32)(sOpsRun - seq) < 0) {
+        runNextOp();
+        rvlPollAudioInterrupts();
+    }
+}
+
+// ##############################################################################################
+// # The worker of an Old 3DS                                                                   #
+// #                                                                                            #
+// # An Old 3DS has no third core. The second is the system's, which lets the application run   #
+// # there 0.6 ms in every 2 (thread.c). That is enough to send a picture's draws to the GPU    #
+// # while core 0 goes on with the game, but the worker is then 3 times slower than core 0. So  #
+// # core 0 never waits for its work there: the worker finishes the op it is at (sHelping), and #
+// # core 0 runs what it waits for itself, as without a worker. When it only needs a free place #
+// # (a job's, or in the list) it leaves the last OPS_LEFT_TO_WORKER to the worker.             #
+// #                                                                                            #
+// # The first try (CIA 0.25.29) took about 1 ms a draw there: each cache writeback was a       #
+// # request to the GSP service, which runs on the same core and had to wait for its turn. Now  #
+// # the kernel does them (writeBack), and the only requests left start the GPU.                #
+// ##############################################################################################
+#define OPS_LEFT_TO_WORKER 160  // about what it does in 2 loops without a picture
+
+static void helpWorker(u32 seq) {
+    const u32 enough = sOpsRecorded - OPS_LEFT_TO_WORKER;
+    const u64 start = svcGetSystemTick();
+    sHelping = true;
+    __sync_synchronize();  // seen by the worker before it looks for its next op
+    LightLock_Lock(&sRunLock);
+    sIdleWaitTicks += svcGetSystemTick() - start;
+    sIdleWaits++;
+    const u32 before = sOpsRun;
+    runOpsUntil((s32)(enough - seq) > 0 ? enough : seq);
+    sHelpedOps += sOpsRun - before;
+    LightLock_Unlock(&sRunLock);
+    sHelping = false;
+    wakeWorker();
+}
+
+// Core 0: until every op up to (not including) seq has run.
 static void waitForRun(u32 seq) {
     if ((s32)(sOpsRun - seq) >= 0) {
+        __sync_synchronize();  // what those ops wrote is seen from here on
+        return;
+    }
+    if (!sWorker) {
+        runOpsUntil(sOpsRecorded);
+        return;
+    }
+    if (sHelps) {
+        helpWorker(seq);
         return;
     }
     if (sOpsUnsignaled != 0) {
@@ -2345,8 +2940,9 @@ static void waitForRun(u32 seq) {
 }
 
 static void renderIdle(void) {
-    if (sWorker) {
-        waitForRun(sOpsRecorded);
+    waitForRun(sOpsRecorded);
+    if (sEndPending) {  // only when core 0 ran the frame's end
+        endFrameOnTime();
     }
 }
 
@@ -2363,9 +2959,11 @@ static RenderOp* newOp(int kind) {
 
 static void submitOp(void) {
     if (!sWorker) {
-        runOp(&sOps[sOpsRecorded % RENDER_OPS]);
+        const bool job = sOps[sOpsRecorded % RENDER_OPS].kind == OP_JOB;
         sOpsRecorded = sOpsRecorded + 1;
-        sOpsRun = sOpsRecorded;
+        if (!job) {
+            runOpsUntil(sOpsRecorded);
+        }
         return;
     }
     __sync_synchronize();  // the op and everything it points at are written before it is counted
@@ -2399,12 +2997,73 @@ static const HostGfxTransform* recordTransform(const HostGfxTransform* pTransfor
     return &sTransforms[slot];
 }
 
-static void startRenderWorker(void) {
+// aptMainLoop gives the GPU to the HOME Menu, or sleeps with the lid: the worker must not be
+// using it then.
+static void beforeSuspend(APT_HookType type, void* unused) {
+    if (type == APTHOOK_ONSUSPEND || type == APTHOOK_ONSLEEP) {
+        renderIdle();
+    }
+}
+
+// ##############################################################################################
+// # Starting the GPU without waiting for GSP                                                   #
+// #                                                                                            #
+// # libctru leaves the GPU's commands in memory shared with the GSP service, and asks GSP to   #
+// # look there when it had none left (gspSubmitGxCommand). On an Old 3DS GSP takes turns with  #
+// # the worker on core 1: the request waited for GSP's turn, its answer for the worker's next  #
+// # one, 4.7 ms each time and 2 or 3 times a picture (CIA 0.25.59 log). There a thread of core #
+// # 0 above the game's asks instead and sleeps until the answer, so nobody waits. Every        #
+// # command goes that way, to reach GSP in order (the linker's --wrap, tools/3ds/configure.py).#
+// ##############################################################################################
+#define GPU_STARTS 8  // libctru leaves at most 3 commands ahead of the finished ones
+static u32 sStarts[GPU_STARTS][8];
+static volatile u32 sStartsAsked, sStartsDone;
+static LightEvent sStartsReady;
+static Thread sStarter;  // NULL: the caller asks GSP itself
+
+Result __real_gspSubmitGxCommand(const u32 command[8]);
+
+static void gpuStarter(void* arg) {
+    (void)arg;
+    for (;;) {
+        LightEvent_Wait(&sStartsReady);
+        while (sStartsDone != sStartsAsked) {
+            __sync_synchronize();  // the command was written before it was counted
+            __real_gspSubmitGxCommand(sStarts[sStartsDone % GPU_STARTS]);
+            sStartsDone = sStartsDone + 1;
+        }
+    }
+}
+
+// Called by libctru's queue, 1 caller at a time (its lock).
+Result __wrap_gspSubmitGxCommand(const u32 command[8]) {
+    if (sStarter == NULL) {
+        return __real_gspSubmitGxCommand(command);
+    }
+    memcpy(sStarts[sStartsAsked % GPU_STARTS], command, sizeof(sStarts[0]));
+    __sync_synchronize();
+    sStartsAsked = sStartsAsked + 1;
+    __sync_synchronize();  // counted before the signal reads the event (see wakeWorker)
+    LightEvent_Signal(&sStartsReady);
+    return 0;
+}
+
+void hostGfxStartWorker(void) {
     LightEvent_Init(&sOpsReady, RESET_ONESHOT);
     LightEvent_Init(&sOpsDone, RESET_ONESHOT);
-    sWorkerThread = hostDebugRenderThread() != 0 ? hostCore2WorkerCreate(renderWorker, NULL, 0x8000) : NULL;
+    sHelps = hostLowMemory();
+    if (hostDebugRenderThread() != 0) {
+        sWorkerThread = hostWorkerCreate(renderWorker, NULL, 0x8000);
+    }
     sWorker = sWorkerThread != NULL;
-    hostLog("gfx: draws reach the GPU from %s\n", sWorker ? "core 2 (render worker)" : "core 0");
+    if (sWorker && sHelps) {
+        LightEvent_Init(&sStartsReady, RESET_ONESHOT);
+        sStarter = threadCreate(gpuStarter, NULL, 0x1000, 0x2E, 0, false);
+    }
+    static aptHookCookie sCookie;
+    aptHook(&sCookie, beforeSuspend, NULL);  // called before citro3d's, which C3D_Init set
+    hostLog("gfx: draws reach the GPU from %s\n",
+            !sWorker ? "core 0" : sHelps ? "core 1" : "core 2");
 }
 
 // At quit (stopHostThreads, main.c), before exit frees the heap the worker's stack is on: its
@@ -2490,6 +3149,7 @@ static void recordArena(unsigned long first, const unsigned short* pIndices, uns
     }
 
     // Indices relative to the window, in this frame's buffer.
+    beforeWriting(sIndexCount, count, sLastIndices);
     u16 base = (u16)(first % ARENA_WINDOW);
     u16* out = &sIndices[sIndexCount];
     if (pIndices == NULL) {
@@ -2542,22 +3202,15 @@ void hostGfxDrawArena(unsigned long first, const unsigned short* pIndices, unsig
     recordArena(first, pIndices, count, primitive, pState, MODE_MODEL, pTransform, transformVersion);
 }
 
-static void runCached(const RenderOp* op);
+static void runCached(unsigned long first, const unsigned short* pIndices, unsigned long count,
+                      const HostGfxState* pState, const HostGfxTransform* pTransform,
+                      unsigned long version, int native);
 
 static void recordCached(unsigned long first, const unsigned short* pIndices, unsigned long count, const HostGfxState* pState,
                          const HostGfxTransform* pTransform, unsigned long transformVersion, int native) {
     if (sInJob) {
-        // A native job's draw, already on the render worker.
-        RenderOp op;
-        op.kind = OP_CACHED;
-        op.first = first;
-        op.indices = pIndices;
-        op.count = count;
-        op.native = (u8)native;
-        op.version = transformVersion;
-        op.state = *pState;
-        op.transform = pTransform;
-        runCached(&op);
+        // A native job's draw, already on the render worker: drawn at once, nothing to copy.
+        runCached(first, pIndices, count, pState, pTransform, transformVersion, native);
         return;
     }
     RenderOp* op = newOp(OP_CACHED);
@@ -2585,22 +3238,23 @@ void hostGfxDrawIndexed(unsigned long first, const unsigned short* pIndices, uns
     recordCached(first, pIndices, count, pState, pTransform, transformVersion, 0);
 }
 
-static bool sProfileTicks;
-
 void hostGfxSetProfile(int on) {
     sProfileTicks = on != 0;
 }
 
-static void runCached(const RenderOp* op) {
+static void runCached(unsigned long first, const unsigned short* pIndices, unsigned long count,
+                      const HostGfxState* pState, const HostGfxTransform* pTransform,
+                      unsigned long version, int native) {
     bool merge;
     const u64 start = sProfileTicks ? svcGetSystemTick() : 0;
-    if (!beginDraw(0, PRIM_CACHED_INDICES, (int)(op->first / ARENA_WINDOW), &op->state, MODE_MODEL, op->transform, op->version, &merge)) {
+    if (!beginDraw(0, PRIM_CACHED_INDICES, (int)(first / ARENA_WINDOW), pState, MODE_MODEL,
+                   pTransform, version, &merge)) {
         return;
     }
     const u64 drawn = sProfileTicks ? svcGetSystemTick() : 0;
     sDrawCallsThisFrame++;
-    drawElements(GPU_TRIANGLES, op->count, op->indices);
-    if (op->native) {
+    drawElements(GPU_TRIANGLES, count, pIndices);
+    if (native) {
         sSubmitCalls++;
         if (sProfileTicks) {
             sSubmitStateTicks += drawn - start;
@@ -2654,7 +3308,7 @@ int hostGfxDrawNativeIndexed(unsigned long first, const unsigned short* pIndices
 // # lights, transform) and draws it, so core 0 only copies what the game changes right after   #
 // # (plan: _workspace/plans/velocita_piu_core.md, stage A). Core 0 decides here what the       #
 // # caller needs at once: a dropped frame or a spent budget refuse the job, which then never   #
-// # runs. Without the worker the job runs at once on core 0.                                   #
+// # runs. Without the worker core 0 runs the jobs ("Native jobs together").                    #
 // ##############################################################################################
 unsigned long hostGfxRunNativeJob(void (*job)(void*), void* arg) {
     if (hostDebugGxSkip() == 1 || hostDebugGxSkip() == 2) {
@@ -2672,7 +3326,7 @@ unsigned long hostGfxRunNativeJob(void (*job)(void*), void* arg) {
 }
 
 void hostGfxWaitForJob(unsigned long job) {
-    if (sWorker && job != 0) {
+    if (job != 0) {
         waitForRun((u32)job + 1);
     }
 }
@@ -2683,12 +3337,16 @@ void hostGfxRenderIdle(void) {
 
 static void runOp(const RenderOp* op) {
     addWritten(&op->written);
+    if (sFrameLost && op->kind < OP_HOLD_KICKS) {
+        return;
+    }
     switch (op->kind) {
     case OP_ARENA:
         runArena(op);
         break;
     case OP_CACHED:
-        runCached(op);
+        runCached(op->first, op->indices, op->count, &op->state, op->transform, op->version,
+                  op->native);
         break;
     case OP_HOLD_KICKS:
         holdKicks(op->hold);
@@ -2701,8 +3359,20 @@ static void runOp(const RenderOp* op) {
         op->job(op->jobArg);
         sInJob = false;
         break;
+    case OP_FRAME_BEGIN:
+        runFrameBegin(&op->begin);
+        break;
     case OP_FRAME_END:
         runFrameEnd(&op->end);
+        break;
+    case OP_COPY:
+        runCopy(&op->copy);
+        break;
+    case OP_KEEP_DEPTH:
+        runKeepDepth(op->count);
+        break;
+    case OP_MOVE_TEXTURE:
+        runTextureMove(&op->move);
         break;
     default:
         break;
@@ -2730,39 +3400,56 @@ void hostGfxDirectTotals(unsigned long* pCalls, unsigned long long* pTicks, unsi
     *pRecordTicks = sDirectRecordTicks;
 }
 
-// The vertices' place in the arena, or HOST_GFX_NO_ARENA.
-static unsigned long drawPretransformed(const HostGfxVertex* pVertices, unsigned long count, const unsigned short* pIndices,
-                                        unsigned long indexCount, int primitive, const HostGfxState* pState) {
+// Clip-space positions: x, y, z in the position, w in the normal's x. The render target is the
+// 400x240 screen on its side, so the Wii's clip x runs along target y and its clip y along
+// target -x (as the model path's view-to-clip matrix, draw.cpp buildNativeViewToClip).
+static inline void putPretransformed(HostGfxModelVertex* o, const HostGfxVertex* v) {
+    o->x = v->y;
+    o->y = -v->x;
+    o->z = v->z;
+    o->nx = v->w;
+    memcpy(o->rgba, v->rgba, 4);
+    o->tex[0][0] = v->s0;
+    o->tex[0][1] = v->t0;
+    o->tex[0][2] = v->q0;  // texcoord0w: unit 0's q in projection mode (projectUnit0)
+    o->tex[1][0] = v->s1;
+    o->tex[1][1] = v->t1;
+    o->tex[2][0] = v->s2;
+    o->tex[2][1] = v->t2;
+}
+
+// Whether hostClipOutcode surely gives 0: it is asked for the other vertices alone. On the bits,
+// as a float compare makes the ARM11 wait for the VFP's flags.
+static inline bool isPlainlyInside(const HostGfxVertex* v) {
+    const float limit = HOST_CLIP_GUARD * v->w;
+    const float d[6] = {v->z + v->w,  limit - v->x, limit + v->x, limit - v->y, limit + v->y,
+                        (v->x + v->y + v->z + v->w) * 0.0f};  // NaN when one is not finite
+    u32 bits[6];
+    memcpy(bits, d, sizeof(bits));
+    return ((bits[0] | bits[1] | bits[2] | bits[3] | bits[4]) >> 31 | bits[5] << 1) == 0;
+}
+
+static void recordPretransformed(unsigned long first, const unsigned short* pIndices,
+                                 unsigned long indexCount, int primitive, const HostGfxState* pState) {
+    const unsigned long long recordStart = hostGetTick();
+    recordArena(first, pIndices, indexCount, primitive, pState, MODE_PRETRANSFORMED, NULL, 0);
+    sDirectRecordTicks += hostGetTick() - recordStart;
+}
+
+// Triangles clipped on the CPU.
+static void drawPretransformed(const HostGfxVertex* pVertices, unsigned long count,
+                               const HostGfxState* pState) {
     HostGfxModelVertex* out;
     unsigned long first = hostGfxArenaAlloc(count, HOST_GFX_ARENA_FRAME, &out);
     if (first == HOST_GFX_NO_ARENA) {
         sDroppedDrawsThisFrame++;
         sDropReasons[DROP_TRANSIENT_VERTICES]++;
-        return first;
+        return;
     }
-    // Clip-space positions: x, y, z in the position, w in the normal's x. The render target is the
-    // 400x240 screen on its side, so the Wii's clip x runs along target y and its clip y along
-    // target -x (as the model path's view-to-clip matrix, draw.cpp buildNativeViewToClip).
     for (unsigned long i = 0; i < count; i++) {
-        const HostGfxVertex* v = &pVertices[i];
-        HostGfxModelVertex* o = &out[i];
-        o->x = v->y;
-        o->y = -v->x;
-        o->z = v->z;
-        o->nx = v->w;
-        memcpy(o->rgba, v->rgba, 4);
-        o->tex[0][0] = v->s0;
-        o->tex[0][1] = v->t0;
-        o->tex[0][2] = v->q0;  // texcoord0w: unit 0's q in projection mode (projectUnit0)
-        o->tex[1][0] = v->s1;
-        o->tex[1][1] = v->t1;
-        o->tex[2][0] = v->s2;
-        o->tex[2][1] = v->t2;
+        putPretransformed(&out[i], &pVertices[i]);
     }
-    const unsigned long long recordStart = hostGetTick();
-    recordArena(first, pIndices, indexCount, primitive, pState, MODE_PRETRANSFORMED, NULL, 0);
-    sDirectRecordTicks += hostGetTick() - recordStart;
-    return first;
+    recordPretransformed(first, NULL, count, HOST_GFX_TRIANGLES, pState);
 }
 
 static void lerpVertex(void* pOut, const void* pA, const void* pB, float t) {
@@ -2802,32 +3489,46 @@ int hostGfxDrawAgain(const unsigned short* pIndices, unsigned long indexCount, i
     return 1;
 }
 
-static void drawDirect(const HostGfxVertex* pVertices, unsigned long count, const unsigned short* pIndices, unsigned long indexCount,
-                       int primitive, const HostGfxState* pState) {
-    bool inside = true;
-    for (unsigned long i = 0; i < count && inside; i++) {
-        inside = hostClipOutcode(&pVertices[i].x) == 0;
-    }
-    sDrawnAgainFirst = HOST_GFX_NO_ARENA;
-    if (inside) {
-        sDrawnAgainFirst = drawPretransformed(pVertices, count, pIndices, indexCount, primitive, pState);
+void hostGfxDrawFilled(unsigned long first, const unsigned short* pIndices,
+                       unsigned long indexCount, int primitive, const HostGfxState* pState) {
+    sDrawnAgainFirst = first;
+    if (first == HOST_GFX_NO_ARENA) {
+        sDroppedDrawsThisFrame++;
+        sDropReasons[DROP_TRANSIENT_VERTICES]++;
         return;
     }
-    if (!hostDebugCpuClip()) {
-        // As native draws (CIA 0.12.10): the PICA clips the near plane itself, so a draw reaching
-        // past the near plane or the guard band goes as it is, unless it lies wholly outside one.
-        unsigned all = ~0u, any = 0;
-        for (unsigned long i = 0; i < count; i++) {
-            unsigned code = hostClipOutcode(&pVertices[i].x);
-            all &= code;
-            any |= code;
-        }
-        if ((any & HOST_CLIP_INVALID_BIT) == 0) {
-            if (all == 0) {
-                sDrawnAgainFirst = drawPretransformed(pVertices, count, pIndices, indexCount, primitive, pState);
-            }
-            return;
-        }
+    recordPretransformed(first, pIndices, indexCount, primitive, pState);
+}
+
+static void drawDirect(const HostGfxVertex* pVertices, unsigned long count, const unsigned short* pIndices, unsigned long indexCount,
+                       int primitive, const HostGfxState* pState) {
+    sDrawnAgainFirst = HOST_GFX_NO_ARENA;
+    HostGfxModelVertex* out;
+    const unsigned long first = hostGfxArenaAlloc(count, HOST_GFX_ARENA_FRAME, &out);
+    if (first == HOST_GFX_NO_ARENA) {
+        sDroppedDrawsThisFrame++;
+        sDropReasons[DROP_TRANSIENT_VERTICES]++;
+        return;
+    }
+    // Tested and copied in 1 pass: in 2, the vertices of a sea left the data cache in between.
+    unsigned all = ~0u, any = 0;
+    for (unsigned long i = 0; i < count; i++) {
+        const unsigned code = isPlainlyInside(&pVertices[i]) ? 0 : hostClipOutcode(&pVertices[i].x);
+        all &= code;
+        any |= code;
+        putPretransformed(&out[i], &pVertices[i]);
+    }
+    // As native draws (CIA 0.12.10): the PICA clips the near plane itself, so a draw reaching
+    // past the near plane or the guard band goes as it is, unless it lies wholly outside one.
+    const bool clips = (any & HOST_CLIP_INVALID_BIT) != 0 || (any != 0 && hostDebugCpuClip());
+    if (!clips && all == 0) {
+        sDrawnAgainFirst = first;
+        recordPretransformed(first, pIndices, indexCount, primitive, pState);
+        return;
+    }
+    sTransientUsed -= count;  // nobody took any since
+    if (!clips) {
+        return;
     }
 
     // Some vertex lies behind the near plane or far outside the screen: the primitive becomes a
@@ -2874,7 +3575,7 @@ static void drawDirect(const HostGfxVertex* pVertices, unsigned long count, cons
             sClippedTriangles++;
         }
         if (used + 3 * (unsigned long)(n - 2) > CLIP_OUT_VERTICES) {
-            drawPretransformed(sClipOut, used, NULL, used, HOST_GFX_TRIANGLES, pState);
+            drawPretransformed(sClipOut, used, pState);
             used = 0;
         }
         for (int j = 1; j + 1 < n; j++) {
@@ -2884,7 +3585,7 @@ static void drawDirect(const HostGfxVertex* pVertices, unsigned long count, cons
         }
     }
     if (used != 0) {
-        drawPretransformed(sClipOut, used, NULL, used, HOST_GFX_TRIANGLES, pState);
+        drawPretransformed(sClipOut, used, pState);
     }
 }
 
@@ -2919,31 +3620,172 @@ void hostGfxDraw(const HostGfxVertex* pVertices, unsigned long count, const unsi
 }
 
 // ##############################################################################################
+// # The frame start on the render worker                                                       #
+// #                                                                                            #
+// # Waits for the GPU to finish the last frame, begins the Citro3D frame, clears the target,   #
+// # empties the worker's own vertices and indices and forgets the state last sent. A GPU still #
+// # busy after GPU_BUSY_TIMEOUT_MS loses the frame: its draws do nothing.                      #
+// ##############################################################################################
+// Right after the frame's start, before its first draw, the new textures' copies ("Textures in
+// the video memory" above). The next ones wait until the GPU has finished these.
+static void recordTextureMoves(void) {
+    if (sCompletedFrames < sMovingFrame) {
+        return;
+    }
+    sMovingCount = 0;
+    while (sToVideoCount != 0 && sMovingCount < TO_VIDEO_AT_ONCE &&
+           sPendingDeleteCount < MAX_PENDING_DELETES) {
+        C3D_Tex* tex = sToVideo[--sToVideoCount];
+        const u32 bytes = C3D_TexCalcTotalSize(tex->size, tex->maxLevel);
+        C3D_Tex* left = malloc(sizeof(C3D_Tex));
+        void* to = left != NULL && videoRoomFor(bytes) ? vramAlloc(bytes) : NULL;
+        if (to == NULL) {
+            free(left);
+            sNotMoved++;
+            continue;
+        }
+        *left = *tex;
+        left->data = to;
+        RenderOp* op = newOp(OP_MOVE_TEXTURE);
+        op->move = (TextureMove){tex, left, bytes};
+        submitOp();
+        sPendingDeletes[sPendingDeleteCount++] = left;
+        sMoving[sMovingCount++] = tex;
+        sMovingFrame = sGpuFrameEndCount + 1;
+        sMovedTextures++;
+        sMovedBytes += bytes;
+    }
+}
+
+// The worker's side. In a lost frame the texture stays, and `left` keeps the unused place.
+static void runTextureMove(const TextureMove* m) {
+    if (sFrameLost) {
+        return;
+    }
+    void* from = m->tex->data;
+    GX_TextureCopy(from, 0, m->left->data, 0, m->bytes, 8);
+    m->tex->data = m->left->data;
+    m->left->data = from;
+}
+
+static void recordFrameBegin(void) {
+    RenderOp* op = newOp(OP_FRAME_BEGIN);
+    op->begin = (FrameBegin){hostLoadingOwnsTop() != 0, sArenaResetPending || sWindowsLeft,
+                             sBlackScreen ? 0x000000FF : sClearColor, sTransientFrom,
+                             sIndicesFrom, sFrameNumber, sGpuFrameEndCount, sPerfDetail};
+    sStartOp = sOpsRecorded;
+    sStartPending = true;
+    const unsigned long long start = hostGetTick();
+    submitOp();
+    sGpuWaitTicks += hostGetTick() - start;  // without the worker core 0 has just run it
+    recordTextureMoves();
+    if (sWorker) {
+        wakeWorker();
+    }
+}
+
+// The worker's side.
+static void runFrameBegin(const FrameBegin* b) {
+    if (sEndPending) {
+        endFrameOnTime();
+    }
+    // The loading screen (loading.c) writes the top screen itself until the first scene starts:
+    // meanwhile the frames drawn here do not go there (linked again once it lets go).
+    static bool sTopUnlinked;
+    if (b->loading != sTopUnlinked) {
+        C3D_RenderTargetSetOutput(b->loading ? NULL : sOutputTarget, GFX_TOP, GFX_LEFT,
+                                  DISPLAY_TRANSFER_FLAGS);
+        sTopUnlinked = b->loading;
+    }
+    const unsigned long long start = hostGetTick();
+    hostDebugTrace("Citro3D FrameBegin", b->frame, hostVBlankCount(), 0);
+    // Wait for the GPU to finish the previous frame (about 38 ms in Good Egg) rather than drop
+    // this one: a dropped frame threw away the game's whole update and draw (about 100 ms of
+    // CPU, every other frame in CIA 0.10.15). Only a GPU stuck for GPU_BUSY_TIMEOUT_MS drops it.
+    while ((sFrameLost = !C3D_FrameBegin(C3D_FRAME_NONBLOCK)) &&
+           hostGetTick() - start < hostGetTickFrequency() / 1000 * GPU_BUSY_TIMEOUT_MS) {
+        svcSleepThread(250000);
+    }
+    sWorkerGpuTicks += hostGetTick() - start;
+    if (sFrameLost) {
+        sGpuBusyFrames++;
+        hostDebugTrace("Citro3D queue busy", b->frame, hostVBlankCount(), sGpuBusyFrames);
+        // Each of these frames waited GPU_BUSY_TIMEOUT_MS: after 30 (a minute) an Old 3DS tester
+        // had already switched off (CIA 0.25.1), so the report comes after 3.
+        if (sGpuBusyFrames == 3) {
+            reportGpuStall();
+        }
+        if (sGpuBusyFrames == 1 || sGpuBusyFrames % 60 == 0) {
+            hostLog("gfx: skipping frame, Citro3D queue still busy (%lu dropped), "
+                    "begin successes %lu, ends %lu\n",
+                    sGpuBusyFrames, sGpuFrameBeginCount, b->ends);
+            logGpuProgress("frame begin busy");
+        }
+        return;
+    }
+    sEfbDoneFrame[0] = sEfbCopyFrame[0];
+    sEfbDoneFrame[1] = sEfbCopyFrame[1];
+    sBegunVBlank = hostVBlankCount();
+    sLastKickTick = hostGetTick();
+    hostDebugTrace("Citro3D FrameBegin returned", b->frame,
+                   (unsigned long)(sLastKickTick - start), 0);
+    sGpuFrameBeginCount++;
+    sDrawnFrame = b->ends;
+    sDrawnDetail = b->detail;
+    memset(&sFrameOps, 0, sizeof(sFrameOps));
+    sDrawRecordCount = 0;
+    sDrawsSinceSplit = 0;
+    sFrameCmdBase = gpuCmdBuf;
+    if (sGpuFrameBeginCount <= 4) {
+        hostLog("gfx: Citro3D FrameBegin success #%lu frame %lu vblank %lu\n",
+                sGpuFrameBeginCount, b->frame, hostVBlankCount());
+        logGpuProgress("frame begin success");
+    }
+    if (sGpuBusyFrames != 0) {
+        hostLog("gfx: Citro3D queue resumed after %lu dropped frames\n", sGpuBusyFrames);
+        sGpuBusyFrames = 0;
+        logGpuProgress("queue resumed");
+    }
+    if (sShotPending[0] != '\0') {
+        saveShot(sShotPending);
+        sShotPending[0] = '\0';
+    }
+    C3D_RenderTargetClear(sTarget, C3D_CLEAR_ALL, b->clear, 0);
+    C3D_FrameDrawOn(sTarget);
+    C3D_SetViewport(0, 0, 240, 400);
+    sTransientFlushed = sTransientPublished = b->transient;
+    sIndicesFlushed = sIndicesPublished = b->indices;
+    sJobTransientUsed = sJobTransientFlushed = sJobIndexUsed = sJobIndexFlushed = 0;
+    // The GPU has finished the frames that read the kept ones. They were made from persistent
+    // vertices, so they go when those do.
+    const u32 likely = 1024 + 2 * (sJobKeptUsed - sJobKeptBefore);
+    const u32 room = likely < ARENA_JOB_FRAME ? likely : ARENA_JOB_FRAME;
+    if (b->emptied || sJobKeptFull || sJobKeptUsed + room > ARENA_JOB_TRANSIENT) {
+        sJobKeptUsed = sJobKeptFlushed = 0;
+        sJobKeptFull = false;
+        sJobKeptEpoch++;
+    }
+    sJobKeptBefore = sJobKeptUsed;
+    sDrawCallsThisFrame = 0;
+    sDrawnList = NULL;
+    forgetStateAfterSplit();
+}
+
+// ##############################################################################################
 // # Ending a frame                                                                           #
 // #                                                                                            #
 // # Times the loop for the pacing, sends the pending draw and the rest of the frame, makes the #
 // # copy EFB reads use, and ends the frame (citro3d then shows it on the top screen). Every    #
 // # 300 frames the memory, arena and dropped-draw counters go to the log.                      #
 // ##############################################################################################
-// Saves the top screen as raw 240x400 BGR8 (the framebuffer's own layout) to sdmc:/smg.
-static void dumpFrame(const char* path) {
-    u16 width, height;
-    u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &width, &height);
-    FILE* file = fopen(path, "wb");
-    if (file != NULL) {
-        fwrite(fb, 1, width * height * 3, file);
-        fclose(file);
-    }
-}
-
 // ##############################################################################################
 // # The frame end on the render worker                                                         #
 // #                                                                                            #
 // # Core 0 plans the next loop and hands the end of a drawn frame over (OP_FRAME_END): the     #
 // # worker finishes the frame's draws, flushes the vertices and indices, queues the copies for #
 // # the reads and ends the Citro3D frame, while core 0 goes on with the next loops. Core 0     #
-// # waits for it only at the next drawn frame's start (beginFrame), which waits for the GPU    #
-// # anyway, or where it touches Citro3D itself (renderIdle: clears, copies, reads). In the     #
+// # waits for it only where it touches Citro3D itself (renderIdle: clears, copies), or needs   #
+// # what the frame's draws read (waitForGpu, "Beginning a frame"). In the                      #
 // # Comet Observatory one loop in four is drawn, so the worker's part of a frame overlaps the  #
 // # three undrawn loops (plan: _workspace/plans/velocita_piu_core.md, stage B). Every loop     #
 // # hands over an end, undrawn ones only to finish a pending draw and clear the ambient        #
@@ -2959,18 +3801,36 @@ static void recordFrameEnd(const FrameEnd* e) {
     }
 }
 
+static void endFrameOnTime(void) {
+    while (hostVBlankCount() == sBegunVBlank && !hostDebugTurbo()) {
+        svcSleepThread(500000);
+    }
+    sEndPending = false;
+    // With the flag citro3d does not write back all of the linear heap: every write there that
+    // the GPU reads has had its own writeBack.
+    C3D_FrameEnd(GX_CMDLIST_FLUSH);
+}
+
+void hostGfxRetrace(void) {
+    // Not while the worker runs ops: it does this itself before the next frame's start.
+    if (sEndPending && hostVBlankCount() != sBegunVBlank && LightLock_TryLock(&sRunLock) == 0) {
+        if (sEndPending) {
+            endFrameOnTime();
+        }
+        LightLock_Unlock(&sRunLock);
+    }
+}
+
 // The worker's side.
 static void runFrameEnd(const FrameEnd* e) {
     flushPendingDraw();
     memset(&sStencilAmbient, 0, sizeof(sStencilAmbient));  // a frame starts without one
-    if (!e->drawn) {
+    if (!e->drawn || sFrameLost) {
         return;
     }
-#if SMG_SHOWCASE
-    if (sDrawCallsThisFrame == 0) {
+    if (gHostShowcase && sDrawCallsThisFrame == 0) {
         C3D_RenderTargetClear(sTarget, C3D_CLEAR_ALL, 0x000000FF, 0);
     }
-#endif
     flushWrittenData();
     bool logFirstGpuFrames = e->gpuFrame < 4;
     if (logFirstGpuFrames || e->gpuFrame % 30 == 29) {
@@ -2981,30 +3841,12 @@ static void runFrameEnd(const FrameEnd* e) {
         hostLog("gfx: frame draws=%lu native=%lu dropped=%lu\n", (unsigned long)sDrawCallsThisFrame,
                 (unsigned long)e->nativeDraws, (unsigned long)e->droppedDraws);
     }
-    if (e->gpuFrame == ((SMG_DIAG_CLEAR_ONLY && SMG_DIAG_FIRST_DRAW_ONLY) ? 1 : 0)) {
-        u32* commandBuffer = NULL;
-        u32 commandBufferSize = 0, commandBufferOffset = 0;
-        GPUCMD_GetBuffer(&commandBuffer, &commandBufferSize, &commandBufferOffset);
-        FILE* file = fopen("sdmc:/smg/c3d_first_frame.bin", "wb");
-        int saved = 0;
-        if (file != NULL) {
-            // CMD1, allocated capacity in words, used words, then the raw PICA command stream.
-            u32 header[3] = {0x31444D43, commandBufferSize, commandBufferOffset};
-            size_t headerWords = fwrite(header, sizeof(u32), 3, file);
-            size_t commandWords = commandBuffer != NULL
-                                      ? fwrite(commandBuffer, sizeof(u32), commandBufferOffset, file)
-                                      : 0;
-            saved = headerWords == 3 && commandWords == commandBufferOffset;
-            fclose(file);
-        }
-        hostLog("gfx: first PICA command buffer %lu/%lu words, saved %d to sdmc:/smg/c3d_first_frame.bin\n",
-                (unsigned long)commandBufferOffset, (unsigned long)commandBufferSize, saved);
-    }
     sFrameOps.frame = e->frame;
     sFrameOps.draws = sDrawCallsThisFrame;
     sFrameOps.indices = e->indices;
     sFrameOps.transient = e->transient;
     sFrameOps.cmdWords = (u32)(gpuCmdBuf + gpuCmdBufOffset - sFrameCmdBase);
+    sPeakCmdWords = sFrameOps.cmdWords > sPeakCmdWords ? sFrameOps.cmdWords : sPeakCmdWords;
     sSubmittedOps = sFrameOps;
     if (!sStallReported) {
         memcpy(sSubmittedRecords, sDrawRecords, sDrawRecordCount * sizeof(DrawRecord));
@@ -3012,10 +3854,28 @@ static void runFrameEnd(const FrameEnd* e) {
     }
     // The rest of the frame as a flushed list (the queue may be running), then the copy EFB reads use.
     C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    if (e->efbCopy) {
-        copyEfbForReads(e->frame, e->efbDepth);
+    copyEfbForReads(e->frame, e->efbCopy, e->efbDepthKept);
+    // ##########################################################################################
+    // # Ending a frame on time                                                                 #
+    // #                                                                                        #
+    // # C3D_FrameEnd picks the screen buffer to fill now (gfxGetFramebuffer). The last frame's #
+    // # swap (citro3d's onQueueFinish) is shown only from the next vertical blank. A frame     #
+    // # that ends before that blank was copied into the buffer still on screen: the new frame  #
+    // # showed, then the older one, then the new one again (Mario's run going back and forth). #
+    // # The last frame had finished by the time C3D_FrameBegin succeeded, so one vertical      #
+    // # blank since then is enough.                                                            #
+    // #                                                                                        #
+    // # The render worker waits for it here. When this is core 0 (no worker, or helpWorker), a #
+    // # wait stopped every game thread for up to 16 ms a picture: a third of the time of the   #
+    // # loads, and menus that looked too busy for 30 pictures a second (CIA 0.25.47: endRender #
+    // # 500 ms in 100 loops of a black screen). There the retrace ends the frame instead       #
+    // # (hostGfxRetrace), or renderIdle when something needs Citro3D before.                   #
+    // ##########################################################################################
+    if (!sOnWorker && !logFirstGpuFrames && hostVBlankCount() == sBegunVBlank) {
+        sEndPending = true;
+        return;
     }
-    C3D_FrameEnd(0);
+    endFrameOnTime();
     if (logFirstGpuFrames) {
         hostLog("gfx: Citro3D FrameEnd returned #%lu frame %lu vblank %lu\n", e->gpuFrame + 1, e->frame, hostVBlankCount());
         logGpuProgress("FrameEnd returned");
@@ -3029,6 +3889,11 @@ void hostGfxEndFrame(unsigned long clearColor) {
         float ms = (float)(frameEndTick - sLastFrameEndTick) * (1000.0f / SYSCLOCK_ARM11);
         sLoopMs = ms < 100.0f ? ms : 100.0f;
         sFrameMs += (sLoopMs - sFrameMs) * 0.125f;
+        const float idleMs = (float)hostInterruptTakeIdleTicks() * (1000.0f / SYSCLOCK_ARM11);
+        if (OLD3DS_LIGHT_MODE()) {  // planNextFrame there wants the loop's work alone
+            ms -= idleMs;
+            sLoopMs = ms < 0.0f ? 0.0f : ms < 100.0f ? ms : 100.0f;
+        }
     }
     sLastFrameEndTick = frameEndTick;
     beginFrame();
@@ -3056,8 +3921,9 @@ void hostGfxEndFrame(unsigned long clearColor) {
     end.transient = sTransientUsed;
     end.nativeDraws = sNativeDrawsThisFrame;
     end.droppedDraws = sDroppedDrawsThisFrame;
-    end.efbCopy = prepareEfbCopies();
-    end.efbDepth = sDepthKeptFrame != sFrameNumber;
+    end.efbCopy[0] = prepareEfbCopy(0);
+    end.efbCopy[1] = prepareEfbCopy(1);
+    end.efbDepthKept = sDepthKeptFrame == sFrameNumber;
     sInFrame = false;
     hostDebugTrace("Citro3D FrameEnd handed over", sFrameNumber, sIndexCount, sTransientUsed);
     recordFrameEnd(&end);
@@ -3071,44 +3937,58 @@ void hostGfxEndFrame(unsigned long clearColor) {
         sLinearMinFree = linearFree;
     }
     if (sFrameNumber % 300 == 0) {
-        renderIdle();  // the worker's counters below, and its frame in the dump
+        renderIdle();  // the worker's counters below
         hostLog("gfx: %lu frames shown, %lu dropped, vblank %lu, free %lu KB heap, %lu KB linear (lowest %lu KB), main stack up to %lu of 256 KB\n",
                 sFrameNumber, sSkipped, hostVBlankCount(), hostGetFreeMemory() / 1024, linearFree / 1024, sLinearMinFree / 1024,
                 hostMainStackUsed() / 1024);
         hostLog("gfx: %lu fog LUTs built, %lu EFB reads, GPU started %lu times during frames\n", sFogLutBuilds, sEfbReads,
                 sGpuKicks);
+        hostLog("gfx: GPU commands up to %lu KB a frame, of %lu KB\n",
+                (unsigned long)(sPeakCmdWords / 256), (unsigned long)(sCmdBufBytes / 1024));
+        if (usesVideoMemory()) {
+            hostLog("gfx: video memory %lu KB free, %lu textures (%lu KB) moved there, %lu "
+                    "stayed for lack of room\n",
+                    hostGfxVideoFree() / 1024, sMovedTextures, sMovedBytes / 1024, sNotMoved);
+        }
         sFogLutBuilds = 0;
         sEfbReads = 0;
         sGpuKicks = 0;
-        u32 peakVertices = sPersistentUsed > sArenaPeakVertices ? sPersistentUsed : sArenaPeakVertices;
-        u32 peakIndices = sPersistentIndexUsed > sArenaPeakIndices ? sPersistentIndexUsed : sArenaPeakIndices;
-        u32 peakCompact = sCompactUsed > sArenaPeakCompact ? sCompactUsed : sArenaPeakCompact;
-        u32 peakBytes = sArenaPoolUsed > sArenaPeakBytes ? sArenaPoolUsed : sArenaPeakBytes;
-        hostLog("gfx: persistent arena emptied %lu times when full (%lu for vertices, %lu for indices), up to %lu vertices (%lu compact) "
-                "in windows of %lu of %lu KB, and %lu of %lu indices in use\n",
-                sArenaFullVertices + sArenaFullIndices, sArenaFullVertices, sArenaFullIndices, (unsigned long)peakVertices,
-                (unsigned long)peakCompact, (unsigned long)(peakBytes / 1024), (unsigned long)(sArenaPoolBytes / 1024),
-                (unsigned long)peakIndices, (unsigned long)sPersistentIndexSize);
+        u32 pieces = 0, whole = 0, compact = 0, indexBytes = 0;
+        for (u32 w = 0; w < sArenaPieces; w++) {
+            const ArenaWindow* win = &sWindows[w];
+            if (win->bytes != 0) {
+                pieces += win->bytes / ARENA_PIECE;
+                *(win->stride == HOST_GFX_COMPACT_VERTEX ? &compact : &whole) += win->used;
+                indexBytes += win->indexBytes;
+            }
+        }
+        hostLog("gfx: kept models: %lu of %lu pieces of 512 KB, %lu whole and %lu compact "
+                "vertices, %lu indices; %lu idle windows freed, emptied whole %lu times\n",
+                (unsigned long)pieces, (unsigned long)sArenaPieces, (unsigned long)whole,
+                (unsigned long)compact, (unsigned long)(indexBytes / sizeof(u16)),
+                sWindowsFreed - sArenaFreedLogged, sArenaEmptied);
+        sArenaFreedLogged = sWindowsFreed;
+        sArenaEmptied = 0;
         hostLog("gfx: draws dropped: skipped frame %lu, index buffer %lu, command buffer %lu, native budget %lu, transient vertices %lu; "
                 "screen copies refused for a full GX queue %lu\n",
                 sDropReasons[DROP_SKIPPED_FRAME], sDropReasons[DROP_INDEX_BUFFER], sDropReasons[DROP_COMMAND_BUFFER],
                 sDropReasons[DROP_NATIVE_BUDGET], sDropReasons[DROP_TRANSIENT_VERTICES], sCopiesRefused);
         sCopiesRefused = 0;
         const unsigned long long tickMs = SYSCLOCK_ARM11 / 1000;
-        hostLog("gfx: render worker %s: %lu ops handed over, %lu ms of its work; core 0 waited for it %lu times, %lu ms\n",
-                sWorker ? "on core 2" : "off (core 0)", sWorkerOps, (unsigned long)(sWorkerBusyTicks / tickMs), sIdleWaits,
-                (unsigned long)(sIdleWaitTicks / tickMs));
-        sWorkerOps = sIdleWaits = 0;
-        sWorkerBusyTicks = sIdleWaitTicks = 0;
-        sArenaFullVertices = sArenaFullIndices = sArenaPeakVertices = sArenaPeakIndices = 0;
-        sArenaPeakCompact = sArenaPeakBytes = 0;
+        hostLog("gfx: render worker %s: %lu ops handed over, %lu ms of its work, %lu of them "
+                "waiting for the GPU; core 0 waited for it %lu times, %lu ms, and ran %lu ops\n",
+                !sWorker ? "off (core 0)" : sHelps ? "on core 1" : "on core 2", sWorkerOps,
+                (unsigned long)(sWorkerBusyTicks / tickMs),
+                (unsigned long)(sWorkerGpuTicks / tickMs), sIdleWaits,
+                (unsigned long)(sIdleWaitTicks / tickMs), sHelpedOps);
+        sWorkerOps = sIdleWaits = sHelpedOps = 0;
+        sWorkerBusyTicks = sIdleWaitTicks = sWorkerGpuTicks = 0;
         memset(sDropReasons, 0, sizeof(sDropReasons));
         if (sClippedDraws != 0) {
             hostLog("gfx: %lu clip-space draws clipped before the GPU (%lu triangles, %lu dropped for NaN or infinite vertices)\n",
                     sClippedDraws, sClippedTriangles, sInvalidTriangles);
             sClippedDraws = sClippedTriangles = sInvalidTriangles = 0;
         }
-        dumpFrame("sdmc:/smg/frame.bin");
     }
     unsigned long shot = hostDebugShotDue();
     if (sShotRequested[0] != '\0') {
@@ -3132,27 +4012,23 @@ void hostGfxEndFrame(unsigned long clearColor) {
 // ##############################################################################################
 void hostGfxKeepDepthForReads(void) {
     beginFrame();
-    renderIdle();  // the copy goes after the draws so far, from core 0
-    if (sSkipFrame || sLastEfbReadFrame == ~0ul || sFrameNumber - sLastEfbReadFrame > EFB_COPY_FRAMES ||
-        __C3D_Context.numEntries + 6 > __C3D_Context.maxEntries) {
+    if (sSkipFrame || !prepareEfbCopy(1)) {
         return;
     }
-    const u32 size = C3D_CalcDepthBufSize(sTarget->frameBuf.width, sTarget->frameBuf.height, sTarget->frameBuf.depthFmt);
-    if (sEfbCopy[1] == NULL) {
-        sEfbCopy[1] = linearAllocFreeingTextures(size);
-        sEfbCopySize[1] = size;
-    }
-    if (sEfbCopy[1] == NULL || sEfbCopySize[1] != size || sTarget->frameBuf.depthBuf == NULL) {
-        return;
-    }
-    flushPendingDraw();
-    publishWritten();
-    flushWrittenData();
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);
-    sFrameOps.splits++;
-    GX_TextureCopy((u32*)sTarget->frameBuf.depthBuf, GX_BUFFER_DIM(size / 16, 0), (u32*)sEfbCopy[1], GX_BUFFER_DIM(size / 16, 0), size, 8);
-    forgetStateAfterSplit();
+    RenderOp* op = newOp(OP_KEEP_DEPTH);
+    op->count = sEfbCopySize[1];
+    submitOp();
     sDepthKeptFrame = sFrameNumber;
+}
+
+// The worker's side. With the queue full the reads see the depth of an earlier frame.
+static void runKeepDepth(u32 size) {
+    if (__C3D_Context.numEntries + 6 > __C3D_Context.maxEntries) {
+        return;
+    }
+    endListForCopy();
+    const u32 line = GX_BUFFER_DIM(size / 16, 0);
+    GX_TextureCopy((u32*)sTarget->frameBuf.depthBuf, line, (u32*)sEfbCopy[1], line, size, 8);
 }
 
 // ##############################################################################################
@@ -3173,12 +4049,10 @@ int hostGfxPeekEfb(unsigned short x, unsigned short y, int depth, unsigned long*
         return 1;
     }
 
-    // The copy of the last finished frame is read (efbReadSource): the draws of this one need
-    // not reach the GPU first, so the render worker goes on meanwhile.
-    sFrameOps.peeks++;
+    // The copy of a finished frame is read (efbReadSource): the draws of this one need not
+    // reach the GPU first, so the render worker goes on meanwhile. (A frame split and a
+    // C3D_FrameSync here waited up to 16 ms for the next vblank, before CIA 0.12.2.)
     sEfbReads++;
-    // The last finished frame (efbReadSource). (A frame split and C3D_FrameSync here waited for
-    // the next vblank, up to 16 ms, for nothing: before CIA 0.12.2.)
 
     u32 targetWidth = 240;
     u32 targetHeight = 400;
@@ -3190,8 +4064,13 @@ int hostGfxPeekEfb(unsigned short x, unsigned short y, int depth, unsigned long*
     const u32* source = efbReadSource(depth);
     // Only the cache line of the texel is read. Through the kernel: the GSP service is a request to
     // another process. A homebrew launcher's title may not have this call.
+    // Never asked of GSP for the render target in VRAM, the source of a frame with no copy of
+    // the last one: a real Old 3DS, started from the homebrew launcher, stalled GSP's GPU queue
+    // in its first 3D title frame, always at its third command list (CIA 0.25.3 to 0.25.12).
     if (envIsHomebrew()) {
-        GSPGPU_InvalidateDataCache((void*)((u32)&source[offset] & ~31u), 32);
+        if (source == (const u32*)sEfbCopy[0] || source == (const u32*)sEfbCopy[1]) {
+            GSPGPU_InvalidateDataCache((void*)((u32)&source[offset] & ~31u), 32);
+        }
     } else {
         svcInvalidateProcessDataCache(CUR_PROCESS_HANDLE, (u32)&source[offset] & ~31u, 32);
     }
@@ -3220,21 +4099,7 @@ int hostGfxPeekEfb(unsigned short x, unsigned short y, int depth, unsigned long*
 // NULL when nothing was copied; `reuse` then stays the caller's, with its last image.
 void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y1, float* coeffs) {
     beginFrame();
-    renderIdle();  // the copy goes after the draws so far, from core 0
     if (coeffs == NULL || sSkipFrame) {
-        return NULL;
-    }
-    // The copy, the edge copies (up to 2 * log2 of the sides) and its list take queue entries, and
-    // the frame end four more: with no room the texture keeps its last image (null: no copy, and
-    // the caller keeps the texture and mapping it had).
-    if (__C3D_Context.numEntries + 24 > __C3D_Context.maxEntries) {
-        static int sQueueReports;
-        sCopiesRefused++;
-        if (sQueueReports < 4) {
-            sQueueReports++;
-            hostLog("gfx: screen copy refused, GX queue %u of %u entries (frame %lu)\n", __C3D_Context.numEntries,
-                    __C3D_Context.maxEntries, sFrameNumber);
-        }
         return NULL;
     }
 
@@ -3247,7 +4112,6 @@ void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y
     if (x1 <= x0 || y1 <= y0) {
         return NULL;
     }
-    const u32 sourceTileWidth = sTarget->frameBuf.width / 8;
     const float kx = (float)targetHeight / 640.0f, ky = (float)targetWidth / 456.0f;
     int colLo = (int)(targetWidth - y1 * ky), colHi = (int)(targetWidth - y0 * ky + 0.999f);
     int rowLo = (int)(x0 * kx), rowHi = (int)(x1 * kx + 0.999f);
@@ -3276,7 +4140,11 @@ void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y
         // 512 KB block, so Dino Piranha's depth of field faded the background to black). As the
         // movie decoder does (movie.c), cached textures the GPU no longer reads are freed one at
         // a time until the copy fits; they are decoded again when drawn.
-        bool fitted = made != NULL && C3D_TexInit(made, potW, potH, GPU_RGBA8);
+        // In the video memory first: the copy (512 KB for the whole screen) is written and read
+        // back by the GPU in every picture with bloom.
+        bool fitted = made != NULL && videoRoomFor(potW * potH * 4) &&
+                      C3D_TexInitVRAM(made, potW, potH, GPU_RGBA8);
+        fitted = fitted || (made != NULL && C3D_TexInit(made, potW, potH, GPU_RGBA8));
         while (made != NULL && !fitted && rvl3DSFreeOneTexture()) {
             fitted = C3D_TexInit(made, potW, potH, GPU_RGBA8);
         }
@@ -3298,23 +4166,47 @@ void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y
         tex = made;
     }
 
-    // Everything drawn so far must reach the render target before the copy.
-    flushPendingDraw();
-    publishWritten();
-    flushWrittenData();
-    C3D_FrameSplit(GX_CMDLIST_FLUSH);  // flushed: the queue may be running (kickGpu)
-    sFrameOps.splits++;
+    RenderOp* op = newOp(OP_COPY);  // after the draws so far
+    op->copy = (ScreenCopy){(u8*)tex->data, (u32)rowLo, (u32)colLo, width, height, potW, potH};
+    submitOp();
+
+    // Texel (column n, memory row m) is sampled at u = n / potW, v = 1 - m / potH.
+    coeffs[0] = (targetWidth - y0 * ky - colLo) / potW;
+    coeffs[1] = -(y1 - y0) * ky / potW;
+    coeffs[2] = 1.0f - (x0 * kx - rowLo) / potH;
+    coeffs[3] = -(x1 - x0) * kx / potH;
+    return tex;
+}
+
+// The worker's side.
+static void runCopy(const ScreenCopy* c) {
+    // The copy, the edge copies (up to 2 * log2 of the sides) and its list take queue entries,
+    // and the frame end four more: with no room the texture keeps its last image.
+    if (__C3D_Context.numEntries + 24 > __C3D_Context.maxEntries) {
+        static int sQueueReports;
+        sCopiesRefused++;
+        if (sQueueReports < 4) {
+            sQueueReports++;
+            hostLog("gfx: screen copy refused, GX queue %u of %u entries\n",
+                    __C3D_Context.numEntries, __C3D_Context.maxEntries);
+        }
+        return;
+    }
+    endListForCopy();
+    const u32 sourceTileWidth = sTarget->frameBuf.width / 8;
+    const u32 width = c->width, height = c->height, potW = c->potW, potH = c->potH;
     u32 tiles = width / 8;
     u32 lineBytes = tiles * 256;
-    u8* src = (u8*)sTarget->frameBuf.colorBuf + ((rowLo / 8) * sourceTileWidth + colLo / 8) * 256;
+    const u32 firstTile = (c->rowLo / 8) * sourceTileWidth + c->colLo / 8;
+    u8* src = (u8*)sTarget->frameBuf.colorBuf + firstTile * 256;
     if (sFrameOps.copies++ == 0) {
         sFrameOps.copyIn = osConvertVirtToPhys(src);
         sFrameOps.copyInDim = GX_BUFFER_DIM(lineBytes / 16, (sourceTileWidth - tiles) * 256 / 16);
-        sFrameOps.copyOut = osConvertVirtToPhys(tex->data);
+        sFrameOps.copyOut = osConvertVirtToPhys(c->to);
         sFrameOps.copyOutDim = GX_BUFFER_DIM(lineBytes / 16, (potW / 8 - tiles) * 256 / 16);
         sFrameOps.copySize = lineBytes * (height / 8);
     }
-    GX_TextureCopy((u32*)src, GX_BUFFER_DIM(lineBytes / 16, (sourceTileWidth - tiles) * 256 / 16), (u32*)tex->data,
+    GX_TextureCopy((u32*)src, GX_BUFFER_DIM(lineBytes / 16, (sourceTileWidth - tiles) * 256 / 16), (u32*)c->to,
                    GX_BUFFER_DIM(lineBytes / 16, (potW / 8 - tiles) * 256 / 16), lineBytes * (height / 8), 8);
     // The texture is larger than the image (power-of-two sides) and its rest is never written:
     // memory of other textures, different every frame (a capture's texture is new each time).
@@ -3327,19 +4219,19 @@ void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y
     const u32 texTiles = potW / 8;
     if (width < potW) {
         GX_TextureCopy((u32*)(src + (tiles - 1) * 256), GX_BUFFER_DIM(256 / 16, (sourceTileWidth - 1) * 256 / 16),
-                       (u32*)((u8*)tex->data + tiles * 256), GX_BUFFER_DIM(256 / 16, (texTiles - 1) * 256 / 16),
+                       (u32*)(c->to + tiles * 256), GX_BUFFER_DIM(256 / 16, (texTiles - 1) * 256 / 16),
                        256 * (height / 8), 8);
         for (u32 done = 1; tiles + done < texTiles;) {
             const u32 n = done < texTiles - tiles - done ? done : texTiles - tiles - done;
-            GX_TextureCopy((u32*)((u8*)tex->data + tiles * 256), GX_BUFFER_DIM(n * 256 / 16, (texTiles - n) * 256 / 16),
-                           (u32*)((u8*)tex->data + (tiles + done) * 256), GX_BUFFER_DIM(n * 256 / 16, (texTiles - n) * 256 / 16),
+            GX_TextureCopy((u32*)(c->to + tiles * 256), GX_BUFFER_DIM(n * 256 / 16, (texTiles - n) * 256 / 16),
+                           (u32*)(c->to + (tiles + done) * 256), GX_BUFFER_DIM(n * 256 / 16, (texTiles - n) * 256 / 16),
                            n * 256 * (height / 8), 8);
             done += n;
         }
     }
     if (height < potH) {
         const u32 rows = height / 8, texRows = potH / 8, rowBytes = texTiles * 256;
-        u8* image = (u8*)tex->data;
+        u8* image = c->to;
         GX_TextureCopy((u32*)(image + (rows - 1) * rowBytes), GX_BUFFER_DIM(rowBytes / 16, 0), (u32*)(image + rows * rowBytes),
                        GX_BUFFER_DIM(rowBytes / 16, 0), rowBytes, 8);
         for (u32 done = 1; rows + done < texRows;) {
@@ -3349,17 +4241,6 @@ void* hostGfxCaptureToTexture(void* reuse, float x0, float y0, float x1, float y
             done += n;
         }
     }
-
-    // The split restarts the GPU state: the shader program is configured again, which resets its
-    // boolean uniforms (lit, divide0...), so the mode and the transform are sent again.
-    forgetStateAfterSplit();
-
-    // Texel (column n, memory row m) is sampled at u = n / potW, v = 1 - m / potH.
-    coeffs[0] = (targetWidth - y0 * ky - colLo) / potW;
-    coeffs[1] = -(y1 - y0) * ky / potW;
-    coeffs[2] = 1.0f - (x0 * kx - rowLo) / potH;
-    coeffs[3] = -(x1 - x0) * kx / potH;
-    return tex;
 }
 
 // ##############################################################################################
@@ -3396,7 +4277,8 @@ void* hostGfxCaptureToTextureRgb565(void* reuse, float x0, float y0, float x1, f
         return NULL;
     }
     sStaging = staging;
-    if (__C3D_Context.numEntries + 4 > __C3D_Context.maxEntries) {
+    renderIdle();  // the copy's own commands first: the 2 transfers below are core 0's
+    if (sFrameLost || __C3D_Context.numEntries + 4 > __C3D_Context.maxEntries) {
         return NULL;
     }
     const u32 width = staging->width, height = staging->height, bytes = width * height * 2;
@@ -3454,7 +4336,6 @@ int hostGfxReadRgb565(unsigned x, unsigned y, unsigned width, unsigned height, u
     flushPendingDraw();
     publishWritten();
     flushWrittenData();
-    sFrameOps.peeks++;
     sEfbReads++;
 
     const u32 targetWidth = 240;

@@ -29,6 +29,9 @@ public:
     /* 0x10 */ s16 mFarClipLevel;
     /* 0x12 */ s16 _12;
     /* 0x14 */ ViewGroupCtrlDataEntry* _14;
+#ifdef __3DS__
+    mutable u8 mLastPlane;  // that left it out (ClippingJudge::isJudgedToClipActor)
+#endif
 };
 
 class ClippingActorInfoList {

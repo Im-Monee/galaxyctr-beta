@@ -1,4 +1,7 @@
 #include "Game/Util/LiveActorUtil.hpp"
+#ifdef __3DS__
+#include <host.h>
+#endif
 #include "Game/Animation/BckCtrl.hpp"
 #include "Game/Animation/XanimeCore.hpp"
 #include "Game/AudioLib/AudAnmSoundObject.hpp"
@@ -341,6 +344,13 @@ namespace MR {
     }
 
     PartsModel* createIndirectPlanetModel(LiveActor* pActor, MtxPtr pMtx) {
+#ifdef __OLD3DS__
+        // Old 3DS light mode (96 MB): none, as for a planet without one. The garden's took about
+        // 20 ms a frame in the Peach's Castle festival, at 9% speed (CIA 0.25.26).
+        if (hostLowMemory()) {
+            return nullptr;
+        }
+#endif
         return ::createSubModel(pActor, "Indirect", pMtx, 0x1D);
     }
 

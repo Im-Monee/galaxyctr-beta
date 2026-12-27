@@ -29,6 +29,8 @@ static bool sReady;
 static s16* sSlotData[SLOTS];
 static ndspWaveBuf sSlots[SLOTS];
 static unsigned long sQueued, sPeak;
+// Frames of silence each slot holds from its start on, already flushed for the DSP (light mode).
+static unsigned long sSlotSilence[SLOTS];
 
 // Debug option audiodump=<seconds>: the output, as sdmc:/smg/audio.wav.
 static FILE* sDump;
@@ -277,6 +279,15 @@ int hostAudioSlotFree(void) {
     return 0;
 }
 
+static bool isSilent(const short* samples, unsigned long frames) {
+    for (unsigned long i = 0; i < frames * 2; i++) {
+        if (samples[i] != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Wii AI buffers are interleaved right, left (the DSP's left block is copied second, see
 // JASDriver::readDspBuffer); ndsp wants left, right.
 void hostAudioQueue(const short* pSamples, unsigned long frames) {
@@ -297,9 +308,16 @@ void hostAudioQueue(const short* pSamples, unsigned long frames) {
         checkHeadphones();
     }
     s16* out = sSlotData[slot];
-    if (sSpeakers) {
+    // In light mode this buffer is silent but for the movies: a slot that holds silence plays
+    // again as it is, with no copy and no DSP_FlushDataCache (a request to a system module).
+    const bool silent = OLD3DS_LIGHT_MODE() && sDump == NULL && isSilent(pSamples, frames);
+    const bool ready = silent && sSlotSilence[slot] >= frames;
+    sSlotSilence[slot] = ready ? sSlotSilence[slot] : silent ? frames : 0;
+    // Old 3DS: no speaker chain, for speed. This buffer has no echo there (rvl/dsp.cpp), only
+    // the movies' sound, which plays as with headphones.
+    if (sSpeakers && !OLD3DS_LIGHT_MODE()) {
         speakerBlock(out, pSamples, frames);
-    } else {
+    } else if (!ready) {
         unsigned long peak = sPeak, inPeak = sInPeak;
         for (unsigned long i = 0; i < frames; i++) {
             s16 right = pSamples[i * 2], left = pSamples[i * 2 + 1];
@@ -317,7 +335,9 @@ void hostAudioQueue(const short* pSamples, unsigned long frames) {
         sPeak = peak;
         sInPeak = inPeak > peak ? inPeak : peak;
     }
-    DSP_FlushDataCache(out, frames * 4);
+    if (!ready) {
+        DSP_FlushDataCache(out, frames * 4);
+    }
     sSlots[slot].nsamples = frames;
     ndspChnWaveBufAdd(0, &sSlots[slot]);
 

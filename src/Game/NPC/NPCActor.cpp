@@ -26,6 +26,11 @@
 #include <JSystem/JGeometry/TUtil.hpp>
 #include <JSystem/JMath/JMATrigonometric.hpp>
 
+#ifdef __OLD3DS__
+extern bool gRvl3DSSkipJointCalc;  // LiveActor.cpp
+extern "C" int hostLowMemory(void);
+#endif
+
 void NPCActor_DUMMY() {
     (void)JGeometry::TUtil< f32 >::acos(1.0f);
 }
@@ -473,6 +478,13 @@ void NPCActor::calcAndSetBaseMtx() {
     }
 
     MR::setBaseTRMtx(this, _A0);
+#ifdef __OLD3DS__
+    // The callback only scales the body for the picture. With it LiveActor::calcAnmMtx
+    // calculated every NPC's joints on the undrawn loops too.
+    if (gRvl3DSSkipJointCalc && hostLowMemory()) {
+        return;
+    }
+#endif
     if (mDelegator != nullptr) {
         mDelegator->registerCallBack();
     }

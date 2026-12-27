@@ -58,6 +58,9 @@ void JAISe::startTrack_(const JASSoundParams& params) {
 }
 
 void JAISe::JAISeCategoryMgr_mixOut_(bool param_0, const JASSoundParams& params, JAISoundActivity activity) {
+#ifdef __3DS__  // a sound too far to be heard has no notes left to mix. It is mixed again before it starts
+    if (param_0 || inner_.track.getStatus() == JASTrack::STATUS_RUN)
+#endif
     mixOut_(params);
     if (isStopping()) {
         stopTrack_();

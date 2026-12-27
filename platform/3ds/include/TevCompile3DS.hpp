@@ -23,11 +23,12 @@ struct RvlTevStageDesc {
     u8 rasSwap, texSwap;  // GXTevSwapSel
 };
 
-struct RvlTevDesc {
+// Aligned to words for rvlTevCompileCached, which compares 2 of them: 4 bytes at a time, not 1.
+struct alignas(4) RvlTevDesc {
     u8 stageCount;
     RvlTevStageDesc stages[16];
     u8 swapTables[4][4];  // GXTevColorChan per r, g, b, a
-    s16 registers[4][4];  // GX_TEVPREV, GX_TEVREG0-2 as RGBA (signed, GXColorS10)
+    alignas(4) s16 registers[4][4];  // GX_TEVPREV, GX_TEVREG0-2 as RGBA (signed, GXColorS10)
     u8 konst[4][4];       // GX_KCOLOR0-3 as RGBA
 };
 

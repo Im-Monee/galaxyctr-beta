@@ -42,11 +42,29 @@ namespace WaterRender3DS {
                          (static_cast<unsigned int>(green) << 8) | blue;
     }
 
+    // The camera's matrices, looked for once a frame and not for each vertex.
+    struct Camera {
+        const TPos3f* view;
+        const Mtx44* projection;
+        unsigned long frame;
+    };
+    inline const Camera& camera() {
+        static Camera sCamera;
+        const unsigned long frame = hostGfxFrameId();
+        if (sCamera.view == nullptr || sCamera.frame != frame) {
+            sCamera.view = &MR::getCameraViewMtx();
+            sCamera.projection = MR::getCameraProjectionMtx().toCMtx44();
+            sCamera.frame = frame;
+        }
+        return sCamera;
+    }
+
     inline HostGfxVertex makeVertex(const TVec3f& position, float s0, float t0, float s1 = 0.0f, float t1 = 0.0f,
                                     float s2 = 0.0f, float t2 = 0.0f, unsigned char alpha = 255) {
+        const Camera& eye = camera();
         TVec3f view;
-        MR::getCameraViewMtx().mult(position, view);
-        const Mtx44& projection = *MR::getCameraProjectionMtx().toCMtx44();
+        eye.view->mult(position, view);
+        const Mtx44& projection = *eye.projection;
 
         HostGfxVertex vertex = {};
         vertex.x = view.x * projection[0][0] + view.z * projection[0][2];
@@ -64,6 +82,27 @@ namespace WaterRender3DS {
         vertex.s2 = s2;
         vertex.t2 = t2;
         return vertex;
+    }
+
+    // makeVertex straight into the vertex arena, for hostGfxDrawFilled: white, turned to the 3DS
+    // target (gfx.c, putPretransformed), without the copies that a draw of HostGfxVertex makes.
+    inline void putVertex(HostGfxModelVertex& out, const Camera& eye, const TVec3f& position,
+                          float s0, float t0, float s1, float t1, float s2, float t2) {
+        TVec3f view;
+        eye.view->mult(position, view);
+        const Mtx44& projection = *eye.projection;
+        out.x = view.y * projection[1][1] + view.z * projection[1][2];
+        out.y = -(view.x * projection[0][0] + view.z * projection[0][2]);
+        out.z = view.z * projection[2][2] + projection[2][3];
+        out.nx = -view.z;  // w
+        std::memset(out.rgba, 255, sizeof(out.rgba));
+        out.tex[0][0] = s0;
+        out.tex[0][1] = t0;
+        out.tex[0][2] = 0.0f;
+        out.tex[1][0] = s1;
+        out.tex[1][1] = t1;
+        out.tex[2][0] = s2;
+        out.tex[2][1] = t2;
     }
 
     inline HostGfxState makeState(void* texture0, void* texture1 = nullptr, void* texture2 = nullptr, bool blend = true,

@@ -34,10 +34,20 @@ static void threadTrampoline(void* param) {
     threadExit(0);
 }
 
-int hostThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+static ThreadStart* newThreadStart(HostThreadEntry entry, void* arg) {
     ThreadStart* start = malloc(sizeof(ThreadStart));
-    start->entry = entry;
-    start->arg = arg;
+    if (start != NULL) {
+        start->entry = entry;
+        start->arg = arg;
+    }
+    return start;
+}
+
+int hostThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    ThreadStart* start = newThreadStart(entry, arg);
+    if (start == NULL) {
+        return 0;
+    }
 
     // libctru needs a reasonable minimum: Wii threads sometimes ask for tiny stacks.
     if (stackSize < 0x10000) {
@@ -54,35 +64,47 @@ int hostThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) 
 }
 
 // ##############################################################################################
-// # A thread on the second core                                                                #
+// # Threads on the second core                                                                 #
 // #                                                                                            #
-// # Used only with the 96 MB of an Old 3DS, where rvl/dsp.cpp mixes the audio on the second    #
-// # core (the port now refuses an Old 3DS at startup, main.c). The system shares that core     #
-// # with the application for a limited part of its time: the limit is asked for first, and the #
-// # thread is refused without it. Such a thread must never touch game state.                   #
+// # Used only with the 96 MB of an Old 3DS: rvl/dsp.cpp runs the NW4C sound engine there, and  #
+// # gfx.c its render worker. The core is the system's, which lets the application have it for  #
+// # a part of the time: 30%, in turns of 0.6 ms every 2. That limit is asked for first, once,  #
+// # and the threads are refused without it. A request to a service of the system waits there   #
+// # for the system's own turn, so such a thread makes as few as it can. It must never touch    #
+// # game state.                                                                                #
 // ##############################################################################################
-int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
-    ThreadStart* start = malloc(sizeof(ThreadStart));
-    start->entry = entry;
-    start->arg = arg;
-    // The application's share of the core the system also runs on. The rsf's MaxCpu 0x9E caps it at
-    // 0x1E = 30%: asking for more is refused (0xD8E05BF4, CIA 0.16.7).
-    Result limit = APT_SetAppCpuTimeLimit(30);
-    if (R_FAILED(limit)) {
-        hostLog("second core: time limit refused (0x%08lX)\n", (unsigned long)limit);
-        free(start);
-        return 0;
+static bool askSecondCore(void) {
+    static bool asked, granted;
+    if (!asked) {
+        asked = true;
+        // The rsf's MaxCpu 0x9E caps it at 0x1E = 30%: asking for more is refused (0xD8E05BF4,
+        // CIA 0.16.7).
+        const Result limit = APT_SetAppCpuTimeLimit(30);
+        granted = R_SUCCEEDED(limit);
+        u32 percent = 0;
+        APT_GetAppCpuTimeLimit(&percent);
+        hostLog("second core: time limit %lu%% (0x%08lX)\n", (unsigned long)percent,
+                (unsigned long)limit);
     }
-    u32 granted = 0;
-    APT_GetAppCpuTimeLimit(&granted);
-    hostLog("second core: time limit %lu%%\n", (unsigned long)granted);
-    Thread thread = threadCreate(threadTrampoline, start, stackSize, IRQ_THREAD_PRIORITY, 1, true);
+    return granted;
+}
+
+static Thread core1Thread(HostThreadEntry entry, void* arg, unsigned long stackSize, int priority,
+                          bool detached) {
+    ThreadStart* start = askSecondCore() ? newThreadStart(entry, arg) : NULL;
+    if (start == NULL) {
+        return NULL;
+    }
+    Thread thread = threadCreate(threadTrampoline, start, stackSize, priority, 1, detached);
     if (thread == NULL) {
         hostLog("second core: thread refused\n");
         free(start);
-        return 0;
     }
-    return 1;
+    return thread;
+}
+
+int hostCore1ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    return core1Thread(entry, arg, stackSize, IRQ_THREAD_PRIORITY, true) != NULL;
 }
 
 // ##############################################################################################
@@ -98,9 +120,10 @@ static Thread core2Thread(HostThreadEntry entry, void* arg, unsigned long stackS
     if (R_FAILED(APT_CheckNew3DS(&isNew)) || !isNew) {
         return NULL;
     }
-    ThreadStart* start = malloc(sizeof(ThreadStart));
-    start->entry = entry;
-    start->arg = arg;
+    ThreadStart* start = newThreadStart(entry, arg);
+    if (start == NULL) {
+        return NULL;
+    }
     Thread thread = threadCreate(threadTrampoline, start, stackSize, priority, 2, detached);
     if (thread == NULL) {
         hostLog("core 2: thread refused\n");
@@ -115,12 +138,13 @@ int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackS
 
 // The render worker (gfx.c): below the sound mixer and the loading screen on the same core, so
 // a frame's long run of draws never makes the sound wait (the mixer has about 50 ms of margin).
-#define CORE2_WORKER_PRIORITY 0x31
+#define WORKER_PRIORITY 0x31
 
 // Joinable: it wakes up on its own (a timed wait), so at quit it must be stopped and waited for
 // before exit frees the heap its stack is on (stopHostThreads, main.c).
-void* hostCore2WorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
-    return core2Thread(entry, arg, stackSize, CORE2_WORKER_PRIORITY, false);
+void* hostWorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    return hostLowMemory() ? core1Thread(entry, arg, stackSize, WORKER_PRIORITY, false)
+                           : core2Thread(entry, arg, stackSize, WORKER_PRIORITY, false);
 }
 
 void hostThreadJoin(void* thread) {
@@ -144,6 +168,9 @@ void hostSleepMicroseconds(unsigned long microseconds) {
 // ##############################################################################################
 void* hostSemaphoreCreate(void) {
     LightSemaphore* sem = malloc(sizeof(LightSemaphore));
+    if (sem == NULL) {
+        hostFatal("Not enough RAM for a semaphore.");
+    }
     LightSemaphore_Init(sem, 0, 0x7FFF);
     return sem;
 }
@@ -192,6 +219,14 @@ unsigned hostInterruptPeek(void) {
 static volatile unsigned long sVBlankCount;
 static volatile unsigned long long sVBlankTick;  // system tick of the last vertical blank
 
+static u64 sIdleTicks;  // the game's threads alone wait and read it, one at a time
+
+unsigned long long hostInterruptTakeIdleTicks(void) {
+    const u64 ticks = sIdleTicks;
+    sIdleTicks = 0;
+    return ticks;
+}
+
 void hostInterruptWait(void) {
     // Debug fast-forward: when every game thread is waiting, the next retrace comes at once
     // instead of at the next screen refresh, so idle time disappears.
@@ -203,10 +238,12 @@ void hostInterruptWait(void) {
         return;
     }
 
+    const u64 start = svcGetSystemTick();
     while (!hostInterruptPending()) {
         LightEvent_Wait(&sIrqEvent);
         LightEvent_Clear(&sIrqEvent);
     }
+    sIdleTicks += svcGetSystemTick() - start;
 }
 
 // ##############################################################################################

@@ -127,6 +127,10 @@ def main():
     # ##############################################################################################
     arch = "-march=armv6k -mtune=mpcore -mfloat-abi=hard -mtp=soft"
     common = f"{arch} -O2 -g -fno-math-errno -mword-relocations -ffunction-sections -fdata-sections -fno-strict-aliasing -D__3DS__"
+    # __OLD3DS__: the Old 3DS speed cuts (owner, 21 Dec 2026), each in #ifdef __OLD3DS__ or behind
+    # OLD3DS_LIGHT_MODE() (host.h), and still asked at run time (hostLowMemory), so one build runs
+    # on every model. Taking this define out builds the game without them.
+    common += " -D__OLD3DS__"
 
     version_defs = " ".join([f"-D{v}={i}" for i, v in enumerate(VERSIONS)] + [f"-DVERSION={version_num}", "-DNDEBUG=1"])
     game_includes = " ".join(
@@ -144,17 +148,18 @@ def main():
         ]
     )
     # ##############################################################################################
-    # # Game code at -O3                                                                           #
+    # # Game code at -O2                                                                           #
     # #                                                                                            #
-    # # Since CIA 0.24.14 the game's code is built at -O3 (the later flag wins over common's -O2). #
-    # # In the Comet Observatory core 0 is the limit and its update and calcAnim time is spread    #
-    # # over hundreds of objects (CIA 0.24.13 log: Mario, the costliest, 114 ms in 100 loops of    #
-    # # about 1900), so no single function is worth rewriting; see                                 #
-    # # _workspace/plans/velocita_piu_core.md "Tappa D". -O3 changes no floating point result,     #
-    # # only inlining, unrolling and the like.                                                     #
+    # # The same level as the host code (common's). From CIA 0.24.14 to 0.25.55 the game's code    #
+    # # had -O3, chosen on a New 3DS, where the gain was within the noise. An Old 3DS keeps only   #
+    # # 16 KB of code in its cache and has no second one: a loop of the game runs hundreds of      #
+    # # objects' code once each, and most of the time goes to reading that code from memory. -O2   #
+    # # is 14 to 29% smaller. Drawing a frame of real models at -O2 costs 8% less than at -O3,     #
+    # # and -Os costs more than -O2 (tools/3ds/tests/models). Neither level changes a floating     #
+    # # point result.                                                                              #
     # ##############################################################################################
     game_flags = (
-        f"{common} -O3 -std=gnu++14 -fno-rtti -fno-exceptions -fpermissive -w "
+        f"{common} -std=gnu++14 -fno-rtti -fno-exceptions -fpermissive -w "
         "-fno-short-enums -fshort-wchar -fexec-charset=CP932 "
         # Metrowerks never reuses the stack slot of a variable whose block has ended, and the
         # game relies on it (e.g. LayoutManager keeps a pointer into such a buffer).
@@ -202,11 +207,117 @@ def main():
         "  description = CC(host) $in",
         "",
         "rule link",
-        f"  command = {gxx} -specs=3dsx.specs -g {arch} -Wl,--no-enum-size-warning -Wl,--no-wchar-size-warning -Wl,--wrap=sprintf,--wrap=snprintf,--wrap=vsprintf,--wrap=vsnprintf,--wrap=__system_allocateHeaps -Wl,--gc-sections "
-        f"-Wl,-Map,$map @$out.rsp -L{dkp / 'libctru' / 'lib'} -lcitro3d -lctru -lm -o $out",
+        f"  command = {gxx} -specs=3dsx.specs -g {arch} -Wl,--no-enum-size-warning -Wl,--no-wchar-size-warning -Wl,--wrap=sprintf,--wrap=snprintf,--wrap=vsprintf,--wrap=vsnprintf,--wrap=__system_allocateHeaps,--wrap=GPUCMD_Add -Wl,--gc-sections "
+        # The replacements in platform/3ds/rvl/anim_math.cpp.
+        "-Wl,--wrap=_Z11JMAQuatLerpPK10QuaternionS1_fPS_,--wrap=fmodf,--wrap=gspSubmitGxCommand,"
+        "--wrap=_Z25J3DPSCalcInverseTransposePA4_fPA3_f,"
+        "--wrap=_ZN12J3DMtxBuffer21calcWeightEnvelopeMtxEv,"
+        # The remotes' motion, in platform/3ds/rvl/kpad.cpp.
+        "--wrap=_ZN16WPadAcceleration6updateEv,--wrap=_ZN4WPad6updateEv,"
+        # Searches by name and along rails, in platform/3ds/rvl/searches.cpp.
+        "--wrap=_ZNK21AudSoundNameConverter10getSoundIDEPKc,"
+        "--wrap=_ZNK21AudSoundNameConverter10getSoundIDEPKcm,"
+        "--wrap=_ZNK10BezierRail22getNearestRailPosCoordERKN9JGeometry5TVec3IfEE,"
+        "--wrap=_ZN2MR18calcNearestRailPosEPN9JGeometry5TVec3IfEEPK9LiveActorRKS2_,"
+        "--wrap=_ZNK19XanimeResourceTable13findResMotionEPKc,"
+        "--wrap=_ZNK19XanimeResourceTable12getGroupInfoEPKc,"
+        "--wrap=_ZNK15ActorAnimKeeper9isPlayingEPKc,"
+        "--wrap=_ZN2MR25setTextBoxNumberRecursiveEP11LayoutActorPKcl,"
+        "--wrap=_ZN14LayoutCoreUtil17setTextBoxMessageEPN4nw4r3lyt7TextBoxEPKw,"
+        "--wrap=_ZN8ResTable3addEPKcPvb,--wrap=_ZN8ResTable16newFileInfoTableEm,"
+        "--wrap=_ZNK16AreaObjContainer10getManagerEPKc,"
+        "--wrap=_ZNK16AreaObjContainer10getAreaObjEPKcRKN9JGeometry5TVec3IfEE,"
+        "--wrap=_ZN2MR11StageEffect11getMovingSeEPKc,"
+        "--wrap=_ZN2MR11StageEffect20tryStageEffectMovingEP9LiveActorPKc,"
+        "--wrap=_ZN12EffectKeeper6updateEv,"
+        "--wrap=_ZN12MultiEmitter11initSyncBckEP12XanimePlayerPKclf,"
+        "--wrap=_ZN12MultiEmitter10addSyncBckEPK12XanimePlayerPKc,"
+        "--wrap=_ZN12MultiEmitter17setContinueBckEndEb,"
+        "--wrap=_ZN20PlanetGravityManagerC1EPKc,"
+        "--wrap=_ZN2MR28addBaseMatrixFollowerGravityEP16GlobalGravityObjRK12JMapInfoIter,"
+        "--wrap=_ZNK20PlanetGravityManager22calcTotalGravityVectorEPN9JGeometry5TVec3IfEE"
+        "P11GravityInfoRKS2_mm,"
+        "--wrap=_ZN16AreaObjContainerC1EPKc,"
+        "--wrap=_ZNK10AreaObjMgr7find_inERKN9JGeometry5TVec3IfEE,"
+        "--wrap=_ZN2MR28disconnectToSceneTemporarilyEP7NameObj,"
+        "--wrap=_ZN2MR27disconnectToDrawTemporarilyEP7NameObj,"
+        "--wrap=_ZN2MR36executeRequirementDisconnectMovementEv,"
+        "--wrap=_ZN2MR32executeRequirementDisconnectDrawEv,"
+        "--wrap=_ZNK18JPAResourceManager11getResourceEt,"
+        "--wrap=_ZNK10JUTNameTab8getIndexEPKc,--wrap=_ZN10JUTNameTabC1EPK7ResNTAB,"
+        "--wrap=_ZN10JUTNameTab11setResourceEPK7ResNTAB,"
+        "--wrap=_ZN13SingleEmitter4linkEP15ParticleEmitter,"
+        "--wrap=_ZN12MultiEmitter7setNameEPKc,"
+        "--wrap=_ZN2MR18isRegisteredEffectEPK9LiveActorPKc,"
+        # What touches the ground and the walls, in platform/3ds/rvl/collision.cpp.
+        "--wrap=_ZN16KCollisionServer11checkSphereEP4FxyzffmPP12KC_PrismDataPfPh,"
+        "--wrap=_ZN16KCollisionServer24checkSphereWithThicknessEP4FxyzffmPP12KC_PrismDataPfPhf,"
+        "--wrap=_ZNK16KCollisionServer10checkArrowERKN9JGeometry5TVec3IfEES4_PfPhPmPP12"
+        "KC_PrismDatam,"
+        "--wrap=_ZN8Triangle8fillDataEP14CollisionPartsmP9HitSensor,"
+        "--wrap=_ZN16KCollisionServer26calcFarthestVertexDistanceEv,"
+        "--wrap=_ZN16KCollisionServer10checkPointEP4FxyzfPf,"
+        "--wrap=_ZN26CollisionCategorizedKeeper16checkStrikePointERKN9JGeometry5TVec3IfEEP7Hi"
+        "tInfo,"
+        "--wrap=_ZN26CollisionCategorizedKeeper15checkStrikeBallERKN9JGeometry5TVec3IfEEfbPK2"
+        "4CollisionPartsFilterBasePK18TriangleFilterBase,"
+        "--wrap=_ZN26CollisionCategorizedKeeper28checkStrikeBallWithThicknessERKN9JGeometry5T"
+        "Vec3IfEEffPK24CollisionPartsFilterBasePK18TriangleFilterBase,"
+        "--wrap=_ZN26CollisionCategorizedKeeper15checkStrikeLineERKN9JGeometry5TVec3IfEES4_lP"
+        "K24CollisionPartsFilterBasePK18TriangleFilterBase,"
+        "--wrap=_ZN26CollisionCategorizedKeeper26createAreaPolygonListArrayEP8TrianglemPN9JG"
+        "eometry5TVec3IfEEm,"
+        "--wrap=_ZN26CollisionCategorizedKeeper9addToZoneEP14CollisionPartsl,"
+        "--wrap=_ZN26CollisionCategorizedKeeper14removeFromZoneEP14CollisionPartsl,"
+        "--wrap=_ZN26CollisionCategorizedKeeper11addToGlobalEP14CollisionParts,"
+        "--wrap=_ZN26CollisionCategorizedKeeper16removeFromGlobalEP14CollisionParts,"
+        "--wrap=_ZN14CollisionParts11resetAllMtxEv,"
+        "--wrap=_ZN14CollisionParts11resetAllMtxERKN9JGeometry10TPosition3INS0_9TMatrix34INS0"
+        "_10SMatrix34CIfEEEEEE,"
+        "--wrap=_ZN14CollisionParts38forceResetAllMtxAndSetUpdateMtxOneTimeEv,"
+        "--wrap=_ZN14CollisionParts25updateBoundingSphereRangeEv,"
+        "--wrap=_ZN14CollisionParts25updateBoundingSphereRangeEN9JGeometry5TVec3IfEE,"
+        "--wrap=_ZN14CollisionParts9updateMtxEv,"
+        # The questions of Mario's step, in platform/3ds/rvl/mario_step.cpp.
+        "--wrap=_ZN2MR23getFirstPolyOnLineBFastERKN9JGeometry5TVec3IfEES4_PS2_P8Triangle,"
+        "--wrap=_ZN2MR23getFirstPolyOnLineToMapEPN9JGeometry5TVec3IfEEP8TriangleRKS2_S7_PK24C"
+        "ollisionPartsFilterBasePK18TriangleFilterBase,"
+        "--wrap=_ZN5Mario6updateEv,"
+        "--wrap=_ZN5Mario19checkBaseTransPointEv,"
+        "--wrap=_ZN5Mario14checkHeadPointEv,"
+        "--wrap=_ZN5Mario13createAtFieldEbf,"
+        "--wrap=_ZN5Mario14calcDistToCeilEb,"
+        "--wrap=_ZN5Mario12checkAllWallERKN9JGeometry5TVec3IfEEf,"
+        "--wrap=_ZN5Mario16checkPressDamageEv,"
+        "--wrap=_ZN5Mario14checkStartSwimEv,"
+        "--wrap=_ZN5Mario14calcFrontFloorEv,"
+        "--wrap=_ZN5Mario22recordRelativePositionEv,"
+        "--wrap=_ZN13MarioAnimator4calcEv,"
+        "--wrap=_ZN10XanimeCore10freezeCopyEP12J3DModelDataPS_mm,"
+        "--wrap=_ZNK5Mario13getGravityVecEv,--wrap=_ZNK11MarioModule14isAnimationRunEPKc,"
+        "--wrap=_ZNK11MarioModule14isInputDisableEv,"
+        # Simplified scenery fading over its whole model, in platform/3ds/gx/native.cpp.
+        "--wrap=_ZNK10DrawBuffer7drawOpaEv,"
+        # Plants at rest, Rosalina's head and materials nobody sees, in
+        # platform/3ds/rvl/actor_step.cpp.
+        "--wrap=_ZN9LiveActor8movementEv,--wrap=_ZN9LiveActor8calcAnimEv,"
+        "--wrap=_ZN13TurnJointCtrl19setCallBackFunctionEv,"
+        "--wrap=_ZN17ClippingActorInfo13judgeClippingEv,"
+        "--wrap=_ZN12ModelManager8calcAnimEv,--wrap=_ZN2MR14updateMaterialEP9LiveActor,"
+        # Effects nobody sees, in platform/3ds/rvl/effects.cpp.
+        "--wrap=_ZN14JPABaseEmitter14createParticleEv,"
+        "--wrap=_ZN17JPAEmitterManager4calcEh,"
+        "--wrap=_ZN21ParticleEmitterHolder28findAvailableParticleEmitterEv,"
+        "--wrap=_ZN21ParticleEmitterHolder6updateEb "
+        f"-Wl,--section-ordering-file=tools/3ds/hot_functions.ld "
+        f"-Wl,-Map,$map @$out.rsp tools/3ds/start_check.ld -L{dkp / 'libctru' / 'lib'} -lcitro3d -lctru -lm -o $out",
         "  rspfile = $out.rsp",
         "  rspfile_content = $in",
         "  description = LINK $out",
+        "",
+        "rule place",
+        f"  command = {quote(sys.executable)} tools/3ds/place_program.py $in $out",
+        "  description = PLACE $out",
         "",
         "rule smdh",
         f"  command = {quote(tools_dir / f'smdhtool{EXE}')} --create {quote(APP_TITLE)} {quote(APP_DESCRIPTION)} "
@@ -279,17 +390,20 @@ def main():
     # ##############################################################################################
     # # Linking and the .3dsx                                                                      #
     # #                                                                                            #
-    # # The ELF, the .3dsx made from it (with an icon only where the development repository has    #
-    # # one), and a check that the .3dsx loads (check_3dsx.py).                                    #
+    # # The ELF, given a size that suits the console's memory (place_program.py), the .3dsx made   #
+    # # from it (with an icon only where the development repository has one), and a check that the #
+    # # .3dsx loads (check_3dsx.py).                                                               #
     # ##############################################################################################
+    linked = (out / "smg_linked.elf").as_posix()  # smg.elf before place_program.py
     elf = (out / "smg.elf").as_posix()
     smdh = (out / "smg.smdh").as_posix()
     dsx = (out / "smg.3dsx").as_posix()
     stamp = (out / "smg.3dsx.checked").as_posix()
     lines += [
         "",
-        f"build {ninja_escape(elf)}: link {' '.join(ninja_escape(o) for o in objects)}",
+        f"build {ninja_escape(linked)}: link {' '.join(ninja_escape(o) for o in objects)} | tools/3ds/hot_functions.ld tools/3ds/start_check.ld",
         f"  map = {(out / 'smg.map').as_posix()}",
+        f"build {ninja_escape(elf)}: place {ninja_escape(linked)} | tools/3ds/place_program.py",
     ]
     # The HOME Menu icon is Nintendo artwork kept only in the development repository
     # (platform/3ds/meta); the public one has none, and its .3dsx is made without an icon. The

@@ -186,4 +186,10 @@ public:
     /* 0x58 */ J3DMaterialTable mMaterialTable;
     /* 0x78 */ J3DShapeTable mShapeTable;
     /* 0x88 */ J3DVertexData mVertexData;
+#ifdef __OLD3DS__
+    u32 mModelNum;  // the models made from this data (DisplayListMaker::findStillMaterials)
+#endif
+#ifdef __3DS__
+    u16 mCallBackNum;  // joints with a callback now (JointController.cpp)
+#endif
 };

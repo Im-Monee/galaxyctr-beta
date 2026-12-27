@@ -354,7 +354,7 @@ void MarioActor::drawShadow() const {
         MR::hideJoint(pSimple, "HandR0");
     }
 
-#ifdef __3DS__
+#ifdef __OLD3DS__
     // With the 96 MB of an Old 3DS (268 MHz) the silhouette is captured every third drawn frame: the
     // captured texture stays, and the capture took 7.6 ms a drawn frame (CIA 0.16.4).
     static u32 sCaptureCount;
@@ -612,6 +612,23 @@ void MarioActor::drawSilhouette() const {
         return;
     }
 
+#ifdef __OLD3DS__
+    // 3DS: the silhouette redraws Mario every frame, about 4 ms a drawn frame on an Old 3DS (CIA
+    // 0.25.42). It is drawn only while the map lies between the camera and Mario's body or upper
+    // body, where it shows him through the wall. Rays to his feet would stop on the floor.
+    // An Old 3DS makes 1 of the 2 rays a picture, in turn.
+    static bool sIsBehind[2];
+    static u8 sTurn;
+    sTurn ^= 1;
+    const TVec3f body = (mPosition + _2AC) * 0.5f;
+    sIsBehind[sTurn] = MR::isExistMapCollision(mCamPos, (sTurn == 0 ? body : _2AC) - mCamPos);
+    if (!sIsBehind[sTurn] && !hostLowMemory()) {
+        sIsBehind[sTurn ^ 1] = MR::isExistMapCollision(mCamPos, (sTurn == 0 ? _2AC : body) - mCamPos);
+    }
+    if (!sIsBehind[0] && !sIsBehind[1]) {
+        return;
+    }
+#endif
     J3DModelX* pModel = getSimpleModel();
     pModel->setDrawView(1);
     pModel->mFlags.clear();

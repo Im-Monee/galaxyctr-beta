@@ -1,0 +1,155 @@
+// ##############################################################################################
+// # memcpy, memset and memcmp in ARM assembly                                                  #
+// #                                                                                            #
+// # devkitARM's C library has the plain C versions, that move 4 bytes per instruction. The     #
+// # whole game uses them, and these 3 take their place: 32 bytes per instruction, with the     #
+// # next data asked of the slow memory in advance (pld). A copy whose 2 addresses are not      #
+// # aligned to each other goes byte by byte, as before. Every access is aligned. memcmp takes  #
+// # 8 bytes at a time when both addresses are aligned: every draw compares its state with it.  #
+// # Test: tools/3ds/tests/anim.                                                                #
+// ##############################################################################################
+#include <stddef.h>
+
+// r0 stays the destination (the result), r12 is where to write, r1 from where, r2 bytes left.
+__attribute__((naked)) void* memcpy(void* dst, const void* src, size_t size) {
+    __asm__(
+        "mov r12, r0\n"
+        "cmp r2, #8\n"
+        "blo 5f\n"
+        "eor r3, r0, r1\n"
+        "tst r3, #3\n"
+        "bne 5f\n"
+        // Bytes up to an aligned address, then words.
+        "tst r12, #3\n"
+        "beq 2f\n"
+        "1:\n"
+        "ldrb r3, [r1], #1\n"
+        "sub r2, r2, #1\n"
+        "strb r3, [r12], #1\n"
+        "tst r12, #3\n"
+        "bne 1b\n"
+        "2:\n"
+        "push {r4-r6}\n"
+        "subs r2, r2, #32\n"
+        "blo 4f\n"
+        "push {r7-r10}\n"
+        "3:\n"
+        "pld [r1, #64]\n"
+        "ldmia r1!, {r3-r10}\n"
+        "subs r2, r2, #32\n"
+        "stmia r12!, {r3-r10}\n"
+        "bhs 3b\n"
+        "pop {r7-r10}\n"
+        // Fewer than 32 are left, and the low 5 bits of r2 say how many.
+        "4:\n"
+        "tst r2, #16\n"
+        "ldmneia r1!, {r3-r6}\n"
+        "stmneia r12!, {r3-r6}\n"
+        "tst r2, #8\n"
+        "ldmneia r1!, {r3-r4}\n"
+        "stmneia r12!, {r3-r4}\n"
+        "tst r2, #4\n"
+        "ldrne r3, [r1], #4\n"
+        "strne r3, [r12], #4\n"
+        "tst r2, #2\n"
+        "ldrneh r3, [r1], #2\n"
+        "strneh r3, [r12], #2\n"
+        "tst r2, #1\n"
+        "ldrneb r3, [r1]\n"
+        "strneb r3, [r12]\n"
+        "pop {r4-r6}\n"
+        "bx lr\n"
+        "5:\n"
+        "subs r2, r2, #1\n"
+        "ldrhsb r3, [r1], #1\n"
+        "strhsb r3, [r12], #1\n"
+        "bhi 5b\n"
+        "bx lr\n");
+}
+
+__attribute__((naked)) void* memset(void* dst, int value, size_t size) {
+    __asm__(
+        "mov r12, r0\n"
+        "cmp r2, #8\n"
+        "blo 4f\n"
+        "1:\n"
+        "tst r12, #3\n"
+        "strneb r1, [r12], #1\n"
+        "subne r2, r2, #1\n"
+        "bne 1b\n"
+        "and r1, r1, #255\n"
+        "orr r1, r1, r1, lsl #8\n"
+        "orr r1, r1, r1, lsl #16\n"
+        "mov r3, r1\n"
+        "subs r2, r2, #32\n"
+        "blo 3f\n"
+        "push {r4-r9}\n"
+        "mov r4, r1\n mov r5, r1\n mov r6, r1\n mov r7, r1\n mov r8, r1\n mov r9, r1\n"
+        "2:\n"
+        "subs r2, r2, #32\n"
+        "stmia r12!, {r1, r3-r9}\n"
+        "bhs 2b\n"
+        "pop {r4-r9}\n"
+        "3:\n"
+        "tst r2, #16\n"
+        "stmneia r12!, {r1, r3}\n"
+        "stmneia r12!, {r1, r3}\n"
+        "tst r2, #8\n"
+        "stmneia r12!, {r1, r3}\n"
+        "tst r2, #4\n"
+        "strne r1, [r12], #4\n"
+        "tst r2, #2\n"
+        "strneh r1, [r12], #2\n"
+        "tst r2, #1\n"
+        "strneb r1, [r12]\n"
+        "bx lr\n"
+        "4:\n"
+        "subs r2, r2, #1\n"
+        "strhsb r1, [r12], #1\n"
+        "bhi 4b\n"
+        "bx lr\n");
+}
+
+__attribute__((naked)) int memcmp(const void* a, const void* b, size_t size) {
+    __asm__(
+        "cmp r2, #8\n"
+        "blo 3f\n"
+        "orr r3, r0, r1\n"
+        "tst r3, #3\n"
+        "bne 3f\n"
+        "push {r4, r5}\n"
+        "subs r2, r2, #8\n"
+        "1:\n"
+        "ldmia r0!, {r3, r4}\n"
+        "ldmia r1!, {r5, r12}\n"
+        "cmp r3, r5\n"
+        "cmpeq r4, r12\n"
+        "bne 2f\n"
+        "subs r2, r2, #8\n"
+        "bhs 1b\n"
+        "add r2, r2, #8\n"
+        "pop {r4, r5}\n"
+        "b 3f\n"
+        // The first word that differs, with its lowest byte made the highest.
+        "2:\n"
+        "cmp r3, r5\n"
+        "moveq r3, r4\n"
+        "moveq r5, r12\n"
+        "rev r3, r3\n"
+        "rev r5, r5\n"
+        "cmp r3, r5\n"
+        "movhi r0, #1\n"
+        "mvnlo r0, #0\n"
+        "pop {r4, r5}\n"
+        "bx lr\n"
+        "3:\n"
+        "subs r2, r2, #1\n"
+        "movlo r0, #0\n"
+        "bxlo lr\n"
+        "ldrb r3, [r0], #1\n"
+        "ldrb r12, [r1], #1\n"
+        "cmp r3, r12\n"
+        "beq 3b\n"
+        "sub r0, r3, r12\n"
+        "bx lr\n");
+}

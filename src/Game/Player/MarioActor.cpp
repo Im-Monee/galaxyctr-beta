@@ -746,6 +746,11 @@ void MarioActor::exeWait() {
 }
 
 void MarioActor::movement() {
+    // 3DS: profile timing in phases (SysTimer3DS.hpp, types 35-39).
+#ifdef __3DS__
+    SysPhase3DS phase3DS;
+    phase3DS.next(35);
+#endif
     // FIXME: wrong stack
     _46C = nullptr;
     _378++;
@@ -755,7 +760,13 @@ void MarioActor::movement() {
     updateCameraInfo();
     _4A8 = 0;
     _4AC = HALF_PI / 2.0f;
+#ifdef __3DS__
+    phase3DS.next(36);
+#endif
     LiveActor::movement();
+#ifdef __3DS__
+    phase3DS.next(37);
+#endif
     TVec3f stack_134(mPosition - _294);
     TVec3f stack_128(stack_134 - mVelocity);
     _27C = stack_134;
@@ -914,6 +925,9 @@ void MarioActor::movement() {
         }
     }
 
+#ifdef __3DS__
+    phase3DS.next(38);
+#endif
     if (mMario->mDrawStates._1A) {
         mMario->mDrawStates._1A = false;
         mMarioAnim->MarioAnimator::update();
@@ -921,6 +935,9 @@ void MarioActor::movement() {
 
     mMario->recordRelativePosition();
     updateTransForCamera();
+#ifdef __3DS__
+    phase3DS.next(39);
+#endif
     calcAnimInMovement();
     _935 = false;
     mMario->_2D0 = 0.0f;

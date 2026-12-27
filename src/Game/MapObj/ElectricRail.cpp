@@ -352,7 +352,14 @@ void ElectricRail::draw() const {
 
     if (isNerve(GET_NERVE(ElectricRail, ElectricRailNrvWait))) {
 #ifdef __3DS__
-        drawRailGX(30.0f);  // initDisplayList's planes
+        // initDisplayList's planes: made for the first picture, then the GPU has them.
+        if (!TDDraw::drawKeptStrips(this)) {
+            TDDraw::startKeptStrips();
+            drawRailGX(30.0f);
+            if (!TDDraw::endKeptStrips(this)) {
+                drawRailGX(30.0f);
+            }
+        }
 #else
         GXCallDisplayList(mDisplayListBuffer, mDisplayListSize);
 #endif

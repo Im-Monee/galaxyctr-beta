@@ -21,6 +21,9 @@ bool rvlNativeFarPacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLig
 // Early culling (platform/3ds/gx/native.cpp): whether a packet may be in view, and the log's count
 // of the packets of materials left out whole.
 bool rvlNativePacketInView(J3DShapePacket* pPacket);
+// Equal packets drawn together (native.cpp rvlNativeBatchPacket).
+bool rvlNativeBatchPacket(J3DShapePacket* pPacket, const ActorLightInfo* pLight, bool ambient);
+void rvlNativeBatchFlush();
 void rvlNativeCountEarlyCulled(u32 packets);
 #endif
 
@@ -118,10 +121,17 @@ void DrawBufferShapeDrawer::draw() const {
             getLightLoader(idx)->loadLight();
             materialAmbient = false;
         }
-        if ((packet->mpShape->mFlags & 1) == 0 && !rvlNativeFarPacket(packet, rvlNativeLoadedLight())) {
-            rvlNativePacket(packet, rvlNativeLoadedLight(), materialAmbient);
+        // Equal packets of a one-matrix shape (the festival's flowers) go out together on the
+        // Old 3DS, up to 10 in a draw (native.cpp rvlNativeBatchPacket). Any other packet draws
+        // the batch so far first.
+        const ActorLightInfo* light = rvlNativeLoadedLight();
+        const bool shown = (packet->mpShape->mFlags & 1) == 0;
+        if (shown && !rvlNativeBatchPacket(packet, light, materialAmbient) &&
+            !rvlNativeFarPacket(packet, light)) {
+            rvlNativePacket(packet, light, materialAmbient);
         }
     }
+    rvlNativeBatchFlush();
     return;
 #endif
     mMatPacket->mpDisplayListObj->callDL();

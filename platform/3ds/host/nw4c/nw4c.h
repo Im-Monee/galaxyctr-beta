@@ -144,8 +144,9 @@ int nw4cSoundWaves(const uint8_t* cseq, uint32_t cseqSize, uint32_t start, const
 // # sound mixer's core (rvl/dsp.cpp, mixJob). The other calls come from JAudio's tracks and    #
 // # ME notes on the game's core (snd/JASTrack.cpp, snd/JASChannel.cpp). Each call holds the    #
 // # host's engine lock (nw4cHostLock) for its whole run, so they never overlap, except the     #
-// # mix calls nw4cPlayerSetMix, nw4cPlayerSetTrackMix and nw4cPlayerTracks: they use           #
-// # mailboxes that nw4cTick reads at its start and fills at its end (nw4c_seq.c).              #
+// # calls made every sub-frame, nw4cPlayerSetMix, nw4cPlayerSetTrackMix, nw4cPlayerTracks,     #
+// # nw4cNoteSetMix and nw4cNoteActive: they use mailboxes that nw4cTick reads at its start and #
+// # fills at its end (nw4c_seq.c).                                                             #
 // ##############################################################################################
 #define NW4C_PLAYERS 40
 #define NW4C_TRACKS 16
@@ -240,8 +241,8 @@ void nw4cHostVoicePause(int voice, int paused);
 int nw4cHostVoicePlaying(int voice);
 void nw4cHostLog(const char* format, ...);
 // The engine lock: taken by every call of the sequence player (nw4c_seq.c) for its whole run,
-// except its three mix calls (mailboxes), never twice by the same thread. The host calls above
-// run with it held.
+// except the calls made every sub-frame (mailboxes), never twice by the same thread. The host
+// calls above run with it held.
 void nw4cHostLock(void);
 void nw4cHostUnlock(void);
 

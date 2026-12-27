@@ -88,6 +88,9 @@ bool AnmPlayerBase::isPlaying(const char* pAnimName) const {
 }
 
 MaterialAnmPlayerBase::MaterialAnmPlayerBase(const ResTable* pResTable, J3DModelData* pModelData) : AnmPlayerBase(pResTable), mModelData(pModelData) {
+#ifdef __3DS__
+    mWritableAnm = nullptr;
+#endif
 }
 
 void MaterialAnmPlayerBase::beginDiff() {

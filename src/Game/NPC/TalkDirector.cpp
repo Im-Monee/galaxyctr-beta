@@ -1,3 +1,6 @@
+#ifdef __OLD3DS__
+#include "host.h"
+#endif
 #include "Game/NPC/TalkDirector.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
 #include "Game/LiveActor/Nerve.hpp"
@@ -126,6 +129,22 @@ void TalkDirector::movement() {
     LayoutActor::movement();
 }
 
+#ifdef __OLD3DS__
+// Whether a character is so far from Mario that TalkMessageCtrl::isNearPlayer says no whatever it
+// has to say: that asks for a distance, once along gravity and once across it.
+static bool isFarFromPlayer3DS(const TalkMessageCtrl* pCtrl) {
+    const f32 distance = pCtrl->mTalkDistance;
+    if (distance <= 0.0f || pCtrl->inMessageArea()) {
+        return false;
+    }
+    TVec3f place(pCtrl->mHostActor->mPosition);
+    if (pCtrl->mMtx != nullptr) {
+        place.set< f32 >(pCtrl->mMtx[0][3], pCtrl->mMtx[1][3], pCtrl->mMtx[2][3]);
+    }
+    return place.squared(*MR::getPlayerCenterPos()) > 2.1f * distance * distance;
+}
+#endif
+
 bool TalkDirector::request(TalkMessageCtrl* pCtrl, bool force) {
     _4D = false;
     bool var31 = false;
@@ -133,6 +152,19 @@ bool TalkDirector::request(TalkMessageCtrl* pCtrl, bool force) {
     if (isInvalidTalk()) {
         return false;
     }
+
+#ifdef __OLD3DS__
+    // The dialogue of a far character is gone through 1 time in 8: it was at every loop, before
+    // the question whether Mario is near.
+    static u8 sTurn;
+    if (!force && hostLowMemory() && ++sTurn % 8 != 0 && isNerve(GET_NERVE(TalkDirector, TalkDirectorNrvWait)) && isFarFromPlayer3DS(pCtrl) &&
+        !MR::isPlayerElementModeHopper()) {
+        if (MR::isTalkNone(pCtrl)) {
+            TalkFunction::onTalkStateEntry(pCtrl);
+        }
+        return false;
+    }
+#endif
 
     if (pCtrl->mIsOnRootNodeAuto) {
         if (TalkFunction::isShortTalk(pCtrl)) {

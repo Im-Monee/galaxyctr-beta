@@ -100,6 +100,12 @@ void AstroMapObj::exeWait() {
             setStateAlive();
         }
     }
+#ifdef __3DS__  // the question compares demo names, and only 2 kinds of object use the answer
+    if ((!isNerve(GET_NERVE(AstroMapObj, AstroMapObjNrvAlive)) && !isNerve(GET_NERVE(AstroMapObj, AstroMapObjNrvAliveAfterDemo))) ||
+        (!MR::isEqualString(_CC, "AstroRotateStepA") && !MR::isEqualString(_CC, "AstroRotateStepB"))) {
+        return;
+    }
+#endif
     if (AstroMapObj::isPlayMachineSE() &&
         (isNerve(GET_NERVE(AstroMapObj, AstroMapObjNrvAlive)) || isNerve(GET_NERVE(AstroMapObj, AstroMapObjNrvAliveAfterDemo)))) {
         if (MR::isEqualString(_CC, "AstroRotateStepA")) {

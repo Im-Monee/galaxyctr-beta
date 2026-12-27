@@ -4,7 +4,7 @@
 // developer's CIA script and the builder (tools/beta/galaxyctr_builder.py, port_version).
 // Raised for every CIA.
 #define SMG_CIA_VERSION_MAJOR 0
-#define SMG_CIA_VERSION_MINOR 25
+#define SMG_CIA_VERSION_MINOR 26
 #define SMG_CIA_VERSION_MICRO 0
 #define SMG_STRINGIFY_INNER(value) #value
 #define SMG_STRINGIFY(value) SMG_STRINGIFY_INNER(value)

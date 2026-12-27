@@ -583,7 +583,7 @@ def register_linux_desktop(icon):
         entry = ("[Desktop Entry]\n"
                  "Type=Application\n"
                  "Name=GalaxyCTR Builder\n"
-                 "Comment=Super Mario Galaxy for New Nintendo 3DS, made from your own disc\n"
+                 "Comment=Super Mario Galaxy for Nintendo 3DS, made from your own disc\n"
                  f"Exec={desktop_exec(Path(sys.executable).resolve())}\n"
                  # The picture's own path: by its name alone (the icon theme's lookup) GNOME
                  # showed the gear, in the dock and among the applications (owner, 25 Nov 2026).
@@ -2398,10 +2398,10 @@ class QuestionCard(Glass):
         kind = request.kind
         ftp_choice = kind == "yes" and request.question.startswith("Copy over Wi-Fi with FTP")
         caption = {"yes": "Question", "disc": "Your game disc", "folder": "Kept game files", "sd": "SD card",
-                   "ftp": "Copy over Wi-Fi", "text": "Question"}[kind if kind in ("yes", "disc", "folder", "sd", "ftp") else "text"]
+                   "ftp": "Copy over Wi-Fi", "console": "Your console"}.get(kind, "Question")
         head = QHBoxLayout()
         head.setSpacing(10)
-        head.addWidget(IconLabel({"disc": "star", "folder": "list", "sd": "save", "ftp": "comet"}.get(kind, "question"), 30))
+        head.addWidget(IconLabel({"disc": "star", "folder": "list", "sd": "save", "ftp": "comet", "console": "mario"}.get(kind, "question"), 30))
         head.addWidget(label(caption, 13, 600, CYAN))
         head.addStretch(1)
         layout.addLayout(head)
@@ -2410,6 +2410,8 @@ class QuestionCard(Glass):
             title = "Choose your Super Mario Galaxy disc image"
         elif kind == "sd" and os.name != "nt":
             title = "Folder of the SD card"  # no drive letters here: the terminal's question asks for a number
+        elif kind == "console":
+            title = "Which console is the game for?"
         layout.addWidget(label(title, 22, 600, INK, "heading", wrap=True))
         explanation = EXPLAINED.get(request.question)
         if ftp_choice:
@@ -2426,6 +2428,11 @@ class QuestionCard(Glass):
                            "Lower the number if the app refuses them.")
         elif kind == "sd":
             explanation = "Insert the 3DS's SD card into this computer, then choose it. Your saves on it are kept."
+        elif kind == "console":
+            explanation = ("New 3DS: New 3DS, New 3DS XL and New 2DS XL. "
+                           "Old 3DS: the first 3DS, 3DS XL and 2DS. "
+                           "Only the New models have a C-Stick and the ZL and ZR buttons. "
+                           "On an Old 3DS the game is slower and has no movies.")
         if explanation:
             layout.addWidget(label(explanation, 14, 400, MUTED, wrap=True))
         if request.problem:
@@ -2450,6 +2457,13 @@ class QuestionCard(Glass):
             layout.addLayout(button_row([no, yes], "center"))
             layout.addLayout(button_row([stop], "center"))
             self.first = yes
+        elif kind == "console":  # the answers of galaxyctr_builder.ask_console
+            new, old = Button("New 3DS", "yes"), Button("Old 3DS", "yes")
+            new.clicked.connect(lambda: self.reply("1"))
+            old.clicked.connect(lambda: self.reply("2"))
+            layout.addLayout(button_row([new, old], "center"))
+            layout.addLayout(button_row([stop], "center"))
+            self.first = new
         else:
             go = Button("Continue", "yes", icon="a_button")
             go.clicked.connect(self.submit)
@@ -3274,7 +3288,7 @@ class StartPage(QWidget):
         layout.addStretch(2)
         self.logo = Logo()
         layout.addWidget(self.logo, 5)
-        subtitle = label("Super Mario Galaxy for New Nintendo 3DS", 22, 600, INK, "heading")
+        subtitle = label("Super Mario Galaxy for Nintendo 3DS", 22, 600, INK, "heading")
         subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(subtitle)
         layout.addSpacing(6)
@@ -3286,7 +3300,7 @@ class StartPage(QWidget):
         chips = QHBoxLayout()
         chips.setSpacing(10)
         chips.addStretch(1)
-        for text, color, icon in (("Your own USA disc (RMGE01)", CYAN, "star"), ("New 3DS, New 3DS XL, New 2DS XL", ICE, "mario"),
+        for text, color, icon in (("Your own USA disc (RMGE01)", CYAN, "star"), ("New 3DS and Old 3DS", ICE, "mario"),
                                   ("Your saves are kept", GOOD, "save")):
             chip = Chip(text, color, icon=icon)
             chips.addWidget(chip)
@@ -3901,8 +3915,8 @@ class DonePage(QWidget):
             self.title.setText("Your game is ready")
             sound = "" if result.get("sound") else ("\n\nNote: sdmc:/3ds/dspfirm.cdc is missing, so the game would "
                                                     "have no sound. Run the homebrew app DSP1 once on your 3DS.")
-            self.message.setText(f"If the SD card is in this computer, put it back into your 3DS. Then install "
-                                 f"cias/{B.CIA_NAME} with FBI or another CIA installer.{sound}")
+            steps = " ".join(B.install_lines(result.get("console", "new")))
+            self.message.setText(f"If the SD card is in this computer, put it back into your 3DS. {steps}{sound}")
         else:
             self.title.setText("Build complete!" if good else "Built, but not copied")
             problem = f"{build_page.errors[-1]}\n\n" if build_page.errors else ""

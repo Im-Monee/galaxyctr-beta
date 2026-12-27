@@ -13,6 +13,7 @@
 #include "host.h"
 #include "rvl_internal.h"
 #include <revolution.h>
+#include <ctype.h>
 #include <strings.h>
 
 // Set to log every path the game looks for without finding it.
@@ -108,6 +109,84 @@ static void scanDirectory(u32 dirIndex) {
     sEntries[dirIndex].mNextOrSize = sEntryCount;
 }
 
+// ##############################################################################################
+// # The table from the file cache's list                                                       #
+// #                                                                                            #
+// # The file cache's index (host/fs.c) lists every game file, and once it is there only the    #
+// # files it lists open. Built from it, the table needs no folder reads: scanning the card's   #
+// # 2522 entries took about 4.4 s at every start on an Old 3DS (CIA 0.25.44). The converter    #
+// # and the builder write the index again whenever they change the files. Sorted whole and     #
+// # without case, the paths come in the scan's order: a folder sorts as its name with a slash, #
+// # its contents follow it. Without a file cache the card is scanned as before.                #
+// ##############################################################################################
+static int comparePaths(const void* pA, const void* pB) {
+    return strcasecmp(*static_cast< const char* const* >(pA),
+                      *static_cast< const char* const* >(pB));
+}
+
+// Drops every entry but the root, after a list that could not be used.
+static void clearTable() {
+    for (u32 i = 1; i < sEntryCount; i++) {
+        free(sEntries[i].mName);
+    }
+    sEntryCount = 1;
+}
+
+static bool buildFromFileCache() {
+    unsigned long count = 0;
+    const char** paths = hostFileCacheGamePaths(&count);
+    if (paths == nullptr || count == 0) {
+        free(paths);
+        return false;
+    }
+    qsort(paths, count, sizeof(paths[0]), comparePaths);
+
+    static const int kMaxDepth = 16;
+    // folders[0] is the root, folders[depth] the deepest folder still open.
+    u32 folders[kMaxDepth + 1] = {0};
+    int depth = 0;
+    char name[128];
+    const size_t rootLength = strlen(hostFilesRoot()) + 1;
+    for (unsigned long i = 0; i < count; i++) {
+        const char* rest = paths[i] + rootLength;
+        // The open folders this path is still inside stay open, the others end here.
+        int level = 0;
+        while (level < depth) {
+            const char* slash = strchr(rest, '/');
+            const size_t length = slash != nullptr ? slash - rest : 0;
+            const char* folder = sEntries[folders[level + 1]].mName;
+            if (slash == nullptr || strncasecmp(folder, rest, length) != 0 ||
+                folder[length] != '\0') {
+                break;
+            }
+            rest = slash + 1;
+            level++;
+        }
+        for (; depth > level; depth--) {
+            sEntries[folders[depth]].mNextOrSize = sEntryCount;
+        }
+        // New folders on the way, then the file.
+        for (const char* slash; (slash = strchr(rest, '/')) != nullptr; rest = slash + 1) {
+            const size_t length = slash - rest;
+            if (depth == kMaxDepth || length >= sizeof(name)) {
+                free(paths);
+                clearTable();
+                return false;
+            }
+            memcpy(name, rest, length);
+            name[length] = '\0';
+            folders[depth + 1] = addEntry(name, true, folders[depth]);
+            depth++;
+        }
+        addEntry(rest, false, folders[depth]);
+    }
+    for (; depth >= 0; depth--) {
+        sEntries[folders[depth]].mNextOrSize = sEntryCount;
+    }
+    free(paths);
+    return true;
+}
+
 static void buildPath(u32 entry, char* pDst, u32 size) {
     if (entry == 0) {
         snprintf(pDst, size, "%s", hostFilesRoot());
@@ -119,15 +198,54 @@ static void buildPath(u32 entry, char* pDst, u32 size) {
     snprintf(pDst + len, size - len, "/%s", sEntries[entry].mName);
 }
 
-static s32 findChild(u32 dir, const char* pName, size_t nameLen) {
-    for (u32 i = dir + 1; i < static_cast< u32 >(sEntries[dir].mNextOrSize);) {
-        if (strncasecmp(sEntries[i].mName, pName, nameLen) == 0 && sEntries[i].mName[nameLen] == '\0') {
-            return i;
-        }
-        i = sEntries[i].mIsDir ? sEntries[i].mNextOrSize : i + 1;
-    }
+// ##############################################################################################
+// # Finding a name in a folder                                                                 #
+// #                                                                                            #
+// # The game looks for each object's files under several names, most of which do not exist.    #
+// # Each was compared with every name of its folder, about 1800 in ObjectData. The entries are #
+// # in a hash table by folder and name now, without case as on the disc.                       #
+// ##############################################################################################
+static u16* sIndex;  // entry numbers, 0 in an empty slot (entry 0, the root, is in no folder)
+static u32 sIndexMask;
 
-    return -1;
+// The slot of a name in a folder, or the empty one it would take.
+static u16& indexSlot(u32 dir, const char* pName, size_t nameLen) {
+    u32 hash = 2166136261u ^ dir;
+    for (size_t i = 0; i < nameLen; i++) {
+        hash = (hash ^ tolower(static_cast< u8 >(pName[i]))) * 16777619u;
+    }
+    for (;; hash++) {
+        u16& slot = sIndex[hash & sIndexMask];
+        const FstEntry& entry = sEntries[slot];
+        if (slot == 0 ||
+            (entry.mParent == dir && strncasecmp(entry.mName, pName, nameLen) == 0 &&
+             entry.mName[nameLen] == '\0')) {
+            return slot;
+        }
+    }
+}
+
+static void buildIndex() {
+    u32 slots = 1024;
+    while (slots < sEntryCount * 2) {
+        slots *= 2;
+    }
+    sIndex = static_cast< u16* >(calloc(slots, sizeof(u16)));
+    sIndexMask = slots - 1;
+    if (sIndex == nullptr || sEntryCount > 0x10000) {
+        hostFatal("Could not index the %lu game files.", sEntryCount);
+    }
+    for (u32 i = 1; i < sEntryCount; i++) {
+        u16& slot = indexSlot(sEntries[i].mParent, sEntries[i].mName, strlen(sEntries[i].mName));
+        if (slot == 0) {
+            slot = static_cast< u16 >(i);
+        }
+    }
+}
+
+static s32 findChild(u32 dir, const char* pName, size_t nameLen) {
+    const u16 entry = indexSlot(dir, pName, nameLen);
+    return entry != 0 ? entry : -1;
 }
 
 // ##############################################################################################
@@ -252,11 +370,16 @@ void DVDInit(void) {
 
     u64 start = hostGetTick();
     addEntry("", true, 0);
-    scanDirectory(0);
+    const bool listed = buildFromFileCache();
+    if (!listed) {
+        scanDirectory(0);
+    }
+    buildIndex();
     sCurrentDir = 0;
 
     u64 ms = (hostGetTick() - start) * 1000 / hostGetTickFrequency();
-    hostLog("Disc: %lu entries in %s (%lu ms)\n", sEntryCount, hostFilesRoot(), static_cast< u32 >(ms));
+    hostLog("Disc: %lu entries in %s, %s (%lu ms)\n", sEntryCount, hostFilesRoot(),
+            listed ? "from the file cache's list" : "scanned", static_cast< u32 >(ms));
     if (sEntryCount <= 1) {
         hostFatal("No game files found.\nCopy the game files to %s.", hostFilesRoot());
     }

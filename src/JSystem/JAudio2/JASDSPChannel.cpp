@@ -2,6 +2,11 @@
 #include "JSystem/JAudio2/JASHeapCtrl.hpp"
 #include "JSystem/JKernel/JKRSolidHeap.hpp"
 
+// Old 3DS: hostLowMemory, true in the 96 MB of an Old 3DS (updateAll).
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+#endif
+
 static const s32 MAX_DSP_CHANNELS = 64;
 
 JASDSPChannel* JASDSPChannel::sDspChannels;
@@ -196,6 +201,15 @@ void JASDSPChannel::updateProc() {
 }
 
 void JASDSPChannel::updateAll() {
+#ifdef __OLD3DS__
+    // Old 3DS: no sound uses these 64 channels, the NW4C engine plays them all
+    // (snd/JASTrack.cpp, snd/JASChannel.cpp). Only the last group's message matters, it starts
+    // the next sub-frame.
+    if (hostLowMemory()) {
+        JASDsp::releaseHalt(3);
+        return;
+    }
+#endif
     for (u32 i = 0; i < MAX_DSP_CHANNELS; i++) {
         if ((i & 0xf) == 0 && i != 0) {
             JASDsp::releaseHalt((i - 1) >> 4);

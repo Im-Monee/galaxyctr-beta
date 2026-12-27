@@ -196,7 +196,9 @@ void JPADynamicsBlock::create(JPAEmitterWorkData* work) {
             // (MarioGCaptureLight) was thin and pale.
             const u32 shapeType = work->mpRes->getBsp()->getType();
             if (shapeType != 5 && shapeType != 6 && emtr->mRateStep == 0) {
-                newPtclCount *= hostPerfDetail();
+                // Half again: particles cost about 33 ms a frame in the Peach's Castle festival
+                // on an Old 3DS, at 9% speed (CIA 0.25.26).
+                newPtclCount *= 0.5f * hostPerfDetail();
             }
 #endif
             f32 newEmitCount = emtr->mEmitCount + newPtclCount;

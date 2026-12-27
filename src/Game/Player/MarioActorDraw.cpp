@@ -30,6 +30,9 @@
 #ifdef __3DS__
 #include "GXDelta3DS.hpp"
 #endif
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);  // platform/3ds/host/system.c
+#endif
 #include <JSystem/J3DGraphAnimator/J3DJoint.hpp>
 #include <JSystem/J3DGraphAnimator/J3DModelData.hpp>
 #include <JSystem/J3DGraphBase/J3DMaterial.hpp>
@@ -373,10 +376,29 @@ void MarioActor::changeDisplayMode(u8 mode) {
     mSearchLightThrowPos->setBaseMtx(handMtx);
 }
 
+#ifdef __OLD3DS__
+extern bool gMarioSkinPending3DS;  // MarioAnimator.cpp
+#endif
+
 void MarioActor::calcViewAndEntry() {
     decideShadowMode();
+#ifdef __OLD3DS__
+    // Old 3DS: the shadow in place of the reflection on a glass floor, which drew Mario 3 more
+    // times and copied the screen.
+    if (_A08 == 2 && hostLowMemory()) {
+        _A08 = 1;
+        _A09 = 0;
+    }
+#endif
 
     J3DModelX* model = getJ3DModel();
+    // Old 3DS: a picture right after a loop that was not drawn, as when the game pauses.
+#ifdef __OLD3DS__
+    if (gMarioSkinPending3DS) {
+        gMarioSkinPending3DS = false;
+        model->calcWeightEnvelopeMtx();
+    }
+#endif
     model->mFlags._1C = false;
     model->swapDrawBuffer(4);
     getSimpleModel()->swapDrawBuffer(4);

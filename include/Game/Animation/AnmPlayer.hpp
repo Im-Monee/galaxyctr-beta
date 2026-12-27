@@ -39,4 +39,7 @@ public:
     void endDiff();
 
     /* 0x20 */ J3DModelData* mModelData;
+#ifdef __3DS__
+    J3DAnmBase* mWritableAnm;  // the animation whose texture matrices exist (ModelManager.cpp)
+#endif
 };

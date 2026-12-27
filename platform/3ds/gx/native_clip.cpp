@@ -25,6 +25,7 @@
 // ##############################################################################################
 #include "gx_state.h"
 #include "host.h"
+#include <JSystem/JUtility/JUTTexture.hpp>
 #include <revolution/mtx.h>
 #include <cmath>
 #include <cstdio>
@@ -47,7 +48,12 @@ namespace {
 
     u32 sClipDraws, sClipTriangles, sInvalidTriangles, sInvalidReports, sCulledDraws;
     u32 sRunCullDraws, sRunCullTriangles;  // rvlNativeRunCullSubmit: draws cut, triangles left out
-    u32 sSmallDraws;  // draws under the lowered detail's size (rvlNativeClipNeeded)
+    // Its large groups tested, the time testing their runs and copying the indices kept, and the
+    // triangles sent (whole draws of large groups included): the festival's garden planet cost
+    // about 0.69 ms a submit on an Old 3DS where a flower's cost 0.25 (CIA 0.25.31).
+    u32 sRunCullTests, sRunCullSent;
+    u64 sRunCullTestTicks, sRunCullCopyTicks;
+    u32 sCoreCulled;  // packets core 0 left out for the same reason as sCulledDraws
     u32 sInvalidMatrixDraws, sMatrixReports;  // draws dropped whole for their matrices
 
     // Floats of a report as their bits (NaN and infinity stay visible; no %g in the log).
@@ -63,11 +69,10 @@ namespace {
         hostLog("%s:%s\n", label, line);
     }
     u64 sClipTicks;
-    u8 sCodes[65536];  // outcode of each vertex of the arena window, for the draw being clipped
     bool sReportedOverflow;
 
     // Clipped triangles waiting to be drawn (one triangle list per flush).
-    const u32 kOutVertices = 3072;
+    const u32 kOutVertices = 510;
     HostGfxModelVertex sOut[kOutVertices];
 
     void lerpClipVertex(void* pOut, const void* pA, const void* pB, float t) {
@@ -95,6 +100,28 @@ namespace {
         memcpy(o.v.texRow, a.v.texRow, sizeof(o.v.texRow));
     }
 
+    inline u32 floatBits(f32 value) {
+        u32 bits;
+        memcpy(&bits, &value, sizeof(bits));
+        return bits;
+    }
+
+    // Neither NaN nor infinite, on the bits: a float compare makes the ARM11 wait for the VFP's
+    // flags, and a draw tests about 40 values.
+    inline bool isFiniteBits(u32 bits) {
+        return (bits << 1) < 0xFF000000u;
+    }
+
+    inline bool allFinite(const f32* values, u32 count) {
+        const f32* const end = values + count;
+        for (; values != end; values++) {
+            if (!isFiniteBits(floatBits(*values))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Position matrix row r of the transform (3 palette rows) applied to model position p.
     inline void toView(const HostGfxTransform& t, u32 row, const f32* p, f32* out) {
         for (u32 i = 0; i < 3; i++) {
@@ -110,11 +137,14 @@ namespace {
         }
     }
 
-    void setClip(const HostGfxTransform& t, ClipVertex& cv) {
+    void vertexToClip(const HostGfxTransform& t, const HostGfxModelVertex& v, f32* clip) {
         f32 view[3];
-        u32 row = cv.v.matrix < 28 ? cv.v.matrix : 0;
-        toView(t, row, &cv.v.x, view);
-        toClip(t, view, cv.clip);
+        toView(t, v.matrix < 28 ? v.matrix : 0, &v.x, view);
+        toClip(t, view, clip);
+    }
+
+    void setClip(const HostGfxTransform& t, ClipVertex& cv) {
+        vertexToClip(t, cv.v, cv.clip);
     }
 
     // The normal transform the shader applies with a position matrix (rows m): its cofactor rows
@@ -203,34 +233,37 @@ namespace {
     // ##############################################################################################
     // # Is a draw inside, outside, or across?                                                      #
     // #                                                                                            #
-    // # rvlNativeClipNeeded tests each slot's bounding sphere against the planes in view space:    #
-    // # every sphere outside the same screen edge culls the draw, a sphere across the near plane  #
-    // # or the guard band sends it to the clipper (debug option cpuclip=1), and draws too small on #
-    // # screen at the lowered detail level are dropped. A draw with NaN or infinite matrices is    #
-    // # dropped whole.                                                                             #
+    // # viewTest tests each slot's bounding sphere against the planes in view space: every         #
+    // # sphere outside the same screen edge culls the draw. Core 0 asks before it prepares a       #
+    // # packet (rvlNativeViewTest), the render worker for the draws core 0 could not place         #
+    // # (rvlNativeClipNeeded). A draw with NaN or infinite matrices is dropped whole.              #
+    // # Until CIA 0.25.71 draws of a few pixels were dropped too while the game ran behind the     #
+    // # clock. They came and went with its speed, and it saved nothing in 23 places (PC test).     #
     // ##############################################################################################
     // The clip planes of clip.c as planes of view space (clip-space plane p becomes p * clip),
     // normalized: [0] with the guard band, [1] with the screen's edges instead (a draw whose every
     // sphere is wholly outside one of them is not seen at all). They depend on the clip matrix
     // alone, which most draws of a frame share.
-    // The planes of the last view-to-clip matrix, one cache per core: core 0 tests whole
-    // materials (rvlNativeOutsideView, native.cpp) while the render worker tests the draws
-    // (native_submit.cpp runJob).
+    // The planes of the last view-to-clip matrix, one cache per core: core 0 tests packets
+    // (rvlNativeViewTest, native.cpp) while the render worker tests draws (native_submit.cpp
+    // runJob).
     struct PlaneCache {
         f32 planes[2][HOST_CLIP_PLANES][4];
         f32 clip[4][4];
+        u32 serial;   // core 0's: the number of that matrix
         bool valid;
+        bool finite;  // no NaN or infinite value in the planes
     };
     PlaneCache sCorePlanes, sWorkerPlanes;
 
-    const f32 (*viewPlanesIn(PlaneCache& cache, const HostGfxTransform& t))[HOST_CLIP_PLANES][4] {
+    const f32 (*viewPlanesIn(PlaneCache& cache, const f32 (*clip)[4]))[HOST_CLIP_PLANES][4] {
         static const f32 kPlanes[2][HOST_CLIP_PLANES][4] = {
             {{0, 0, 1, 1}, {-1, 0, 0, HOST_CLIP_GUARD}, {1, 0, 0, HOST_CLIP_GUARD}, {0, -1, 0, HOST_CLIP_GUARD}, {0, 1, 0, HOST_CLIP_GUARD}},
             {{0, 0, 1, 1}, {-1, 0, 0, 1}, {1, 0, 0, 1}, {0, -1, 0, 1}, {0, 1, 0, 1}},
         };
         f32(*planes)[HOST_CLIP_PLANES][4] = cache.planes;
         f32(*planesClip)[4] = cache.clip;
-        if (cache.valid && memcmp(planesClip, t.clip, sizeof(cache.clip)) == 0) {
+        if (cache.valid && memcmp(planesClip, clip, sizeof(cache.clip)) == 0) {
             return planes;
         }
         for (u32 k = 0; k < 2; k++) {
@@ -238,7 +271,8 @@ namespace {
                 f32* q = planes[k][p];
                 const f32* c = kPlanes[k][p];
                 for (u32 j = 0; j < 4; j++) {
-                    q[j] = c[0] * t.clip[0][j] + c[1] * t.clip[1][j] + c[2] * t.clip[2][j] + c[3] * t.clip[3][j];
+                    q[j] = c[0] * clip[0][j] + c[1] * clip[1][j] + c[2] * clip[2][j] +
+                           c[3] * clip[3][j];
                 }
                 f32 length = std::sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2]);
                 if (length > 0.0f) {
@@ -248,22 +282,36 @@ namespace {
                 }
             }
         }
-        memcpy(planesClip, t.clip, sizeof(cache.clip));
+        memcpy(planesClip, clip, sizeof(cache.clip));
+        cache.finite = allFinite(planes[0][0], 2 * HOST_CLIP_PLANES * 4);
         cache.valid = true;
         return planes;
     }
 
-    // The render worker's (every caller but rvlNativeOutsideView).
+    // The render worker's (every caller but rvlNativeViewTest).
     const f32 (*viewPlanes(const HostGfxTransform& t))[HOST_CLIP_PLANES][4] {
-        return viewPlanesIn(sWorkerPlanes, t);
+        return viewPlanesIn(sWorkerPlanes, t.clip);
+    }
+
+    // Is a box (half sizes in 255ths of radius) outside a plane that its centre is outside by
+    // -distance? The matrix m turns and scales its 3 sides exactly. A sphere's radius grows by
+    // the matrix's norm, 1.73 for one that only turns: 13 to 43 draws a picture of the Comet
+    // Observatory's rings and terraces were wholly off screen in such a sphere (Dec 2026).
+    bool boxOutside(const f32* q, f32 distance, const f32 (*m)[4], f32 radius, const u8* half) {
+        f32 reach = 0.0f;
+        for (u32 k = 0; k < 3; k++) {
+            reach += half[k] * std::fabs(q[0] * m[0][k] + q[1] * m[1][k] + q[2] * m[2][k]);
+        }
+        return distance + reach * radius * (1.0f / 255.0f) < 0.0f;
     }
 
     // Where a model-space sphere (centre, radius) of position matrix row `row` lies against the
     // guard-band planes: inside all, wholly outside one, or crossing; *pOutside (optional) the
-    // screen planes it is wholly outside, one bit each. Invalid with NaN or infinite values.
+    // screen planes it is wholly outside, one bit each, or its box with halves. Invalid with NaN
+    // or infinite values.
     enum { SPHERE_INSIDE, SPHERE_OUTSIDE, SPHERE_CROSSING, SPHERE_INVALID };
     int classifySphere(const HostGfxTransform& t, const f32 (*planes)[HOST_CLIP_PLANES][4], u32 row, const f32* s, u32* pOutside,
-                       f32* pPixels = nullptr) {
+                       f32* pPixels = nullptr, const u8* halves = nullptr) {
         f32 centre[3];
         toView(t, row, s, centre);
         // The matrix may scale: its Frobenius norm bounds the radius it can grow to.
@@ -280,36 +328,103 @@ namespace {
             const f32 w = t.clip[3][0] * centre[0] + t.clip[3][1] * centre[1] + t.clip[3][2] * centre[2] + t.clip[3][3];
             *pPixels = w > radius ? radius * std::fabs(t.clip[0][1]) * 120.0f / w : 1.0e30f;
         }
-        bool outside = false, crossing = false;
+        // The signs of distance + radius (wholly outside) and distance - radius (not wholly
+        // inside) as bits, without a float compare a plane (isFiniteBits). largest: the
+        // largest size of the values, NaN and infinity above all others.
+        u32 outside = 0, notInside = 0;
+        u32 largest = floatBits(radius) << 1;
         for (u32 p = 0; p < HOST_CLIP_PLANES; p++) {
             const f32* q = planes[0][p];
             const f32 distance = q[0] * centre[0] + q[1] * centre[1] + q[2] * centre[2] + q[3];
-            if (!std::isfinite(distance) || !std::isfinite(radius)) {
-                return SPHERE_INVALID;
-            }
-            if (distance < -radius) {
-                outside = true;
-            } else if (distance < radius) {
-                crossing = true;
-            }
+            const u32 size = floatBits(distance) << 1;
+            largest = size > largest ? size : largest;
+            outside |= floatBits(distance + radius);
+            notInside |= floatBits(distance - radius);
+        }
+        if (largest >= 0xFF000000u) {
+            return SPHERE_INVALID;
         }
         if (pOutside != nullptr) {
             u32 mask = 0;
             for (u32 p = 0; p < HOST_CLIP_PLANES; p++) {
                 const f32* q = planes[1][p];
-                if (q[0] * centre[0] + q[1] * centre[1] + q[2] * centre[2] + q[3] < -radius) {
-                    mask |= 1u << p;
-                }
+                const f32 distance =
+                    q[0] * centre[0] + q[1] * centre[1] + q[2] * centre[2] + q[3];
+                const bool isPast = floatBits(distance + radius) >> 31 != 0 ||
+                                    (halves != nullptr && distance < 0.0f &&
+                                     boxOutside(q, distance, t.palette + row, s[3], halves));
+                mask |= static_cast< u32 >(isPast) << p;
             }
             *pOutside = mask;
         }
-        return outside ? SPHERE_OUTSIDE : crossing ? SPHERE_CROSSING : SPHERE_INSIDE;
+        if (outside >> 31) {
+            return SPHERE_OUTSIDE;
+        }
+        return notInside >> 31 ? SPHERE_CROSSING : SPHERE_INSIDE;
     }
 
-    // Vertex outcodes for the draw being clipped, computed on first use: sStamp[i] == sStampNow
-    // marks sCodes[i] as this draw's (bit 7 of a code: invalid).
-    u16 sStamp[65536];
-    u16 sStampNow;
+    // Where a draw lies (RVL_VIEW_*, gx_state.h): clip is its view-to-clip matrix, rows the 3
+    // rows of each slot's position matrix, spheres the bounding sphere of each slot in slotMask,
+    // halves the boxes in them, or null.
+    int viewTest(const PlaneCache& cache, const f32 (*rows)[4],
+                 const f32 (*spheres)[4], const u8 (*halves)[4], u32 slotMask) {
+        const f32(*planes)[4] = cache.planes[1];
+        if (!cache.finite) {
+            return RVL_VIEW_UNKNOWN;
+        }
+        // The screen planes every sphere so far is wholly outside. Only a plane all of them are
+        // outside hides the draw: a triangle may join vertices of two slots, and a pole
+        // stretched between its top and bottom joints has its shaft on screen while both ends
+        // are off it, one above and one below (it vanished seen from near its middle,
+        // AppleBerries, 10 Nov).
+        u32 outsideAll = (1u << HOST_CLIP_PLANES) - 1;
+        for (u32 slots = slotMask & 0x3FF; slots != 0; slots &= slots - 1) {
+            const u32 slot = __builtin_ctz(slots);
+            const f32(*m)[4] = rows + slot * 3;
+            const f32* s = spheres[slot];
+            f32 centre[3], scale = 0.0f;
+            for (u32 i = 0; i < 3; i++) {
+                const f32 x = m[i][0], y = m[i][1], z = m[i][2];
+                centre[i] = x * s[0] + y * s[1] + z * s[2] + m[i][3];
+                scale += x * x + y * y + z * z;
+            }
+            // NaN or infinity in any of them is still there in the sum, whatever the others are.
+            if (!isFiniteBits(floatBits(centre[0] + centre[1] + centre[2] + scale + s[3]))) {
+                return RVL_VIEW_UNKNOWN;
+            }
+            if (outsideAll == 0) {
+                continue;  // in view whatever the slots left say, if they are finite
+            }
+            // The matrix may scale: its Frobenius norm bounds the radius it can grow to.
+            const f32 radius = s[3] * std::sqrt(scale);
+            // The sign of distance + radius (wholly outside) as a bit, without a float compare a
+            // plane. Only the planes that every sphere so far is outside can still hide the draw.
+            u32 outside = 0;
+            for (u32 left = outsideAll; left != 0; left &= left - 1) {
+                const u32 p = __builtin_ctz(left);
+                const f32* q = planes[p];
+                const f32 distance =
+                    q[0] * centre[0] + q[1] * centre[1] + q[2] * centre[2] + q[3];
+                const bool isPast = floatBits(distance + radius) >> 31 != 0 ||
+                                    (halves != nullptr && distance < 0.0f &&
+                                     boxOutside(q, distance, m, s[3], halves[slot]));
+                outside |= static_cast< u32 >(isPast) << p;
+            }
+            outsideAll &= outside;
+        }
+        return outsideAll != 0 ? RVL_VIEW_OUTSIDE : RVL_VIEW_IN;
+    }
+
+    const u32 kSubQCache = 16384;  // vertices whose q a subdivision's whole pass computes once
+    // The render worker's tables, 1 job at a time. codes: the outcode of each vertex of the
+    // arena window for the draw being clipped, computed on first use, in the low byte (bit 7:
+    // invalid) under the draw's stamp, never 0. q: a whole pass's, over the same memory, which
+    // clears sStampNow. Clipping has become rare (rvlNativeClipNeeded).
+    union {
+        u16 codes[65536];
+        f32 q[2][kSubQCache];
+    } sWork;
+    u8 sStampNow;
 
 }  // namespace
 
@@ -327,6 +442,8 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, 
         return false;
     }
     static bool sOut[1024];
+    const u64 testStart = hostGetTick();
+    sRunCullTests++;
     const f32(*planes)[HOST_CLIP_PLANES][4] = viewPlanes(t);
     const u32 runIndices = RVL_NATIVE_CHUNK_TRIANGLES * 3;
     u32 kept = 0, dropped = 0;
@@ -335,10 +452,15 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, 
         const u32 k0 = c * runIndices;
         const u32 k1 = k0 + runIndices < d.indexCount ? k0 + runIndices : d.indexCount;
         u32 outside = 0;
-        sOut[c] = chunk.row < 28 && classifySphere(t, planes, chunk.row, chunk.sphere, &outside) != SPHERE_INVALID && outside != 0;
+        sOut[c] = chunk.row < 28 &&
+                  classifySphere(t, planes, chunk.row, chunk.sphere, &outside, nullptr,
+                                 chunk.halves) != SPHERE_INVALID && outside != 0;
         (sOut[c] ? dropped : kept) += k1 > k0 ? k1 - k0 : 0;
     }
+    const u64 testEnd = hostGetTick();
+    sRunCullTestTicks += testEnd - testStart;
     if (dropped == 0) {
+        sRunCullSent += d.indexCount / 3;
         return false;
     }
     const u32 tail = d.indexCount > d.chunkCount * runIndices ? d.indexCount - d.chunkCount * runIndices : 0;
@@ -366,27 +488,33 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, 
         memcpy(indices + at, d.indices + d.chunkCount * runIndices, tail * sizeof(u16));
         at += tail;
     }
+    sRunCullCopyTicks += hostGetTick() - testEnd;
+    sRunCullSent += at / 3;
     *pSubmitted = hostGfxDrawNativeIndexed(d.first, indices, at, pState, &t, version) != 0;
     return true;
 }
 
-bool rvlNativeOutsideView(const HostGfxTransform& t, const f32 (*spheres)[4], u32 slotMask) {
-    if (slotMask == 0) {
-        return false;
+void rvlNativeBoxHalves(const f32* half, f32 radius, u8* pOut) {
+    for (u32 k = 0; k < 3; k++) {
+        const u32 part = radius > 0.0f ? static_cast< u32 >(half[k] / radius * 255.0f) + 1 : 0;
+        pOut[k] = part < 255 ? part : 255;
     }
-    const f32(*planes)[HOST_CLIP_PLANES][4] = viewPlanesIn(sCorePlanes, t);  // on core 0
-    u32 outsideAll = (1u << HOST_CLIP_PLANES) - 1;
-    for (u32 slot = 0; slot < 10 && outsideAll != 0; slot++) {
-        if (!(slotMask & (1u << slot))) {
-            continue;
-        }
-        u32 outside;
-        if (classifySphere(t, planes, slot * 3, spheres[slot], &outside) == SPHERE_INVALID) {
-            return false;
-        }
-        outsideAll &= outside;
+}
+
+int rvlNativeViewTest(const f32 (*clip)[4], u32 serial, const f32 (*rows)[4],
+                      const f32 (*spheres)[4], const u8 (*halves)[4], u32 slotMask) {
+    if (slotMask == 0 || hostDebugCpuClip()) {
+        return RVL_VIEW_UNKNOWN;
     }
-    return outsideAll != 0;
+    if (sCorePlanes.serial != serial) {
+        viewPlanesIn(sCorePlanes, clip);
+        sCorePlanes.serial = serial;
+    }
+    return viewTest(sCorePlanes, rows, spheres, halves, slotMask);
+}
+
+void rvlNativeCountLeftOut() {
+    sCoreCulled++;
 }
 
 int rvlNativeClipNeeded(const RvlNativeDraw& d, const HostGfxTransform& t) {
@@ -400,17 +528,10 @@ int rvlNativeClipNeeded(const RvlNativeDraw& d, const HostGfxTransform& t) {
         if (!(slots & (1u << slot))) {
             continue;
         }
-        const f32* m = t.palette[slot * 3];
-        finiteSlot = true;
-        for (u32 k = 0; k < 12 && finiteSlot; k++) {
-            finiteSlot = std::isfinite(m[k]);
-        }
+        finiteSlot = allFinite(t.palette[slot * 3], 12);
     }
     // So does a draw under a NaN or infinite view-to-clip matrix (every vertex of it is invalid).
-    bool finiteClip = true;
-    for (u32 k = 0; k < 16 && finiteClip; k++) {
-        finiteClip = std::isfinite(t.clip[k / 4][k % 4]);
-    }
+    const bool finiteClip = allFinite(t.clip[0], 16);
     if (!finiteClip || (slots != 0 && !finiteSlot)) {
         if (sMatrixReports < 3) {
             sMatrixReports++;
@@ -427,52 +548,20 @@ int rvlNativeClipNeeded(const RvlNativeDraw& d, const HostGfxTransform& t) {
     if (d.spheres == nullptr || d.slotMask == 0) {
         return NATIVE_CLIP_CPU;
     }
-    const f32(*planes)[HOST_CLIP_PLANES][4] = viewPlanes(t);
-    int needed = NATIVE_CLIP_NONE;
-    // The screen planes every sphere so far is wholly outside. Only a plane all of them are
-    // outside hides the draw: a triangle may join vertices of two slots, and a pole stretched
-    // between its top and bottom joints has its shaft on screen while both ends are off it, one
-    // above and one below (it vanished seen from near its middle, AppleBerries, 10 Nov).
-    u32 outsideAll = (1u << HOST_CLIP_PLANES) - 1;
-    // With the 96 MB of an Old 3DS, while the game runs behind the clock (hostPerfDetail under 1), a perspective draw whose every
-    // sphere is under minPixels in radius on screen is not drawn: up to 2 pixels (4 wide) at the
-    // lowest detail. Far small objects are most of a dense scene's draws (the Comet Observatory:
-    // about 230 a frame at 38 us each, CIA 0.14.5).
-    const f32 detail = hostPerfDetail();
-    const f32 minPixels = detail < 1.0f && t.clip[3][3] == 0.0f && hostLowMemory() ? 2.0f * (1.0f - detail) / 0.6f : 0.0f;
-    bool large = minPixels == 0.0f;
-    for (u32 slot = 0; slot < 10; slot++) {
-        if (!(d.slotMask & (1u << slot))) {
-            continue;
-        }
-        u32 outside;
-        f32 pixels;
-        const int where = classifySphere(t, planes, slot * 3, d.spheres[slot], &outside, large ? nullptr : &pixels);
-        if (!large && pixels >= minPixels) {
-            large = true;
-        }
-        if (where == SPHERE_INVALID) {
-            return NATIVE_CLIP_CPU;  // NaN or infinite bounds or matrices: only the triangle test can tell
-        }
-        // The PICA clips against the near plane itself. The CPU clipped crossing draws because huge
-        // near-clipped triangles were thought to stall it (Oct 2026); that stall was the shader's
-        // unwritten outputs (CIA 0.10.14), and the clipper never clipped a triangle until CIA
-        // 0.12.9, when it cost up to 18 ms a frame on Good Egg's planet. Crossing draws go to the
-        // GPU as they are; debug option cpuclip=1 clips them on the CPU again.
-        if (where == SPHERE_CROSSING && hostDebugCpuClip()) {
-            needed = NATIVE_CLIP_CPU;
-        }
-        outsideAll &= outside;
-    }
-    if (outsideAll != 0) {
+    viewPlanes(t);
+    switch (viewTest(sWorkerPlanes, t.palette, d.spheres, nullptr, d.slotMask)) {
+    case RVL_VIEW_OUTSIDE:
         sCulledDraws++;
         return NATIVE_CLIP_CULL;
+    case RVL_VIEW_UNKNOWN:
+        return NATIVE_CLIP_CPU;  // NaN or infinite bounds: only the triangle test can tell
     }
-    if (!large) {
-        sSmallDraws++;
-        return NATIVE_CLIP_CULL;
-    }
-    return needed;
+    // The PICA clips against the near plane itself. The CPU clipped crossing draws because huge
+    // near-clipped triangles were thought to stall it (Oct 2026). That stall was the shader's
+    // unwritten outputs (CIA 0.10.14), and the clipper never clipped a triangle until CIA
+    // 0.12.9, when it cost up to 18 ms a frame on Good Egg's planet. Draws go to the GPU as they
+    // are. Debug option cpuclip=1 has the CPU look for triangles to clip again.
+    return hostDebugCpuClip() ? NATIVE_CLIP_CPU : NATIVE_CLIP_NONE;
 }
 
 // ##############################################################################################
@@ -490,6 +579,10 @@ int rvlNativeClipNeeded(const RvlNativeDraw& d, const HostGfxTransform& t) {
 // # / q instead, CIA 0.20.2-0.20.4, weighted the vertex colours by q: the sea lost its dark    #
 // # lower half.) A budget per frame, a minimum size on screen and the memory of draws that     #
 // # needed no cut keep the cost down.                                                          #
+// #                                                                                            #
+// # A grid depends on its triangle and on n alone, not on the camera, so its vertices stay for #
+// # the next frames (KeptGrid). Making the same 4000 again for every picture took up to 1/4 of #
+// # all of an Old 3DS's time (tests/world: Bowser's Dark Matter Plant, Melty Molten).          #
 // ##############################################################################################
 namespace {
     const u32 kSubMaxN = 8;
@@ -499,7 +592,6 @@ namespace {
     const u32 kSubBudget = 4000;
     const f32 kSubMinDrawPixels = 40.0f;  // a draw's largest sphere radius worth testing
     const f32 kSubPiecePixels = 32.0f;    // grid triangles no smaller than this on screen
-    const u32 kSubQCache = 16384;         // vertices whose q the triangle pass computes once
     unsigned long sSubFrame;
     u32 sSubFrameMade;
 
@@ -513,6 +605,12 @@ namespace {
         unsigned long checked;
         unsigned long scanned;  // the frame of the last pass over every triangle
         bool cut;
+        // The lists that pass made (see "The lists of a whole pass"), none with a windowEpoch of 0.
+        u32 windowEpoch, gridEpoch, generation;
+        u32 at, room;                // in sLists
+        u32 plainCount, gridIndices;
+        u32 made;                    // grid vertices, for the frame's budget
+        f32 forward[3];              // the view's depth axis in the model's space
     };
     SubHistory sSubHistory[128];
     // Between whole passes, every kSubScanFrames drawn frames, only the runs of kSubRunTriangles
@@ -522,20 +620,78 @@ namespace {
     // in between is cut at most kSubScanFrames - 1 frames late.
     const unsigned long kSubScanFrames = 4;
     const u32 kSubRunTriangles = 32;
-    const u32 kSubRunMaskBytes = 512;  // runs remembered per draw (131072 triangles)
+    const u32 kSubRunMaskBytes = 128;  // runs remembered per draw (32768 triangles)
     u8 sSubRunMask[128][kSubRunMaskBytes];
 
     SubHistory& subHistory(const RvlNativeDraw& d) {
         const u32 key = (reinterpret_cast< uintptr_t >(d.indices) >> 2) ^ d.first;
         return sSubHistory[(key ^ (key >> 7)) & 127];
     }
-    const u32 kSubBatchIndices = 9216;
-    u16 sSubIndices[kSubBatchIndices];
+
+    // ##########################################################################################
+    // # The lists of a whole pass                                                              #
+    // #                                                                                        #
+    // # The frames between 2 whole passes draw the indices the last one made. Looking again at #
+    // # the 150 triangles of one Comet Observatory draw took an Old 3DS's render worker 5 ms a #
+    // # picture (CIA 0.25.61), to come to nearly the same grids. Only lists whose grids all    #
+    // # stay in the arena are kept. A view that has turned by about 10 degrees since needs a   #
+    // # new pass, and so does the same group drawn a second time in a frame (it may be         #
+    // # elsewhere). A triangle off screen at the pass is kept uncut, as one whose run had      #
+    // # nothing to cut.                                                                        #
+    // ##########################################################################################
+    const u32 kListIndices = 24576;
+    u16 sLists[kListIndices];
+    u32 sListsUsed, sListsGeneration;
+
+    void forwardOf(const RvlNativeDraw& d, const HostGfxTransform& t, f32* out) {
+        const u32 slot = d.slotMask != 0 ? __builtin_ctz(d.slotMask) : 0;
+        memcpy(out, t.palette[slot * 3 + 2], 3 * sizeof(f32));
+    }
+
+    bool hasTurned(const f32* a, const f32* b) {
+        const f32 dot = a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+        const f32 sizes = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]) *
+                          (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]);
+        return !(dot > 0.0f && dot * dot >= 0.97f * sizes);
+    }
+
+    // False when they do not fit.
+    bool keepLists(SubHistory& h, const u16* plain, u32 plainCount, const u16* grids,
+                   u32 gridIndices) {
+        const u32 count = plainCount + gridIndices;
+        if (count > kListIndices) {
+            return false;
+        }
+        if (h.generation != sListsGeneration || h.room < count) {
+            if (sListsUsed + count > kListIndices) {
+                sListsGeneration++;  // every other draw's lists go
+                sListsUsed = 0;
+            }
+            h.generation = sListsGeneration;
+            h.at = sListsUsed;
+            h.room = count;
+            sListsUsed += count;
+        }
+        memcpy(sLists + h.at, plain, plainCount * sizeof(u16));
+        memcpy(sLists + h.at + plainCount, grids, gridIndices * sizeof(u16));
+        h.plainCount = plainCount;
+        h.gridIndices = gridIndices;
+        return true;
+    }
+
+    // A copy of kept indices for this frame's draw, or nullptr with no room for it.
+    const u16* listCopy(u32 at, u32 count) {
+        u16* const out = hostGfxIndexAllocTransient(count);
+        if (out != nullptr) {
+            memcpy(out, sLists + at, count * sizeof(u16));
+        }
+        return out;
+    }
     u32 sSubDraws, sSubTriangles, sSubMade;
     // For the log: the pass's parts (setup, triangles, the draws), its triangles looked at one by one
     // and copied by runs, and its whole passes.
     u64 sSubSetupTicks, sSubLoopTicks, sSubSubmitTicks;
-    u32 sSubLooked, sSubCopied, sSubWholePasses;
+    u32 sSubLooked, sSubCopied, sSubWholePasses, sSubReused;
 
     // The vertices of an arena window (gfx.c), whole or compact: front() reads the fields before
     // tex[1] in place (position, normal, colour, rows, unit 0), whole() copies a vertex out with
@@ -552,61 +708,118 @@ namespace {
             }
             return v;
         }
+        // Unit u's input of a vertex, in place.
+        const f32* input(u32 i, u32 u) const {
+            static const f32 kCompact[3] = {0.0f, 0.0f, 1.0f};
+            return u == 0 || stride == sizeof(HostGfxModelVertex) ? front(i).tex[u] : kCompact;
+        }
         const u8* base;
         unsigned long stride;
     };
 
-    // The vertex's q for unit u, as the shader computes it (matrix, then the dual transform's row).
-    f32 vertexQ(const HostGfxTransform& t, u32 u, const HostGfxModelVertex& v) {
-        const f32* in = v.tex[u];
-        f32 r[3];
-        for (u32 i = 0; i < 3; i++) {
-            const f32* m = t.texmtx[u * 3 + i];
-            r[i] = m[0] * in[0] + m[1] * in[1] + m[2] * in[2] + m[3];
-        }
-        const f32* p = t.texpost[u * 3 + 2];
-        return p[0] * r[0] + p[1] * r[1] + p[2] * r[2] + p[3];
+    // The vertex's q for unit u, as the shader computes it.
+    f32 vertexQ(const HostGfxTransform& t, u32 u, const f32* in) {
+        const f32* m = t.texmtx[u * 3 + 2];
+        return m[0] * in[0] + m[1] * in[1] + m[2] * in[2] + m[3];
     }
 
-    HostGfxModelVertex gridVertex(const HostGfxModelVertex& a, const HostGfxModelVertex& b, const HostGfxModelVertex& c, f32 fb,
-                                  f32 fc) {
-        HostGfxModelVertex o = a;
-        const f32* pa = &a.x;
-        const f32* pb = &b.x;
-        const f32* pc = &c.x;
-        f32* po = &o.x;
-        for (u32 i = 0; i < 6; i++) {
-            po[i] = pa[i] + (pb[i] - pa[i]) * fb + (pc[i] - pa[i]) * fc;
+    // ##########################################################################################
+    // # The grids                                                                              #
+    // #                                                                                        #
+    // # Points i along a->b and j along a->c, row by row: row i starts at point                #
+    // # i * (2n + 3 - i) / 2 and has n + 1 - i of them. A grid whose vertices share a position #
+    // # matrix is found again by its corners (kept until models leave the arena, which starts  #
+    // # a new epoch) and n. The others depend on where the matrices are now.                   #
+    // ##########################################################################################
+    struct KeptGrid {
+        u16 corners[3];
+        u8 window;  // the low byte of hostGfxArenaEpochOf, another for each window
+        u8 n;
+        u16 at;  // its first vertex in the frame's window
+        u32 epoch;
+    };
+    const u32 kKeptGrids = 2048;  // a frame cuts about 500 triangles
+    KeptGrid sKeptGrids[kKeptGrids];
+    unsigned long sGridWindow;  // the arena index of the frame's window, where they all are
+
+    bool isSameGrid(const KeptGrid& a, const KeptGrid& b) {
+        return a.epoch == b.epoch && memcmp(&a, &b, offsetof(KeptGrid, at)) == 0;
+    }
+
+    // The place of a grid: its own, or the one to write it in.
+    KeptGrid& keptGrid(const KeptGrid& wanted) {
+        const u32 mixed = (wanted.corners[0] * 0x9E3779B1u) ^ (wanted.corners[1] * 0x85EBCA77u) ^
+                          (wanted.corners[2] * 0xC2B2AE3Du) ^ (wanted.window << 8 | wanted.n);
+        KeptGrid* free = nullptr;
+        for (u32 k = 0; k < 4; k++) {
+            KeptGrid& g = sKeptGrids[((mixed >> 16) + k) % kKeptGrids];
+            if (isSameGrid(g, wanted)) {
+                return g;
+            }
+            free = free == nullptr && g.epoch != wanted.epoch ? &g : free;
+        }
+        return free != nullptr ? *free : sKeptGrids[(mixed >> 16) % kKeptGrids];
+    }
+
+    void makeGrid(HostGfxModelVertex* o, const HostGfxModelVertex (&v)[3], u32 n) {
+        const f32* pa = &v[0].x;
+        const f32* pb = &v[1].x;
+        const f32* pc = &v[2].x;
+        f32 base[15], toB[15], toC[15], colorBase[4], colorB[4], colorC[4];
+        for (u32 e = 0; e < 6; e++) {
+            base[e] = pa[e], toB[e] = pb[e] - pa[e], toC[e] = pc[e] - pa[e];
         }
         for (u32 u = 0; u < 3; u++) {
-            for (u32 i = 0; i < 3; i++) {
-                o.tex[u][i] = a.tex[u][i] + (b.tex[u][i] - a.tex[u][i]) * fb + (c.tex[u][i] - a.tex[u][i]) * fc;
+            for (u32 e = 0; e < 3; e++) {
+                base[6 + u * 3 + e] = v[0].tex[u][e];
+                toB[6 + u * 3 + e] = v[1].tex[u][e] - v[0].tex[u][e];
+                toC[6 + u * 3 + e] = v[2].tex[u][e] - v[0].tex[u][e];
             }
         }
-        for (u32 i = 0; i < 4; i++) {
-            o.rgba[i] = static_cast< u8 >(a.rgba[i] + (b.rgba[i] - a.rgba[i]) * fb + (c.rgba[i] - a.rgba[i]) * fc + 0.5f);
+        for (u32 e = 0; e < 4; e++) {
+            colorBase[e] = v[0].rgba[e] + 0.5f;
+            colorB[e] = static_cast< f32 >(v[1].rgba[e] - v[0].rgba[e]);
+            colorC[e] = static_cast< f32 >(v[2].rgba[e] - v[0].rgba[e]);
         }
-        return o;
+        const f32 step = 1.0f / static_cast< f32 >(n);
+        for (u32 i = 0; i <= n; i++) {
+            const f32 fb = static_cast< f32 >(i) * step;
+            for (u32 j = 0; j + i <= n; j++, o++) {
+                const f32 fc = static_cast< f32 >(j) * step;
+                o->matrix = v[0].matrix;
+                memcpy(o->texRow, v[0].texRow, sizeof(o->texRow));
+                f32* po = &o->x;
+                for (u32 e = 0; e < 6; e++) {
+                    po[e] = base[e] + toB[e] * fb + toC[e] * fc;
+                }
+                for (u32 u = 0; u < 3; u++) {
+                    for (u32 e = 0; e < 3; e++) {
+                        o->tex[u][e] = base[6 + u * 3 + e] + toB[6 + u * 3 + e] * fb +
+                                       toC[6 + u * 3 + e] * fc;
+                    }
+                }
+                for (u32 e = 0; e < 4; e++) {
+                    o->rgba[e] = static_cast< u8 >(colorBase[e] + colorB[e] * fb + colorC[e] * fc);
+                }
+            }
+        }
     }
 
-    void flushGrid(u32& vertices, u32& indices, const HostGfxState* pState, const HostGfxTransform& t, u32 version) {
-        if (indices != 0) {
-            HostGfxModelVertex* out;
-            const unsigned long first = hostGfxArenaAlloc(vertices, HOST_GFX_ARENA_MODEL_FRAME, &out);
-            u16* gpuIndices = first != HOST_GFX_NO_ARENA ? hostGfxIndexAllocTransient(indices) : nullptr;
-            if (gpuIndices != nullptr) {
-                memcpy(out, sOut, vertices * sizeof(HostGfxModelVertex));
-                const u16 base = static_cast< u16 >(first % 65536);
-                for (u32 i = 0; i < indices; i++) {
-                    gpuIndices[i] = static_cast< u16 >(base + sSubIndices[i]);
+    void writeGridIndices(u16* out, u32 first, u32 n) {
+        for (u32 i = 0; i < n; i++) {
+            const u32 next = first + n + 1 - i;  // row i + 1
+            for (u32 j = 0; j + i < n; j++) {
+                *out++ = static_cast< u16 >(first + j);
+                *out++ = static_cast< u16 >(next + j);
+                *out++ = static_cast< u16 >(first + j + 1);
+                if (j + i + 1 < n) {
+                    *out++ = static_cast< u16 >(next + j);
+                    *out++ = static_cast< u16 >(next + j + 1);
+                    *out++ = static_cast< u16 >(first + j + 1);
                 }
-                hostGfxDrawNativeIndexed(first, gpuIndices, indices, pState, &t, version);
-            } else if (!sReportedOverflow) {
-                hostLog("native subdivide: no transient vertices or indices left, triangles dropped\n");
-                sReportedOverflow = true;
             }
+            first = next;
         }
-        vertices = indices = 0;
     }
 }  // namespace
 
@@ -643,6 +856,41 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
     }
     const u64 start = hostGetTick();
     sSubDraws++;
+    const unsigned long frame = hostGfxFrameId();
+    const u32 windowEpoch = static_cast< u32 >(hostGfxArenaEpochOf(d.first));
+    const u32 epoch = static_cast< u32 >(hostGfxJobVertexEpoch());
+    const bool isFirst = !known || history.checked != frame;  // of this group in the frame
+    f32 forward[3];
+    forwardOf(d, t, forward);
+    bool wholePass = !known || frame - history.scanned >= kSubScanFrames;
+    if (!wholePass && isFirst && history.windowEpoch != 0) {
+        const bool isValid = history.windowEpoch == windowEpoch && history.gridEpoch == epoch &&
+                             history.generation == sListsGeneration &&
+                             !hasTurned(history.forward, forward);
+        if (!isValid) {
+            wholePass = true;
+        } else if (sSubFrameMade + history.made <= kSubBudget) {
+            const u32 plainCount = history.plainCount, gridIndices = history.gridIndices;
+            const u16* plain = plainCount != 0 ? listCopy(history.at, plainCount) : nullptr;
+            const u16* grids = listCopy(history.at + plainCount, gridIndices);
+            if (grids != nullptr && (plain != nullptr || plainCount == 0)) {
+                hostGfxDrawNativeIndexed(sGridWindow, grids, gridIndices, pState, &t, version);
+                if (plainCount != 0) {
+                    hostGfxDrawNativeIndexed(d.first, plain, plainCount, pState, &t, version);
+                }
+            } else {
+                hostGfxDrawNativeIndexed(d.first, d.indices, d.indexCount, pState, &t, version);
+            }
+            sSubFrameMade += history.made;
+            sSubTriangles += gridIndices / 3;
+            sSubReused++;
+            history.checked = frame;
+            const u64 end = hostGetTick();
+            sSubSubmitTicks += end - start;
+            sClipTicks += end - start;
+            return true;
+        }
+    }
     const u32 windowStart = d.first - d.first % 65536;
     const ArenaVertices vertices(windowStart);
     u32 units[2], unitCount = 0;
@@ -651,26 +899,32 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
             units[unitCount++] = u;
         }
     }
-    u32 made = 0, batchVertices = 0, batchIndices = 0;
     // Triangles left whole keep their own vertices.
     u16* plain = hostGfxIndexAllocTransient(d.indexCount);
     if (plain == nullptr) {
-        return false;
+        // No room left for them in this frame: the draw as it is.
+        return hostGfxDrawNativeIndexed(d.first, d.indices, d.indexCount, pState, &t, version) != 0;
     }
     u32 plainCount = 0;
+    // The grids' indices, one after the other: nothing else takes any during a job.
+    u16* grids = nullptr;
+    u32 gridIndices = 0;
+    const bool areKept = hostGfxArenaIsKept(d.first) != 0;
+    const u8 window = static_cast< u8 >(windowEpoch);
+    // Whether this pass's lists can serve the next frames.
+    const bool isKeeping = wholePass && isFirst && areKept;
+    bool canKeep = isKeeping;
+    const u32 madeBefore = sSubFrameMade;
     Mtx inverses[10];
     u32 inverseMask = 0;
     // Each vertex's q once: a vertex serves about six triangles, and the scan computed it for
     // every one (about 3.3 ms a drawn frame for one large draw in the paused Comet Observatory,
     // CIA 0.20.11). Only when the draw's vertices span a range the cache holds.
-    const unsigned long frame = hostGfxFrameId();
-    const bool wholePass = !known || frame - history.scanned >= kSubScanFrames;
     u8* runMask = sSubRunMask[&history - sSubHistory];
     if (wholePass) {
         memset(runMask, 0, kSubRunMaskBytes);
         history.scanned = frame;
     }
-    static f32 sVertexQ[2][kSubQCache];
     u32 lowest = 0xFFFF, highest = 0;
     if (wholePass) {
         for (u32 k = 0; k < d.indexCount; k++) {
@@ -681,9 +935,10 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
     }
     const bool qCached = wholePass && d.indexCount != 0 && highest - lowest < kSubQCache;
     if (qCached) {
+        sStampNow = 0;
         for (u32 i = 0; i < unitCount; i++) {
             for (u32 index = lowest; index <= highest; index++) {
-                sVertexQ[i][index - lowest] = vertexQ(t, units[i], vertices.whole(index));
+                sWork.q[i][index - lowest] = vertexQ(t, units[i], vertices.input(index, units[i]));
             }
         }
     }
@@ -708,6 +963,7 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
             // at again until the next whole pass).
             memcpy(plain + plainCount, d.indices + k, (d.indexCount - k) * sizeof(u16));
             plainCount += d.indexCount - k;
+            canKeep = false;
             if (wholePass && remembered) {
                 memset(runMask + run / 8, 0xFF, kSubRunMaskBytes - run / 8);
             }
@@ -717,27 +973,15 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
         // First the vertices' q, which is cheap: most triangles change it too little to be cut and
         // go whole without their screen positions (about 8 ms a drawn frame in the Comet
         // Observatory, CIA 0.20.6, when those came first).
-        // The whole vertices only when needed (q not cached, or the triangle is cut).
-        HostGfxModelVertex whole[3];
-        bool wholeRead = false;
-        auto readWhole = [&]() {
-            if (!wholeRead) {
-                for (u32 j = 0; j < 3; j++) {
-                    whole[j] = vertices.whole(d.indices[k + j]);
-                }
-                wholeRead = true;
-            }
-        };
-        if (!qCached) {
-            readWhole();
-        }
+        const u16* const corners = d.indices + k;
         // n from the largest ratio of the vertices' q over the divided units: 1.1 gives 2, 1.5 gives
         // 5, 1.8 and more the most; none when q changes sign.
         f32 ratio = 1.0f;
         for (u32 i = 0; i < unitCount; i++) {
             f32 q[3];
             for (u32 j = 0; j < 3; j++) {
-                q[j] = qCached ? sVertexQ[i][d.indices[k + j] - lowest] : vertexQ(t, units[i], whole[j]);
+                q[j] = qCached ? sWork.q[i][corners[j] - lowest]
+                               : vertexQ(t, units[i], vertices.input(corners[j], units[i]));
             }
             f32 low = q[0] < q[1] ? (q[0] < q[2] ? q[0] : q[2]) : (q[1] < q[2] ? q[1] : q[2]);
             f32 high = q[0] > q[1] ? (q[0] > q[2] ? q[0] : q[2]) : (q[1] > q[2] ? q[1] : q[2]);
@@ -758,31 +1002,35 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
         if (n > kSubMaxN) {
             n = kSubMaxN;
         }
-        HostGfxModelVertex v[3];
-        ClipVertex cv[3];
+        f32 clip[3][4];
         if (n > 1) {
             unsigned codes[3];
-            readWhole();
             for (u32 j = 0; j < 3; j++) {
-                v[j] = whole[j];
-                cv[j].v = v[j];
-                setClip(t, cv[j]);
-                codes[j] = hostClipOutcode(cv[j].clip);
+                vertexToClip(t, vertices.front(corners[j]), clip[j]);
+                codes[j] = hostClipOutcode(clip[j]);
             }
-            if (((codes[0] | codes[1] | codes[2]) & HOST_CLIP_INVALID_BIT) || (codes[0] & codes[1] & codes[2])) {
-                continue;  // no shape, or wholly outside one plane (the GPU would drop it)
+            if ((codes[0] | codes[1] | codes[2]) & HOST_CLIP_INVALID_BIT) {
+                continue;  // no shape
+            }
+            if (codes[0] & codes[1] & codes[2]) {
+                // Wholly outside one plane: the GPU would drop it, but it may come into view
+                // before the next pass.
+                if (!isKeeping) {
+                    continue;
+                }
+                n = 1;
             }
         }
         // No smaller than kSubPiecePixels on screen (the 400 x 240 screen spans 2 units of x / w
         // and y / w); a triangle reaching behind the camera stays whole.
         if (n > 1) {
-            if (cv[0].clip[3] <= 0.0f || cv[1].clip[3] <= 0.0f || cv[2].clip[3] <= 0.0f) {
+            if (clip[0][3] <= 0.0f || clip[1][3] <= 0.0f || clip[2][3] <= 0.0f) {
                 n = 1;
             } else {
                 f32 sx[3], sy[3];
                 for (u32 j = 0; j < 3; j++) {
-                    sx[j] = cv[j].clip[0] / cv[j].clip[3];
-                    sy[j] = cv[j].clip[1] / cv[j].clip[3];
+                    sx[j] = clip[j][0] / clip[j][3];
+                    sy[j] = clip[j][1] / clip[j][3];
                 }
                 f32 extent = 0.0f;
                 for (u32 j = 0; j < 3; j++) {
@@ -802,110 +1050,88 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
         if (n > 1 && remembered) {
             runMask[run >> 3] |= static_cast< u8 >(1u << (run & 7));
         }
-        if (n == 1 || sSubFrameMade + gridVertices > kSubBudget) {
-            plain[plainCount++] = d.indices[k];
-            plain[plainCount++] = d.indices[k + 1];
-            plain[plainCount++] = d.indices[k + 2];
+        u16* gridOut = nullptr;
+        if (n > 1 && sSubFrameMade + gridVertices <= kSubBudget) {
+            const u8 matrix = vertices.front(corners[0]).matrix;
+            const bool isRigid = matrix == vertices.front(corners[1]).matrix &&
+                                 matrix == vertices.front(corners[2]).matrix;
+            KeptGrid grid = {{corners[0], corners[1], corners[2]},
+                             window, static_cast< u8 >(n), 0, epoch};
+            KeptGrid* const place = areKept && isRigid ? &keptGrid(grid) : nullptr;
+            canKeep &= place != nullptr;
+            bool isMade = place != nullptr && isSameGrid(*place, grid);
+            if (isMade) {
+                grid.at = place->at;
+            } else {
+                HostGfxModelVertex v[3], *out;
+                for (u32 j = 0; j < 3; j++) {
+                    v[j] = vertices.whole(corners[j]);
+                }
+                const u32 row = matrix < 28 ? matrix : 0, slot = row / 3;
+                for (u32 j = 1; j < 3; j++) {
+                    if (v[j].matrix == matrix) {
+                        continue;
+                    }
+                    if (!(inverseMask & (1u << slot))) {
+                        if (!PSMTXInverse(*reinterpret_cast< const Mtx* >(t.palette[row]), inverses[slot])) {
+                            PSMTXIdentity(inverses[slot]);
+                        }
+                        inverseMask |= 1u << slot;
+                    }
+                    moveToRow(t, row, inverses[slot], v[j]);
+                }
+                const unsigned long first = hostGfxArenaAlloc(
+                    gridVertices, place != nullptr ? HOST_GFX_ARENA_KEEP : HOST_GFX_ARENA_MODEL_FRAME, &out);
+                if (first != HOST_GFX_NO_ARENA) {
+                    makeGrid(out, v, n);
+                    sSubMade += gridVertices;
+                    sGridWindow = first - first % 65536;
+                    grid.at = static_cast< u16 >(first % 65536);
+                    isMade = true;
+                    if (place != nullptr) {
+                        *place = grid;
+                    }
+                }
+            }
+            gridOut = isMade ? hostGfxIndexAllocTransient(3 * n * n) : nullptr;
+            if (gridOut != nullptr) {
+                writeGridIndices(gridOut, grid.at, n);
+            }
+        }
+        if (gridOut == nullptr) {  // nothing to cut, or no room left this frame: whole
+            canKeep &= n == 1;
+            plain[plainCount++] = corners[0];
+            plain[plainCount++] = corners[1];
+            plain[plainCount++] = corners[2];
             continue;
         }
-        const u32 row = v[0].matrix < 28 ? v[0].matrix : 0;
-        for (u32 j = 1; j < 3; j++) {
-            if (v[j].matrix == v[0].matrix) {
-                continue;
-            }
-            const u32 slot = row / 3;
-            if (!(inverseMask & (1u << slot))) {
-                if (!PSMTXInverse(*reinterpret_cast< const Mtx* >(t.palette[row]), inverses[slot])) {
-                    PSMTXIdentity(inverses[slot]);
-                }
-                inverseMask |= 1u << slot;
-            }
-            moveToRow(t, row, inverses[slot], v[j]);
-        }
-        const u32 nv = (n + 1) * (n + 2) / 2, ni = 3 * n * n;
-        if (batchVertices + nv > kOutVertices || batchIndices + ni > kSubBatchIndices) {
-            flushGrid(batchVertices, batchIndices, pState, t, version);
-        }
-        // Grid points (i along a->b, j along a->c), row by row: point (i, j) at offset[i] + j. The
-        // same values as gridVertex, with the edges' differences and 1 / n once a triangle (the
-        // grid's vertices were about 1.6 us each, about 3 ms a drawn frame in the Comet Observatory
-        // for one draw of about 100 triangles, all cut: CIA 0.20.15).
-        u32 offset[kSubMaxN + 2];
-        u32 at = 0;
-        {
-            const f32* pa = &v[0].x;
-            const f32* pb = &v[1].x;
-            const f32* pc = &v[2].x;
-            f32 base[15], toB[15], toC[15], colorBase[4], colorB[4], colorC[4];
-            for (u32 e = 0; e < 6; e++) {
-                base[e] = pa[e], toB[e] = pb[e] - pa[e], toC[e] = pc[e] - pa[e];
-            }
-            for (u32 u = 0; u < 3; u++) {
-                for (u32 e = 0; e < 3; e++) {
-                    base[6 + u * 3 + e] = v[0].tex[u][e];
-                    toB[6 + u * 3 + e] = v[1].tex[u][e] - v[0].tex[u][e];
-                    toC[6 + u * 3 + e] = v[2].tex[u][e] - v[0].tex[u][e];
-                }
-            }
-            for (u32 e = 0; e < 4; e++) {
-                colorBase[e] = v[0].rgba[e] + 0.5f;
-                colorB[e] = static_cast< f32 >(v[1].rgba[e] - v[0].rgba[e]);
-                colorC[e] = static_cast< f32 >(v[2].rgba[e] - v[0].rgba[e]);
-            }
-            const f32 step = 1.0f / static_cast< f32 >(n);
-            for (u32 i = 0; i <= n; i++) {
-                offset[i] = at;
-                const f32 fb = static_cast< f32 >(i) * step;
-                for (u32 j = 0; j + i <= n; j++) {
-                    const f32 fc = static_cast< f32 >(j) * step;
-                    HostGfxModelVertex& o = sOut[batchVertices + at++];
-                    o.matrix = v[0].matrix;
-                    o.texRow[0] = v[0].texRow[0], o.texRow[1] = v[0].texRow[1], o.texRow[2] = v[0].texRow[2];
-                    f32* po = &o.x;
-                    for (u32 e = 0; e < 6; e++) {
-                        po[e] = base[e] + toB[e] * fb + toC[e] * fc;
-                    }
-                    for (u32 u = 0; u < 3; u++) {
-                        for (u32 e = 0; e < 3; e++) {
-                            o.tex[u][e] = base[6 + u * 3 + e] + toB[6 + u * 3 + e] * fb + toC[6 + u * 3 + e] * fc;
-                        }
-                    }
-                    for (u32 e = 0; e < 4; e++) {
-                        o.rgba[e] = static_cast< u8 >(colorBase[e] + colorB[e] * fb + colorC[e] * fc);
-                    }
-                }
-            }
-        }
-        for (u32 i = 0; i < n; i++) {
-            for (u32 j = 0; j + i < n; j++) {
-                const u16 p = static_cast< u16 >(batchVertices + offset[i] + j);
-                const u16 pi = static_cast< u16 >(batchVertices + offset[i + 1] + j);
-                sSubIndices[batchIndices++] = p;
-                sSubIndices[batchIndices++] = pi;
-                sSubIndices[batchIndices++] = static_cast< u16 >(p + 1);
-                if (j + i + 1 < n) {
-                    sSubIndices[batchIndices++] = pi;
-                    sSubIndices[batchIndices++] = static_cast< u16 >(pi + 1);
-                    sSubIndices[batchIndices++] = static_cast< u16 >(p + 1);
-                }
-            }
-        }
-        batchVertices += nv;
-        made += nv;
-        sSubFrameMade += nv;
+        grids = grids == nullptr ? gridOut : grids;
+        gridIndices += 3 * n * n;
+        sSubFrameMade += gridVertices;
         sSubTriangles += n * n;
     }
     const u64 submitStart = hostGetTick();
     sSubLoopTicks += submitStart - loopStart;
-    flushGrid(batchVertices, batchIndices, pState, t, version);
+    if (gridIndices != 0) {
+        hostGfxDrawNativeIndexed(sGridWindow, grids, gridIndices, pState, &t, version);
+    }
     if (plainCount != 0) {
         hostGfxDrawNativeIndexed(d.first, plain, plainCount, pState, &t, version);
     }
-    sSubMade += made;
     history.indices = d.indices;
     history.first = d.first;
-    history.checked = hostGfxFrameId();
-    history.cut = made != 0;
+    history.checked = frame;
+    history.cut = gridIndices != 0;
+    if (wholePass && isFirst) {
+        history.windowEpoch = 0;
+        if (canKeep && gridIndices != 0 &&
+            keepLists(history, plain, plainCount, grids, gridIndices)) {
+            history.windowEpoch = windowEpoch;
+            history.gridEpoch = epoch;
+            history.made = sSubFrameMade - madeBefore;
+            memcpy(history.forward, forward, sizeof(forward));
+        }
+    }
     const u64 end = hostGetTick();
     sSubSubmitTicks += end - submitStart;
     sClipTicks += end - start;
@@ -929,15 +1155,15 @@ bool rvlNativeClipSubmit(const RvlNativeDraw& d, const HostGfxState* pState, con
     if (inside == nullptr) {
         return false;
     }
-    if (++sStampNow == 0) {
-        memset(sStamp, 0, sizeof(sStamp));
+    if (sStampNow == 0 || ++sStampNow == 0) {
+        memset(sWork.codes, 0, sizeof(sWork.codes));
         sStampNow = 1;
     }
     // A vertex's outcode, computed once per draw with the clip matrix times its position rows.
     f32 folded[28][4][4];
     u32 foldedMask = 0;
     auto outcode = [&](u32 i) -> unsigned {
-        if (sStamp[i] != sStampNow) {
+        if (sWork.codes[i] >> 8 != sStampNow) {
             const HostGfxModelVertex& v = vertices.front(i);  // position and row only
             const u32 row = v.matrix < 28 ? v.matrix : 0;
             f32(*m)[4] = folded[row];
@@ -956,10 +1182,10 @@ bool rvlNativeClipSubmit(const RvlNativeDraw& d, const HostGfxState* pState, con
                 clip[r] = m[r][0] * v.x + m[r][1] * v.y + m[r][2] * v.z + m[r][3];
             }
             const unsigned code = hostClipOutcode(clip);
-            sCodes[i] = static_cast< u8 >(code == HOST_CLIP_INVALID ? 0x80 : code);
-            sStamp[i] = sStampNow;
+            sWork.codes[i] =
+                static_cast< u16 >(sStampNow << 8 | (code == HOST_CLIP_INVALID ? 0x80 : code));
         }
-        const u8 code = sCodes[i];
+        const u8 code = static_cast< u8 >(sWork.codes[i]);
         return code & 0x80 ? HOST_CLIP_INVALID : code;
     };
     u32 insideCount = 0, used = 0;
@@ -1073,29 +1299,266 @@ void rvlNativeClipTakeStats(u32& draws, u32& triangles, u32& invalid, u32& inval
     sInvalidMatrixDraws = 0;
     ticks = sClipTicks;
     sClipTicks = 0;
-    culled = sCulledDraws;
-    sCulledDraws = 0;
-    hostLog("native clip: %lu draws too small to draw at the lowered detail\n", static_cast< unsigned long >(sSmallDraws));
-    sSmallDraws = 0;
+    culled = sCulledDraws + sCoreCulled;
+    sCulledDraws = sCoreCulled = 0;
     hostLog("native cells: %lu draws of large groups partly off screen, %lu triangles of their runs off screen not sent\n",
             static_cast< unsigned long >(sRunCullDraws), static_cast< unsigned long >(sRunCullTriangles));
+    {
+        const u64 ms = hostGetTickFrequency() / 1000;
+        hostLog("native cells work: %lu large groups tested in %lu ms, kept indices copied in"
+                " %lu ms, %lu triangles of large groups sent\n",
+                static_cast< unsigned long >(sRunCullTests),
+                static_cast< unsigned long >(sRunCullTestTicks / ms),
+                static_cast< unsigned long >(sRunCullCopyTicks / ms),
+                static_cast< unsigned long >(sRunCullSent));
+    }
     sRunCullDraws = sRunCullTriangles = 0;
+    sRunCullTests = sRunCullSent = 0;
+    sRunCullTestTicks = sRunCullCopyTicks = 0;
     if (sSubDraws != 0) {
         hostLog("native subdivide: %lu draws with projected coordinates beyond unit 0, %lu triangles from %lu new vertices\n",
                 static_cast< unsigned long >(sSubDraws), static_cast< unsigned long >(sSubTriangles), static_cast< unsigned long >(sSubMade));
         const u64 ms = hostGetTickFrequency() / 1000;
-        hostLog("native subdivide pass: setup %lu ms, triangles %lu ms, draws %lu ms; %lu triangles looked at, %lu copied by runs, %lu whole passes\n",
+        hostLog("native subdivide pass: setup %lu ms, triangles %lu ms, draws %lu ms; %lu triangles looked at, "
+                "%lu copied by runs, %lu whole passes, %lu drawn from kept lists\n",
                 static_cast< unsigned long >(sSubSetupTicks / ms), static_cast< unsigned long >(sSubLoopTicks / ms),
                 static_cast< unsigned long >(sSubSubmitTicks / ms), static_cast< unsigned long >(sSubLooked),
-                static_cast< unsigned long >(sSubCopied), static_cast< unsigned long >(sSubWholePasses));
+                static_cast< unsigned long >(sSubCopied), static_cast< unsigned long >(sSubWholePasses),
+                static_cast< unsigned long >(sSubReused));
     }
     sSubDraws = sSubTriangles = sSubMade = 0;
     sSubSetupTicks = sSubLoopTicks = sSubSubmitTicks = 0;
-    sSubLooked = sSubCopied = sSubWholePasses = 0;
+    sSubLooked = sSubCopied = sSubWholePasses = sSubReused = 0;
     invalid = sInvalidTriangles;
     sInvalidTriangles = 0;
     draws = sClipDraws;
     triangles = sClipTriangles;
     sClipDraws = 0;
     sClipTriangles = 0;
+}
+
+// ##############################################################################################
+// # Pictures bent by a lens                                                                    #
+// #                                                                                            #
+// # 2 of the game's models move their picture by up to half of it with the values of a second  #
+// # texture, the lens: the light around a black hole (BlackHole.arc) and the sky of Good Egg's #
+// # secret room (DimensionAir.arc). The Wii reads the lens at every pixel (GX indirect         #
+// # texturing). The samples of rvlDistortionPlan sit 4 texels apart at most, so the light had  #
+// # wide green patches that slid along it, and the sky showed the cuts between its pieces.     #
+// #                                                                                            #
+// # Here the lens is read at the vertices. Its 2 values go in their red and green, and the     #
+// # shader adds those to the picture's coordinate, as it does for the Wii's coordinates from a #
+// # colour (buildTransform, native_submit.cpp). The models' own triangles are too large for    #
+// # that and are cut into smaller ones: the black hole's once, as neither they nor their lens  #
+// # ever change, and the sky's for every picture, as its lens follows the camera, but only     #
+// # those on the screen.                                                                       #
+// ##############################################################################################
+namespace {
+    // A lens' texels. GX keeps them in blocks of 32 bytes, 4 rows high.
+    struct LensTexels {
+        const u8* texels;
+        s32 width, height;
+        u32 bytes;       // of a texel: 1 (GX_TF_I8), or 2 (GX_TF_IA8, the red apart and first)
+        u32 low, range;  // of the green, 0 to 255 in the file (texreduce._stretched)
+
+        explicit LensTexels(const ResTIMG& image)
+            : texels(reinterpret_cast< const u8* >(&image) + image.mImageDataOffset),
+              width(image.mWidth), height(image.mHeight),
+              bytes(image.mFormat == GX_TF_IA8 ? 2 : 1), low(0), range(255) {
+            if ((image._19 & 0xC0) == 0xC0) {
+                low = image.mPaletteDataOffset & 0xFF;
+                range = (image.mPaletteDataOffset >> 8 & 0xFF) - low;
+            }
+        }
+        u32 column(s32 x) const {
+            const u32 at = x < 0 ? 0 : x < width ? x : width - 1;
+            const u32 wide = 4 - bytes;  // a block has 8 columns, or 4 of 2 bytes
+            return (at >> wide) * 32 + (at & ((1 << wide) - 1)) * bytes;
+        }
+        const u8* row(s32 y) const {
+            const u32 at = y < 0 ? 0 : y < height ? y : height - 1;
+            return texels + at / 4 * (width * 4 * bytes) + at % 4 * 8;
+        }
+        // Red in the upper half and green in the lower one.
+        u32 pair(const u8* row, u32 column) const {
+            return row[column] << 16 | row[column + bytes - 1];
+        }
+        // The value between the 4 texels around a place, as a GPU reads it: red for the
+        // picture's s and, 8 bits higher, green for its t. The place is in 65536ths of a texel
+        // from the middle of the first one.
+        u16 read(s32 s, s32 t) const {
+            const u32 half = 0x800080, right = s >> 8 & 255, down = t >> 8 & 255;
+            const u32 a = column(s >> 16), b = column((s >> 16) + 1);
+            const u8 *top = row(t >> 16), *bottom = row((t >> 16) + 1);
+            const u32 above = pair(top, a) * (256 - right) + pair(top, b) * right + half;
+            const u32 below = pair(bottom, a) * (256 - right) + pair(bottom, b) * right + half;
+            const u32 both =
+                (above >> 8 & 0xFF00FF) * (256 - down) + (below >> 8 & 0xFF00FF) * down + half;
+            return both >> 24 | (low + (both >> 8 & 255) * range / 255) << 8;
+        }
+    };
+
+    // Cuts a triangle in n pieces a side, 8 at most, in the order of writeGridIndices. Each
+    // vertex gets its position, 2 units' texture coordinates and the lens. The rest is the first
+    // corner's: these 2 materials read none of it. The lens' values are read first, so that each
+    // of the 2 halves has room for its numbers in registers.
+    HostGfxModelVertex* cutBent(HostGfxModelVertex* o, const HostGfxModelVertex (&v)[3], u32 n,
+                                const f32 (*fromNormal)[4], const LensTexels& texels) {
+        const f32 step = 1.0f / static_cast< f32 >(n);
+        const s32 size[2] = {texels.width, texels.height};
+        f32 at[3][9];  // the first corner's place in the lens, position and units' s and t, then
+                       // the steps to the 2 others
+        for (u32 c = 0; c < 3; c++) {
+            for (u32 k = 0; k < 2; k++) {
+                const f32* q = fromNormal != nullptr ? fromNormal[k] : nullptr;
+                const f32 place =
+                    q == nullptr ? v[c].tex[0][k]
+                                 : q[0] * v[c].nx + q[1] * v[c].ny + q[2] * v[c].nz + q[3];
+                at[c][k] = (place * static_cast< f32 >(size[k]) - 0.5f) * 65536.0f;
+                at[c][5 + k] = v[c].tex[0][k];
+                at[c][7 + k] = v[c].tex[1][k];
+            }
+            at[c][2] = v[c].x, at[c][3] = v[c].y, at[c][4] = v[c].z;
+            for (u32 e = 0; c != 0 && e < 9; e++) {
+                at[c][e] = (at[c][e] - at[0][e]) * step;
+            }
+        }
+        u16 bent[45];
+        const s32 right = static_cast< s32 >(at[2][0]), down = static_cast< s32 >(at[2][1]);
+        u16* to = bent;
+        for (u32 i = 0; i <= n; i++) {
+            s32 s = static_cast< s32 >(at[0][0] + at[1][0] * i);
+            s32 t = static_cast< s32 >(at[0][1] + at[1][1] * i);
+            for (u32 j = i; j <= n; j++, s += right, t += down) {
+                *to++ = texels.read(s, t);
+            }
+        }
+        const HostGfxModelVertex rest = v[0];
+        const f32 dx = at[2][2], dy = at[2][3], dz = at[2][4];
+        const f32 ds = at[2][5], dt = at[2][6], ds1 = at[2][7], dt1 = at[2][8];
+        const u16* from = bent;
+        for (u32 i = 0; i <= n; i++) {
+            const f32 *p = at[0], *q = at[1];
+            f32 x = p[2] + q[2] * i, y = p[3] + q[3] * i, z = p[4] + q[4] * i;
+            f32 s = p[5] + q[5] * i, t = p[6] + q[6] * i;
+            f32 s1 = p[7] + q[7] * i, t1 = p[8] + q[8] * i;
+            for (u32 j = i; j <= n; j++, o++, from++) {
+                o->x = x, o->y = y, o->z = z;
+                o->nx = rest.nx, o->ny = rest.ny, o->nz = rest.nz;
+                memcpy(o->rgba, &rest.rgba, 8);  // with the rows of the matrices
+                memcpy(o->rgba, from, 2);
+                o->tex[0][0] = s, o->tex[0][1] = t, o->tex[0][2] = rest.tex[0][2];
+                o->tex[1][0] = s1, o->tex[1][1] = t1, o->tex[1][2] = rest.tex[1][2];
+                memcpy(o->tex[2], rest.tex[2], sizeof(o->tex[2]));
+                x += dx, y += dy, z += dz, s += ds, t += dt, s1 += ds1, t1 += dt1;
+            }
+        }
+        return o;
+    }
+
+    // The cut triangles that are kept, for the group's vertices they were made from.
+    struct BentMesh {
+        unsigned long sourceFirst, sourceEpoch, first, epoch;
+        const u16* indices;
+    };
+    BentMesh sBentMesh;
+
+    const u32 kBentTriangles = 1024, kBentVertices = 512;  // of a group, the sky has 768 and 480
+
+    // Writes the numbers of the draw's triangles that are not wholly past one edge of the screen
+    // (or behind the camera) and returns how many they are. The draw has 1 matrix.
+    u32 trianglesOnScreen(const RvlNativeDraw& d, u32 vertexCount, u16* pOut) {
+        static u8 sPast[kBentVertices];  // the edges that each vertex is past
+        u32 serial;
+        const f32(*planes)[4] = viewPlanesIn(sCorePlanes, rvlNativeViewToClip(&serial))[1];
+        const f32(*m)[4] = d.matrices[0];
+        f32 edge[HOST_CLIP_PLANES][4];  // the planes in the model's own space
+        for (u32 p = 0; p < HOST_CLIP_PLANES; p++) {
+            const f32* q = planes[p];
+            for (u32 e = 0; e < 4; e++) {
+                edge[p][e] = q[0] * m[0][e] + q[1] * m[1][e] + q[2] * m[2][e];
+            }
+            edge[p][3] += q[3];
+        }
+        const u32 base = d.first % 65536;
+        const ArenaVertices vertices(d.first - base);
+        for (u32 k = 0; k < vertexCount; k++) {
+            const HostGfxModelVertex& v = vertices.front(base + k);  // position and row only
+            u32 past = 0;
+            for (u32 p = 0; p < HOST_CLIP_PLANES; p++) {
+                const f32* q = edge[p];
+                past |= floatBits(q[0] * v.x + q[1] * v.y + q[2] * v.z + q[3]) >> 31 << p;
+            }
+            sPast[k] = past;
+        }
+        u32 count = 0;
+        for (u32 k = 0; k < d.indexCount / 3; k++) {
+            u32 past = 0xFF;
+            for (u32 c = 0; c < 3; c++) {
+                past &= sPast[d.indices[k * 3 + c] - base];
+            }
+            pOut[count] = k;
+            count += past == 0;
+        }
+        return count;
+    }
+}  // namespace
+
+bool rvlNativeBend(const RvlLens& lens, RvlNativeDraw& d, u32 vertexCount) {
+    const u32 n = lens.cuts, corners = (n + 1) * (n + 2) / 2, indicesEach = 3 * n * n;
+    const bool isKept = lens.fromNormal == nullptr;
+    const unsigned long source = d.first, sourceEpoch = hostGfxArenaEpochOf(source);
+    u32 count = d.indexCount / 3;
+    if (isKept && sBentMesh.sourceFirst == source && sBentMesh.sourceEpoch == sourceEpoch &&
+        hostGfxArenaUse(sBentMesh.first, sBentMesh.epoch)) {
+        d.first = sBentMesh.first;
+        d.indices = sBentMesh.indices;
+    } else {
+        static u16 sTriangles[kBentTriangles];
+        if (count > kBentTriangles || vertexCount > kBentVertices || d.unitCount > 2) {
+            return false;
+        }
+        HostGfxModelVertex* out = nullptr;
+        u16* indices = nullptr;
+        unsigned long first;
+        if (isKept) {
+            u8* bytes = nullptr;
+            first =
+                hostGfxArenaAllocKept(count * corners, count * indicesEach, 0, &bytes, &indices);
+            out = reinterpret_cast< HostGfxModelVertex* >(bytes);
+        } else {
+            count = trianglesOnScreen(d, vertexCount, sTriangles);
+            if (count == 0) {
+                return false;
+            }
+            first = hostGfxArenaAlloc(count * corners, HOST_GFX_ARENA_MODEL_FRAME, &out);
+            if (first != HOST_GFX_NO_ARENA) {
+                indices = hostGfxIndexAllocTransient(count * indicesEach);
+            }
+        }
+        if (first == HOST_GFX_NO_ARENA || indices == nullptr) {
+            return false;
+        }
+        const LensTexels texels(*lens.image);
+        for (u32 k = 0; k < count; k++) {
+            const u16* corner = &d.indices[(isKept ? k : sTriangles[k]) * 3];
+            HostGfxModelVertex v[3];
+            for (u32 c = 0; c < 3; c++) {
+                hostGfxArenaReadVertex(source - source % 65536 + corner[c], &v[c]);
+            }
+            out = cutBent(out, v, n, lens.fromNormal, texels);
+            writeGridIndices(indices + k * indicesEach, first % 65536 + k * corners, n);
+        }
+        if (isKept) {
+            const unsigned long epoch = hostGfxArenaEpochOf(first);
+            const BentMesh made = {source, sourceEpoch, first, epoch, indices};
+            sBentMesh = made;
+        }
+        d.first = first;
+        d.indices = indices;
+    }
+    d.indexCount = count * indicesEach;
+    d.chunks = nullptr;
+    d.chunkCount = 0;
+    return true;
 }

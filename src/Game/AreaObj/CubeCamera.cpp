@@ -44,6 +44,11 @@ void CubeCameraArea::init(const JMapInfoIter& rIter) {
         _3C |= temp;
     }
 
+#ifdef __3DS__  // movement only looks at the 2 switches
+    if (!isValidSwitchA() && !isValidSwitchB()) {
+        return;
+    }
+#endif
     MR::connectToSceneAreaObj(this);
 }
 

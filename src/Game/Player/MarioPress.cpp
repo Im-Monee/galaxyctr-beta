@@ -187,8 +187,18 @@ bool Mario::checkSidePress() {
         radius = 80.0f;
         height = 70.0f;
     }
+#ifdef __3DS__
+    // The ball first: with fewer than 2 triangles the ceiling is not used. When the last look up
+    // found one (_72C), it is looked for all the same, because calcDistToCeil keeps its normal.
+    TVec3f center(position + mHeadVec * height);
+    if (_72C >= 200.0f && Collision::checkStrikeBallToMap(center, radius, nullptr, nullptr) < 2) {
+        return false;
+    }
+    f32 ceilingDistance = calcDistToCeil(false);
+#else
     f32 ceilingDistance = calcDistToCeil(false);
     TVec3f center(position + mHeadVec * height);
+#endif
     u32 hitCount = Collision::checkStrikeBallToMap(center, radius, nullptr, nullptr);
     if (hitCount < 2) {
         return false;

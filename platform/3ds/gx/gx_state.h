@@ -50,10 +50,11 @@ const RvlNativePointLight* rvlNativePointLight();  // null until a point light w
 // A run of RVL_NATIVE_CHUNK_TRIANGLES consecutive triangles of a large group: the bounding sphere
 // (centre, radius) of its vertices in the space of their position matrix row, or row 0xFF when
 // they use several rows or the sphere is unknown (the run is then tested triangle by triangle).
+// halves: the box in the sphere (rvlNativeBoxHalves).
 #define RVL_NATIVE_CHUNK_TRIANGLES 128
 struct RvlNativeChunk {
     f32 sphere[4];
-    u32 row;
+    u8 row, halves[3];
 };
 
 // ##############################################################################################
@@ -106,10 +107,10 @@ struct RvlNativeDraw {
     u32 indexCount;
     const f32 (*spheres)[4];         // model-space bounding sphere (centre, radius) of each slot's vertices
     u32 slotMask;                    // slots with vertices (bit n: spheres[n] is set); 0: bounds unknown
+    bool inView;                     // core 0 has tested the spheres (rvlNativeViewTest)
     const RvlNativeChunk* chunks;    // the runs of a large group (native_clip.cpp), or null
     u32 chunkCount;
-    u32 captureMask;                 // units sampling a screen capture (bit u), stored on its side:
-    f32 captureMap[3][4];            // their mapping u = c0 + c1 t, v = c2 + c3 s
+    u32 captureMask;                 // units sampling a screen capture (bit u, captureMap)
     // GX indirect texturing (RvlDistortion), by unit 2's texture (native_submit.cpp).
     // RVL_DISTORT_ONE_DRAW: units 0 and 1 are the two samples of the material's only texture.
     // RVL_DISTORT_TWO_DRAWS: units in distortUnits take each sample in a draw of its own, the first
@@ -120,7 +121,19 @@ struct RvlNativeDraw {
     u8 distortUnits;
     u8 distortDraw, distortSamples;
     u8 distortLow, distortScale;
+    // Copies of a part in 1 draw whose texture matrices differ (native.cpp, "Equal packets drawn
+    // together"): for the units in ownUnits (bit u) each vertex names the first of the 2 palette
+    // rows that give its s and t. The rows go in the palette from ownRow on.
+    u8 ownUnits, ownRow, ownRowCount;
+    const f32 (*ownRows)[4];
+    // From here on read only with a captureMask or a distort: rvlNativeDrawSubmit copies the rest
+    // of the structure alone for the other draws.
+    f32 captureMap[3][4];            // a capture is stored on its side: u = c0 + c1 t, v = c2 + c3 s
     f32 distortMean[3][2], distortStep[3][2];
+    // RVL_DISTORT_MEAN, not 0: the picture moves by lens for the whole range of the vertices'
+    // red (s) and green (t), and 128 of 255 leaves it where it is (native_clip.cpp, "Pictures
+    // bent by a lens").
+    f32 lens;
 };
 
 // ##############################################################################################
@@ -144,17 +157,38 @@ bool rvlNativeSubdivideNeeded(const HostGfxTransform& transform);
 bool rvlNativeSubdivideSubmit(const RvlNativeDraw& draw, const HostGfxState* pState, const HostGfxTransform& transform, u32 version);
 bool rvlNativeClipSubmit(const RvlNativeDraw& draw, const HostGfxState* pState, const HostGfxTransform& transform,
                          u32 transformVersion);
-// True when every slot sphere of slotMask (each in the space of its palette rows in transform) is
-// wholly outside one and the same screen edge: the test rvlNativeClipNeeded culls with, without
-// its counters (native.cpp rvlNativePacketInView).
-bool rvlNativeOutsideView(const HostGfxTransform& transform, const f32 (*spheres)[4], u32 slotMask);
+// The same test for core 0, which asks before it prepares a packet (native.cpp, "Where a packet
+// is"): in view, every sphere of slotMask wholly outside one and the same screen edge, or unknown
+// (rvlNativeClipNeeded decides). clip: the view-to-clip matrix and serial its number
+// (rvlNativeViewToClip). rows: the 3 rows of each slot's position matrix.
+enum { RVL_VIEW_IN, RVL_VIEW_OUTSIDE, RVL_VIEW_UNKNOWN };
+int rvlNativeViewTest(const f32 (*clip)[4], u32 serial, const f32 (*rows)[4],
+                      const f32 (*spheres)[4], const u8 (*halves)[4], u32 slotMask);
+// A box in the place of the sphere around it, for a screen edge the sphere does not clear: its
+// half sizes in 255ths of the radius, rounded up. null: only the sphere is known.
+void rvlNativeBoxHalves(const f32* half, f32 radius, u8* pOut);
+void rvlNativeCountLeftOut();  // for the log: a packet or group outside the view, not drawn
 // A large group partly off screen (native_clip.cpp): its runs (draw.chunks) wholly outside one
 // screen edge are left out of the triangles sent. False when it did not draw (no run off screen,
 // or no room for the indices): the caller draws the group whole; *pSubmitted otherwise.
 bool rvlNativeRunCullSubmit(const RvlNativeDraw& draw, const HostGfxState* pState, const HostGfxTransform& transform, u32 version,
                             bool* pSubmitted);
-// The view-to-clip matrix of the next native draws (native_submit.cpp), into transform.clip.
-void rvlNativeViewToClip(HostGfxTransform& transform);
+// The texture that moves another one's picture, read at the vertices (native_clip.cpp, "Pictures
+// bent by a lens").
+struct RvlLens {
+    const ResTIMG* image;        // null: the draw has none
+    u32 cuts;                    // pieces a side of each triangle is cut in
+    f32 move;                    // RvlNativeDraw::lens
+    s32 matrix;                  // the texture matrix from a normal to a place in the image, or
+                                 // -1: the place is the vertex's first texture coordinate
+    const f32 (*fromNormal)[4];  // that matrix now, or null
+};
+// Gives the draw smaller triangles with the lens in their vertices' red and green: kept ones, or
+// with fromNormal this frame's, of the triangles on the screen. False when there is no room.
+bool rvlNativeBend(const RvlLens& lens, RvlNativeDraw& draw, u32 vertexCount);
+// The view-to-clip matrix of the next native draws (native_submit.cpp), and a number that is the
+// same only while the matrix is.
+const f32 (*rvlNativeViewToClip(u32* pSerial))[4];
 // Counters for the periodic log: draws that went through the clipper, triangles clipped.
 void rvlNativeClipTakeStats(u32& draws, u32& triangles, u32& invalid, u32& invalidMatrixDraws, u32& culled, u64& ticks);
 

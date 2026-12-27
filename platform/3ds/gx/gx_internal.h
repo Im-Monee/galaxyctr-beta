@@ -22,7 +22,9 @@ struct RvlGXProfile {
 extern RvlGXProfile gGXProfile;
 
 // Stage timers only run with debug.txt "profile=1": reading the tick is a system call.
-extern bool gGXProfileOn;
+extern bool gGXProfileNow;
+// Off in nearly every picture: the compiler puts what it guards away from the code that runs.
+#define gGXProfileOn __builtin_expect(gGXProfileNow, false)
 extern "C" unsigned long long hostGetTick(void);
 static inline u64 rvlGXProfileTick() {  // the host tick, or 0 when profiling is off
     return gGXProfileOn ? hostGetTick() : 0;

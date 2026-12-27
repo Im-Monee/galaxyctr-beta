@@ -80,6 +80,7 @@ typedef struct {
     uint16_t tempo, timebase;
     float tickTime, tempoRate;
     float volume, pitch, pan, fxmix;  // JAudio's mix for the sound
+    uint16_t open;             // bit n: track n was open after the last tick, or opened since
     int16_t vars[16];          // variables 0-15
     Track track[NW4C_TRACKS];
 } Player;
@@ -139,6 +140,7 @@ static uint32_t sSerial, sRandom = 0x12345678;
 static uint16_t sPlayerSerial;
 static int sVoiceCount;
 static PendingNote sPending[PENDING_NOTES];
+static int sPendingAny;  // 0: surely none in use
 static unsigned long sNotesWaited, sNotesLate;
 
 static int random16(int lo, int hi) {
@@ -751,6 +753,7 @@ static void notePend(int pi, int ti, int key, int velocity, int length, const Nw
         PendingNote* n = &sPending[i];
         if (!n->used) {
             n->used = 1;
+            sPendingAny = 1;
             n->player = (uint8_t)pi;
             n->track = (uint8_t)ti;
             n->key = (uint8_t)key;
@@ -770,6 +773,10 @@ static void notePend(int pi, int ti, int key, int velocity, int length, const Nw
 
 // Every sub-frame: the waiting notes whose wave has come start, the others age.
 static void pendingUpdate(void) {
+    if (!sPendingAny) {
+        return;
+    }
+    sPendingAny = 0;
     for (int i = 0; i < PENDING_NOTES; i++) {
         PendingNote* n = &sPending[i];
         if (!n->used) {
@@ -782,6 +789,7 @@ static void pendingUpdate(void) {
             continue;
         }
         if (p->paused) {
+            sPendingAny = 1;
             continue;
         }
         // As if it had started on time: the portamento from the key before it.
@@ -800,6 +808,8 @@ static void pendingUpdate(void) {
         } else if ((n->ms += NW4C_TICK_SECONDS * 1000.0f) > PENDING_MS) {
             n->used = 0;
             sNotesLate++;
+        } else {
+            sPendingAny = 1;
         }
     }
 }
@@ -1083,6 +1093,7 @@ static void trackRun(int pi, int ti) {
             if (condition && track < NW4C_TRACKS && track != ti) {
                 releaseTrackVoices(pi, track, 0);
                 trackReset(&p->track[track], offset);
+                p->open |= (uint16_t)(1u << track);
             }
         } else if (c == 0x89 || c == 0x8A) {
             uint32_t offset = readBytes(p, t, 3);
@@ -1267,6 +1278,7 @@ static int playerStartLocked(int sound, int music) {
         p->vars[i] = 0;
     }
     trackReset(&p->track[0], s->startOffset);
+    p->open = 1;
     if (++sPlayerSerial == 0 || sPlayerSerial > 0x7FFF) {
         sPlayerSerial = 1;
     }
@@ -1297,7 +1309,7 @@ static int playerVoices(int pi) {
             return 1;
         }
     }
-    for (int i = 0; i < PENDING_NOTES; i++) {
+    for (int i = 0; sPendingAny && i < PENDING_NOTES; i++) {
         if (sPending[i].used && sPending[i].player == pi) {
             return 1;
         }
@@ -1362,16 +1374,13 @@ static int playerReadVariableLocked(int handle, int index) {
     return -1;
 }
 
-static uint32_t trackBits(int pi) {
-    uint32_t bits = 0;
-    if (pi >= 0) {
-        for (int t = 0; t < NW4C_TRACKS; t++) {
-            if (sPlayers[pi].track[t].active) {
-                bits |= 1u << t;
-            }
+// Takes the tracks that ended out of the open ones.
+static void openTracksUpdate(Player* p) {
+    for (int t = 0; t < NW4C_TRACKS; t++) {
+        if ((p->open >> t & 1) != 0 && !p->track[t].active) {
+            p->open &= (uint16_t)~(1u << t);
         }
     }
-    return bits;
 }
 
 // ##############################################################################################
@@ -1389,6 +1398,14 @@ static uint32_t trackBits(int pi) {
 // #   - The open tracks (nw4cPlayerTracks) are published at the end of each step and at the    #
 // #     start of a player, with the player's handle, so the game reads them without the lock.  #
 // # The values reach the engine at the same step as before: the one after the game wrote them. #
+// #                                                                                            #
+// # Where to look: the players are 94 KB, the tracks' mailboxes 20 KB, and a step read a line  #
+// # of nearly all of it, about 985 lines, for the 3 or 4 sounds that play. An Old 3DS has no   #
+// # L2 cache, so that was four fifths of the engine's time on its second core (PC test, tests/ #
+// # world, 24 Dec 2026). A step now looks only at the players with a published handle          #
+// # (sOpenHandle), at their open tracks (Player.open), and at the mailboxes whose byte in      #
+// # sTrackMailNew or sNoteMailNew says a value came. The writer sets the byte after the value, #
+// # the step clears it before it reads, so a value that comes meanwhile is read a step later.  #
 // ##############################################################################################
 typedef struct {
     volatile uint32_t written;  // writes so far (the game's audio thread)
@@ -1408,6 +1425,7 @@ typedef struct {
 
 static MixMailbox sMixMail[NW4C_PLAYERS];
 static TrackMailbox sTrackMail[NW4C_PLAYERS][NW4C_TRACKS];
+static volatile uint8_t sTrackMailNew[NW4C_PLAYERS][NW4C_TRACKS];
 // The open tracks of each player, and the handle + 1 they belong to (0: none).
 static volatile uint32_t sOpenTracks[NW4C_PLAYERS];
 static volatile int sOpenHandle[NW4C_PLAYERS];
@@ -1421,6 +1439,9 @@ static void mailboxesClearLocked(int pi) {
 
 static void mailboxesApplyLocked(void) {
     for (int pi = 0; pi < NW4C_PLAYERS; pi++) {
+        if (sOpenHandle[pi] == 0) {
+            continue;  // no player there, and its start forgets what was written before
+        }
         MixMailbox* m = &sMixMail[pi];
         uint32_t written = m->written;
         if (written != m->applied) {
@@ -1429,6 +1450,11 @@ static void mailboxesApplyLocked(void) {
             playerSetMixLocked(m->handle, m->volume, m->pitch, m->pan, m->fxmix, m->tempo, m->paused, m->muted, m->filter);
         }
         for (int ti = 0; ti < NW4C_TRACKS; ti++) {
+            if (sTrackMailNew[pi][ti] == 0) {
+                continue;
+            }
+            sTrackMailNew[pi][ti] = 0;
+            __sync_synchronize();
             TrackMailbox* t = &sTrackMail[pi][ti];
             written = t->written;
             if (written != t->applied) {
@@ -1445,7 +1471,7 @@ static void mailboxesApplyLocked(void) {
 static void openTracksPublishLocked(int pi) {
     const Player* p = &sPlayers[pi];
     if (p->used) {
-        sOpenTracks[pi] = trackBits(pi);
+        sOpenTracks[pi] = p->open;
         __sync_synchronize();
         sOpenHandle[pi] = ((int)p->serial << 8 | pi) + 1;
     } else if (sOpenHandle[pi] != 0) {
@@ -1478,7 +1504,7 @@ static void playerTick(int pi) {
             voiceNoteOff(v);
         }
     }
-    for (int i = 0; i < PENDING_NOTES; i++) {
+    for (int i = 0; sPendingAny && i < PENDING_NOTES; i++) {
         PendingNote* n = &sPending[i];
         if (n->used && n->player == pi && n->length > 0 && --n->length == 0 && !p->track[n->track].tie) {
             n->used = 0;  // over before its wave came
@@ -1487,7 +1513,7 @@ static void playerTick(int pi) {
     }
     for (int ti = 0; ti < NW4C_TRACKS; ti++) {
         Track* t = &p->track[ti];
-        if (!t->active) {
+        if ((p->open >> ti & 1) == 0 || !t->active) {
             continue;
         }
         if (t->wait > 0) {
@@ -1497,6 +1523,7 @@ static void playerTick(int pi) {
             trackRun(pi, ti);
         }
     }
+    openTracksUpdate(p);
 }
 
 // The voice's output: volume, pan (-1..1), rate, filter and echo send, as JAudio mixes a voice
@@ -1535,14 +1562,33 @@ static void voiceOutput(int i, float volume, float pan, float rate, int filter, 
 // # asks for it and does not sound.                                                            #
 // ##############################################################################################
 typedef struct {
-    uint8_t used, paused;
-    uint16_t serial;
+    volatile uint8_t used;  // read without the lock by nw4cNoteActive
+    uint8_t paused;
+    volatile uint16_t serial;
     int filter;
     float volume, pitch, pan, fxmix;
 } DirectNote;
 
 static DirectNote sDirect[NW4C_DIRECT_NOTES];
 static uint16_t sDirectSerial;
+
+// The notes' mix reaches the engine as the players' does ("The game's mix without the engine
+// lock", above). A mix left for an ended note is dropped: its handle matches none.
+typedef struct {
+    float volume, pitch, pan, fxmix;
+    int filter, paused;
+} NoteMix;
+
+typedef struct {
+    volatile uint32_t written;
+    uint32_t applied;
+    volatile int handle;  // -1 while the mix of another note is replaced
+    NoteMix mix;
+} NoteMailbox;
+
+static NoteMailbox sNoteMail[NW4C_DIRECT_NOTES];
+static volatile uint8_t sNoteMailNew[NW4C_DIRECT_NOTES];
+static uint32_t sDirectUsed;  // bit di: sDirect[di].used
 
 static int voicePaused(const Voice* v) {
     return v->player == DIRECT_PLAYER ? sDirect[v->track].paused : sPlayers[v->player].paused;
@@ -1654,6 +1700,7 @@ static int noteOnLocked(int sound, int program, int key, int velocity, int prior
     }
     DirectNote* d = &sDirect[di];
     d->used = 1;
+    sDirectUsed |= 1u << di;
     d->paused = 0;
     d->serial = ++sDirectSerial;
     d->filter = NW4C_FILTER_OFF;
@@ -1717,10 +1764,31 @@ static void noteStopLocked(int handle) {
         }
     }
     sDirect[di].used = 0;
+    sDirectUsed &= ~(1u << di);
 }
 
-static int noteActiveLocked(int handle) {
-    return directSlot(handle) >= 0;
+static void noteMailboxesApplyLocked(void) {
+    for (int di = 0; di < NW4C_DIRECT_NOTES; di++) {
+        if (sNoteMailNew[di] == 0) {
+            continue;
+        }
+        sNoteMailNew[di] = 0;
+        __sync_synchronize();
+        NoteMailbox* m = &sNoteMail[di];
+        uint32_t written = m->written;
+        if (written != m->applied) {
+            int handle = m->handle;
+            __sync_synchronize();
+            NoteMix mix = m->mix;
+            __sync_synchronize();
+            if (m->handle != handle) {
+                continue;  // another note is taking the mailbox and sets its byte when done
+            }
+            m->applied = written;
+            noteSetMixLocked(handle, mix.volume, mix.pitch, mix.pan, mix.fxmix, mix.filter,
+                             mix.paused);
+        }
+    }
 }
 
 static void directMix(int i) {
@@ -1824,15 +1892,17 @@ static void voiceMix(int i) {
 static void tickLocked(void) {
     // The game's mix written since the last step (mailboxes, above).
     mailboxesApplyLocked();
+    noteMailboxesApplyLocked();
     for (int pi = 0; pi < NW4C_PLAYERS; pi++) {
-        Player* p = &sPlayers[pi];
-        if (!p->used) {
-            continue;
+        if (sOpenHandle[pi] == 0) {
+            continue;  // no player there
         }
+        Player* p = &sPlayers[pi];
         if (p->stopping) {
-            for (int ti = 0; ti < NW4C_TRACKS; ti++) {
+            for (int ti = 0; p->open != 0 && ti < NW4C_TRACKS; ti++) {
                 p->track[ti].active = 0;
             }
+            p->open = 0;
             releaseTrackVoices(pi, -1, 0);
         } else if (!p->paused) {
             p->tickTime += (float)p->tempo * (float)p->timebase / 60.0f * NW4C_TICK_SECONDS * p->tempoRate;
@@ -1855,17 +1925,22 @@ static void tickLocked(void) {
     }
     // A player ends when its tracks have ended and its last voice has faded.
     for (int pi = 0; pi < NW4C_PLAYERS; pi++) {
+        if (sOpenHandle[pi] == 0) {
+            continue;
+        }
         Player* p = &sPlayers[pi];
-        if (p->used && trackBits(pi) == 0 && !playerVoices(pi)) {
+        if (p->open == 0 && !playerVoices(pi)) {
             nw4cHostHold(p->sound, 0);
             p->used = 0;
         }
         openTracksPublishLocked(pi);
     }
     // A direct note ends when its last voice has faded (or was taken by a more important note).
-    for (int di = 0; di < NW4C_DIRECT_NOTES; di++) {
-        if (sDirect[di].used && directVoices(di) == 0) {
+    for (uint32_t left = sDirectUsed; left != 0; left &= left - 1) {
+        const int di = __builtin_ctz(left);
+        if (directVoices(di) == 0) {
             sDirect[di].used = 0;
+            sDirectUsed &= ~(1u << di);
         }
     }
 }
@@ -1876,8 +1951,8 @@ static void tickLocked(void) {
 // # nw4cTick runs on the sound mixer's core (rvl/dsp.cpp, mixJob), the game's tracks and ME    #
 // # notes call the engine from the game's core (snd/JASTrack.cpp, snd/JASChannel.cpp): every   #
 // # call holds the host's engine lock (nw4cHostLock, host/nw4c_io.c) for its whole run, except #
-// # the per-sub-frame mix calls (nw4cPlayerSetMix, nw4cPlayerSetTrackMix, nw4cPlayerTracks),   #
-// # which go through the mailboxes above.                                                      #
+// # the per-sub-frame mix calls (nw4cPlayerSetMix, nw4cPlayerSetTrackMix, nw4cPlayerTracks,    #
+// # nw4cNoteSetMix), which go through the mailboxes above, and nw4cNoteActive.                 #
 // ##############################################################################################
 void nw4cSetExtras(const uint8_t* data, uint32_t size) {
     nw4cHostLock();
@@ -1968,6 +2043,8 @@ void nw4cPlayerSetTrackMix(int handle, int ti, float volume, float pitch, float 
     t->filter = (uint8_t)(filter < 0 ? 0 : filter > NW4C_FILTER_OFF ? NW4C_FILTER_OFF : filter);
     __sync_synchronize();
     t->written = t->written + 1;
+    __sync_synchronize();
+    sTrackMailNew[pi][ti] = 1;
 }
 
 void nw4cPlayerWriteVariable(int handle, int index, int value) {
@@ -1990,10 +2067,24 @@ int nw4cNoteOn(int sound, int program, int key, int velocity, int priority, floa
     return result;
 }
 
+// Without the lock: the next nw4cTick applies it (mailboxes, above).
 void nw4cNoteSetMix(int handle, float volume, float pitch, float pan, float fxmix, int filter, int paused) {
-    nw4cHostLock();
-    noteSetMixLocked(handle, volume, pitch, pan, fxmix, filter, paused);
-    nw4cHostUnlock();
+    int di = handle & 0xFF;
+    if (handle < 0 || di >= NW4C_DIRECT_NOTES) {
+        return;
+    }
+    NoteMailbox* m = &sNoteMail[di];
+    if (m->handle != handle) {
+        m->handle = -1;
+        __sync_synchronize();
+    }
+    m->mix = (NoteMix){volume, pitch, pan, fxmix, filter, paused};
+    __sync_synchronize();
+    m->handle = handle;
+    __sync_synchronize();
+    m->written = m->written + 1;
+    __sync_synchronize();
+    sNoteMailNew[di] = 1;
 }
 
 void nw4cNoteOff(int handle, int directRelease) {
@@ -2008,11 +2099,10 @@ void nw4cNoteStop(int handle) {
     nw4cHostUnlock();
 }
 
+// Without the lock: the thread that asks is the one that starts notes, nw4cTick only ends them.
+// A note ending during the call is seen one sub-frame later.
 int nw4cNoteActive(int handle) {
-    nw4cHostLock();
-    int result = noteActiveLocked(handle);
-    nw4cHostUnlock();
-    return result;
+    return directSlot(handle) >= 0;
 }
 
 void nw4cTick(void) {

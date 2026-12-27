@@ -58,7 +58,7 @@ namespace {
             hostFatal("%s has an unexpected size (%ld bytes).\nRun the converter again on your game files.", path, size);
         }
         long read = hostFileReadNext(file, pDst, static_cast< unsigned long >(size));
-        hostFileCloseMode(file);
+        hostFileCloseMode(file, 0);
         if (read != size) {
             hostFatal("%s could not be read.", path);
         }

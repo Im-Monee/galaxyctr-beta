@@ -1,3 +1,6 @@
+#ifdef __OLD3DS__
+#include "host.h"
+#endif
 #include "Game/MapObj/SuperSpinDriver.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/LiveActor/LiveActor.hpp"
@@ -579,6 +582,12 @@ void SuperSpinDriver::exeEmptyWait() {
         MR::validateClipping(this);
     }
 
+#ifdef __OLD3DS__
+    // The green one asks the save file by name whether it is unlocked: 15 thousand cycles.
+    if (hostLowMemory() && mColor == 1 && !MR::isIntervalStep(this, 16)) {
+        return;
+    }
+#endif
     if (isRightToUse()) {
         onUse();
         setNerve(GET_NERVE(SuperSpinDriver, SuperSpinDriverNrvWait));

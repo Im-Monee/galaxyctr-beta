@@ -117,6 +117,14 @@ s32 JASAramStream::channelProc() {
         status = hostStreamStatus(id, &position, &loops);
         _0B8 = position;
         _0C4 = loops;
+        if (status == HOST_STREAM_FAILED) {
+            // Its file could not be read: from here on like a sound with no file (prepare).
+            hostStreamClose(id);
+            _108 = 0;
+            id = -1;
+            _0AD = true;
+            status = HOST_STREAM_FINISHED;
+        }
     } else if (!_0AD) {
         return 0;
     }
@@ -217,7 +225,6 @@ bool JASAramStream::prepare(s32 fileEntry, int) {
     }
     if (stream >= 0) {
         _108 = (u32)(stream + 1);
-        mChannelNum = (u16)hostStreamChannels(stream);
     } else {
         _0AD = true;  // nothing to play: report ready, then finished
     }

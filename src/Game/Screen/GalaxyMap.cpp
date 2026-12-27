@@ -22,6 +22,9 @@
 #include "Game/Util/StringUtil.hpp"
 #include <algorithm>
 #include <cstdio>
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);  // platform/3ds/host/system.c
+#endif
 
 namespace {
     static const s32 sFocusKeepFrame = 30;
@@ -154,6 +157,13 @@ void GalaxyMap::movement() {
 }
 
 void GalaxyMap::calcAnim() {
+#ifdef __OLD3DS__
+    // Old 3DS: a closed map is not drawn, and its board has a calculation of its own
+    // (calcAnimForCapture).
+    if (MR::isDead(this) && hostLowMemory()) {
+        return;
+    }
+#endif
     LayoutActor::calcAnim();
 
     std::for_each(mDomeIcon.begin(), mDomeIcon.end(), std::mem_func(&LayoutActor::calcAnim));

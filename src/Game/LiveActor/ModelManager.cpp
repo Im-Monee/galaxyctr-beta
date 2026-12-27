@@ -19,10 +19,18 @@
 // 3DS: what the pose check below needs.
 #ifdef __3DS__
 #include <JSystem/J3DGraphAnimator/J3DJoint.hpp>
+#include <JSystem/J3DGraphAnimator/J3DMaterialAttach.hpp>
 #include <JSystem/J3DGraphAnimator/J3DModelData.hpp>
 #include <cstring>
 
 extern bool gRvl3DSSkipJointCalc;
+extern bool gRvl3DSMaterialAnmsWritten;  // J3DModel.cpp
+#endif
+
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+extern const bool* gRvl3DSStillMaterials;             // J3DModel.cpp
+bool rvlIsConstantBrk(const J3DAnmTevRegKey* pAnm);  // platform/3ds/rvl/anim_math.cpp
 #endif
 
 ModelManager::ModelManager()
@@ -31,6 +39,9 @@ ModelManager::ModelManager()
     // 3DS: the first calculation always runs.
 #ifdef __3DS__
     mCalculatedOnce = false;
+#endif
+#ifdef __OLD3DS__
+    memset(mCalculatedAnm, 0, sizeof(mCalculatedAnm));
 #endif
 }
 
@@ -92,12 +103,7 @@ bool ModelManager::isPoseUnchanged() {
                       memcmp(&mCalculatedBaseScale, &model->mBaseScale, sizeof(Vec)) == 0;
     if (same && mXanimePlayer == nullptr && mBvaPlayer == nullptr && model->mCalcCallBack == nullptr && model->mDeformData == nullptr &&
         model->mSkinDeform == nullptr && model->mVtxColorCalc == nullptr && model->mUnkCalc1 == nullptr && model->mUnkCalc2 == nullptr) {
-        J3DModelData* data = model->getModelData();
-        u16 joint = 0;
-        while (joint < data->getJointNum() && data->getJointNodePointer(joint)->getCallBack() == nullptr) {
-            joint++;
-        }
-        if (joint == data->getJointNum()) {
+        if (model->getModelData()->mCallBackNum == 0) {
             return true;
         }
     }
@@ -131,6 +137,161 @@ void ModelManager::newDifferedDLBuffer() {
     mDisplayListMaker->newDifferedDisplayList();
 }
 
+#ifdef __OLD3DS__
+// The kinds of material animation (DisplayListMaker's flags) that give other values than at the
+// last call: another animation or another frame. An animation whose keys are all equal gives the
+// same ones at every frame (the castle garden's "Before", 26 materials, always playing).
+u32 ModelManager::findMovingFlags() {
+    const AnmPlayerBase* players[] = {mBpkPlayer, mBtkPlayer, mBtpPlayer, mBrkPlayer};
+    static const u32 flags[] = {J3DDiffFlag_MatColor, 0x200, 0x20000, J3DDiffFlag_TevReg};
+    u32 moving = 0;
+    for (u32 i = 0; i < ARRAY_SIZE(players); i++) {
+        if (players[i] == nullptr) {
+            continue;
+        }
+        CalculatedAnm& last = mCalculatedAnm[i];
+        J3DAnmBase* pAnmRes = players[i]->mAnmRes;
+        if (pAnmRes != last.mAnmRes) {
+            last.mAnmRes = pAnmRes;
+            last.mIsConstant = players[i] == mBrkPlayer && pAnmRes != nullptr &&
+                               rvlIsConstantBrk(static_cast< const J3DAnmTevRegKey* >(pAnmRes));
+            moving |= flags[i];
+        } else if (!last.mIsConstant && players[i]->mFrameCtrl.mFrame != last.mFrame) {
+            moving |= flags[i];
+        }
+        last.mFrame = players[i]->mFrameCtrl.mFrame;
+    }
+    return moving;
+}
+#endif
+
+// ##############################################################################################
+// # The material animations write their values straight into the materials                      #
+// #                                                                                            #
+// # The game enters each animation into the materials' tables (J3DMaterialTable::entry...),    #
+// # J3DMaterialAnm::calc walks the 24 places of every material for the entered ones, and the   #
+// # tables are cleared again after the calculation. Here each animation goes once through its  #
+// # own list of values, with the same checks, and leaves out the materials that stay still.    #
+// ##############################################################################################
+#ifdef __3DS__
+static const bool* sStillMaterials;
+
+static J3DMaterial* findAnimatedMaterial(J3DMaterialTable& table, u16 no) {
+    if (sStillMaterials != nullptr && sStillMaterials[no]) {
+        return nullptr;
+    }
+    J3DMaterial* material = table.getMaterialNodePointer(no);
+    return material->getMaterialAnm() != nullptr ? material : nullptr;
+}
+
+static void writeMatColor(J3DMaterialTable& table, J3DAnmColor* pAnm) {
+    const u16 num = pAnm->getUpdateMaterialNum();
+    for (u16 i = 0; i < num; i++) {
+        if (!pAnm->isValidUpdateMaterialID(i)) {
+            continue;
+        }
+        if (J3DMaterial* material = findAnimatedMaterial(table, pAnm->getUpdateMaterialID(i))) {
+            pAnm->getColor(i, material->getColorBlock()->getMatColor(0));
+        }
+    }
+}
+
+static void writeTexNo(J3DMaterialTable& table, J3DAnmTexPattern* pAnm) {
+    const u16 num = pAnm->getUpdateMaterialNum();
+    for (u16 i = 0; i < num; i++) {
+        if (!pAnm->isValidUpdateMaterialID(i)) {
+            continue;
+        }
+        if (J3DMaterial* material = findAnimatedMaterial(table, pAnm->getUpdateMaterialID(i))) {
+            u16 texNo;
+            pAnm->getTexNo(i, &texNo);
+            material->getTevBlock()->setTexNo(pAnm->getAnmTable()[i].mTexNo, texNo);
+        }
+    }
+}
+
+static void writeTevReg(J3DMaterialTable& table, J3DAnmTevRegKey* pAnm) {
+    const u16 cRegNum = pAnm->getCRegUpdateMaterialNum();
+    for (u16 i = 0; i < cRegNum; i++) {
+        if (!pAnm->isValidCRegUpdateMaterialID(i)) {
+            continue;
+        }
+        const u8 color = pAnm->getAnmCRegKeyTable()[i].mColorId;
+        J3DMaterial* material = findAnimatedMaterial(table, pAnm->getCRegUpdateMaterialID(i));
+        if (material != nullptr && color < 3) {  // J3DMaterialAnm::calc leaves the fourth out
+            pAnm->getTevColorReg(i, material->getTevBlock()->getTevColor(color));
+        }
+    }
+    const u16 kRegNum = pAnm->getKRegUpdateMaterialNum();
+    for (u16 i = 0; i < kRegNum; i++) {
+        if (!pAnm->isValidKRegUpdateMaterialID(i)) {
+            continue;
+        }
+        if (J3DMaterial* material = findAnimatedMaterial(table, pAnm->getKRegUpdateMaterialID(i))) {
+            pAnm->getTevKonstReg(i, material->getTevBlock()->getTevKColor(pAnm->getAnmKRegKeyTable()[i].mColorId));
+        }
+    }
+}
+
+static void writeTexMtx(J3DMaterialTable& table, MaterialAnmPlayerBase* pPlayer) {
+    J3DAnmTextureSRTKey* anm = static_cast< J3DAnmTextureSRTKey* >(pPlayer->mAnmRes);
+    // As entryTexMtxAnimator: nothing in the calculation that makes a missing matrix.
+    if (pPlayer->mWritableAnm != anm) {
+        if (table.createTexMtxForAnimator(anm) != 0) {
+            return;
+        }
+        pPlayer->mWritableAnm = anm;
+    }
+    const u16 num = anm->getUpdateMaterialNum();
+    for (u16 i = 0; i < num; i++) {
+        if (!anm->isValidUpdateMaterialID(i)) {
+            continue;
+        }
+        const u8 matrix = anm->getUpdateTexMtxID(i);
+        J3DMaterial* material = findAnimatedMaterial(table, anm->getUpdateMaterialID(i));
+        if (material == nullptr || matrix == 0xff) {
+            continue;
+        }
+        if (J3DTexCoord* coord = material->getTexCoord(matrix)) {
+            coord->setTexGenMtx(matrix * 3 + 30);
+        }
+        J3DTexMtxInfo& info = material->getTexMtx(matrix)->getTexMtxInfo();
+        info.mInfo = (info.mInfo & 0x3f) | (anm->getTexMtxCalcType() << 7);
+        info.mCenter = *anm->getSRTCenter(i);
+        anm->getTransform(i, &info.mSRT);
+    }
+}
+
+void ModelManager::writeMaterialAnms(const bool* pStillMaterials) {
+    sStillMaterials = pStillMaterials;
+    MaterialAnmPlayerBase* players[] = {mBpkPlayer, mBtpPlayer, mBrkPlayer, mBtkPlayer};
+    for (u32 i = 0; i < ARRAY_SIZE(players); i++) {
+        if (players[i] == nullptr || players[i]->mAnmRes == nullptr) {
+            continue;
+        }
+        players[i]->reflectFrame();
+        J3DMaterialTable& table = players[i]->mModelData->mMaterialTable;
+        if (table.isLocked()) {
+            continue;
+        }
+        switch (i) {
+        case 0:
+            writeMatColor(table, static_cast< J3DAnmColor* >(players[i]->mAnmRes));
+            break;
+        case 1:
+            writeTexNo(table, static_cast< J3DAnmTexPattern* >(players[i]->mAnmRes));
+            break;
+        case 2:
+            writeTevReg(table, static_cast< J3DAnmTevRegKey* >(players[i]->mAnmRes));
+            break;
+        default:
+            writeTexMtx(table, players[i]);
+            break;
+        }
+    }
+}
+#endif
+
 void ModelManager::updateDL(bool isDiffDL) {
 #ifdef __3DS__
     // Material values are for drawing only (LiveActor::calcAnmMtx).
@@ -145,6 +306,7 @@ void ModelManager::updateDL(bool isDiffDL) {
     if (isUpdateDL) {
         mDisplayListMaker->update();
 
+#ifndef __3DS__  // 3DS: writeMaterialAnms below
         if (mBtkPlayer != nullptr) {
             mBtkPlayer->beginDiff();
         }
@@ -160,15 +322,36 @@ void ModelManager::updateDL(bool isDiffDL) {
         if (mBpkPlayer != nullptr) {
             mBpkPlayer->beginDiff();
         }
+#endif
     }
 
+#ifdef __3DS__
+    const bool* stillMaterials = nullptr;
+#ifdef __OLD3DS__
+    if (isUpdateDL && isDiffDL && hostLowMemory()) {
+        stillMaterials = mDisplayListMaker->findStillMaterials(findMovingFlags());
+        gRvl3DSStillMaterials = stillMaterials;
+    }
+#endif
+    if (isUpdateDL) {
+        writeMaterialAnms(stillMaterials);
+    }
+    gRvl3DSMaterialAnmsWritten = true;
+#endif
     getJ3DModel()->calcMaterial();
+#ifdef __3DS__
+    gRvl3DSMaterialAnmsWritten = false;
+#endif
 
     if (isUpdateDL) {
         if (isDiffDL) {
             mDisplayListMaker->diff();
         }
+#ifdef __OLD3DS__
+        gRvl3DSStillMaterials = nullptr;
+#endif
 
+#ifndef __3DS__
         if (mBtkPlayer != nullptr) {
             mBtkPlayer->endDiff();
         }
@@ -184,6 +367,7 @@ void ModelManager::updateDL(bool isDiffDL) {
         if (mBpkPlayer != nullptr) {
             mBpkPlayer->endDiff();
         }
+#endif
     }
 
     OSUnlockMutex(&MR::MutexHolder< 0 >::sMutex);

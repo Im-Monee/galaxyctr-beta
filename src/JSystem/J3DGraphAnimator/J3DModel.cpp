@@ -32,6 +32,9 @@ s32 J3DModel::entryModelData(J3DModelData* pModelData, u32 mdlFlags, u32 mtxNum)
     int ret = kJ3DError_Success;
 
     mModelData = pModelData;
+#ifdef __OLD3DS__
+    pModelData->mModelNum++;
+#endif
     mMtxBuffer = new J3DMtxBuffer();
 
     ret = mMtxBuffer->create(pModelData, mtxNum);
@@ -183,6 +186,18 @@ void J3DModel::makeDL() {
     }
 }
 
+#ifdef __OLD3DS__
+// The materials calcMaterial leaves as they are, or null (DisplayListMaker::findStillMaterials).
+const bool* gRvl3DSStillMaterials;
+#endif
+
+#ifdef __3DS__
+extern const f32 (*gRvl3DSViewJointOf)[4];  // J3DMatBlock.cpp
+extern bool gRvl3DSKeepsViewJoint;
+// The model's animations have written their values into the materials (ModelManager::updateDL).
+bool gRvl3DSMaterialAnmsWritten;
+#endif
+
 void J3DModel::calcMaterial() {
     j3dSys.setModel(this);
 
@@ -201,17 +216,33 @@ void J3DModel::calcMaterial() {
     mModelData->syncJ3DSysFlags();
     j3dSys.setTexture(mModelData->getTexture());
 
+#ifdef __3DS__
+    gRvl3DSViewJointOf = nullptr;
+    gRvl3DSKeepsViewJoint = true;
+#endif
     u16 matNum = mModelData->getMaterialNum();
     for (u16 i = 0; i < matNum; i++) {
+#ifdef __OLD3DS__
+        if (gRvl3DSStillMaterials != nullptr && gRvl3DSStillMaterials[i]) {
+            continue;
+        }
+#endif
         j3dSys.setMatPacket(&mMatPacket[i]);
 
         J3DMaterial* material = mModelData->getMaterialNodePointer(i);
+#ifdef __3DS__
+        if (!gRvl3DSMaterialAnmsWritten && material->getMaterialAnm() != NULL) {
+#else
         if (material->getMaterialAnm() != NULL) {
+#endif
             material->getMaterialAnm()->calc(material);
         }
 
         material->calc(getAnmMtx(material->getJoint()->getJntNo()));
     }
+#ifdef __3DS__
+    gRvl3DSKeepsViewJoint = false;
+#endif
 }
 
 void J3DModel::calcDiffTexMtx() {
@@ -350,21 +381,27 @@ void J3DModel::viewCalc() {
         }
     } else if (checkFlag(J3DMdlFlag_SkinPosCpu)) {
         mMtxBuffer->calcDrawMtx(getMtxCalcMode(), mBaseScale, mBaseTransformMtx);
+#ifndef __3DS__  // only GX read the normals' matrices, the 3DS's shader makes its own
         calcNrmMtx();
         calcBumpMtx();
         DCStoreRangeNoSync(getDrawMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx));
         DCStoreRange(getNrmMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx33));
+#endif
     } else if (checkFlag(J3DMdlFlag_SkinNrmCpu)) {
         mMtxBuffer->calcDrawMtx(getMtxCalcMode(), mBaseScale, mBaseTransformMtx);
         calcBBoardMtx();
         DCStoreRange(getDrawMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx));
     } else {
         mMtxBuffer->calcDrawMtx(getMtxCalcMode(), mBaseScale, mBaseTransformMtx);
+#ifdef __3DS__  // only GX read the normals' matrices, the 3DS's shader makes its own
+        calcBBoardMtx();
+#else
         calcNrmMtx();
         calcBBoardMtx();
         calcBumpMtx();
         DCStoreRangeNoSync(getDrawMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx));
         DCStoreRange(getNrmMtxPtr(), mModelData->getDrawMtxNum() * sizeof(Mtx33));
+#endif
     }
 
     prepareShapePackets();

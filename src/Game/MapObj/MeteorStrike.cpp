@@ -14,6 +14,7 @@
 #include "Game/Util/MtxUtil.hpp"
 #include "Game/Util/ObjUtil.hpp"
 #include "Game/Util/RailUtil.hpp"
+#include "Game/Util/SceneUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 
 namespace {
@@ -38,7 +39,37 @@ namespace NrvMeteorStrike {
 MeteorStrike::MeteorStrike(const char* pName)
     : LiveActor(pName), mType(), mStepSize(10.0f), mRailDir(0.0f, -1.0f, 0.0f), mBrokenModel(), mStepsLeft(), mTotalSteps() {
     mLavaColumnPos.identity();
+#ifdef __OLD3DS__
+    mContactStep3DS = 0;
+    mIsFreeFlight3DS = false;
+#endif
 }
+
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+
+// The festival's cannonballs repeat the same straight flight, through the air until the ground.
+// The first flight finds the step that touches the map (exeMove). The next ones fly without
+// collision and gravity until shortly before it. Only there: elsewhere a moving platform can
+// come between a ball and the player.
+void MeteorStrike::updateFreeFlight3DS() {
+    const s32 margin = 10;
+    const s32 pathStep = mTotalSteps - mStepsLeft + getNerveStep();
+    const bool isFree = pathStep + margin < mContactStep3DS;
+    if (isFree == mIsFreeFlight3DS) {
+        return;
+    }
+
+    mIsFreeFlight3DS = isFree;
+    if (isFree) {
+        MR::offBind(this);
+        MR::offCalcGravity(this);
+    } else {
+        MR::onBind(this);
+        MR::onCalcGravity(this);
+    }
+}
+#endif
 
 inline void MeteorStrike::initRailDirection() {
     TVec3f pos0;
@@ -128,6 +159,14 @@ void MeteorStrike::appear(s32 step) {
     mPosition.set(movedPos);
     mRotation.zero();
 
+#ifdef __OLD3DS__
+    // A ball broken by the player in mid flight.
+    if (mIsFreeFlight3DS) {
+        mIsFreeFlight3DS = false;
+        MR::onBind(this);
+    }
+#endif
+
     MR::onCalcGravity(this);
 
     LiveActor::appear();
@@ -207,6 +246,12 @@ void MeteorStrike::attackSensor(HitSensor* pSender, HitSensor* pReceiver) {
     } else {
         MR::sendMsgEnemyAttackExplosion(pReceiver, pSender);
     }
+
+#ifdef __OLD3DS__
+    if (mIsFreeFlight3DS) {
+        MR::calcGravity(this);
+    }
+#endif
 
     TVec3f negGravity;
     negGravity.negate(mGravity);
@@ -318,6 +363,17 @@ void MeteorStrike::exeMove() {
 
     mRotation.x = MR::repeatDegree(::cRotateSpeed + mRotation.x);
 
+#ifdef __OLD3DS__
+    if (mIsFreeFlight3DS) {
+        updateFreeFlight3DS();
+        return;
+    }
+    if (mContactStep3DS == 0 && MR::isBinded(this) && mType == MeteorStrikeType_Cannon &&
+        hostLowMemory() && MR::isEqualStageName("PeachCastleGardenGalaxy")) {
+        mContactStep3DS = mTotalSteps - mStepsLeft + getNerveStep();
+    }
+#endif
+
     if (!MR::isNoBind(this)) {
         s32 frame;
 
@@ -363,6 +419,12 @@ void MeteorStrike::exeMove() {
     if (MR::isNoBind(this) && MR::isStep(this, mStepsLeft)) {
         kill();
     }
+
+#ifdef __OLD3DS__
+    if (mContactStep3DS != 0) {
+        updateFreeFlight3DS();
+    }
+#endif
 }
 
 void MeteorStrike::exeBreak() {

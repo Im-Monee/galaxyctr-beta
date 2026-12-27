@@ -129,6 +129,11 @@ public:
     /* 0x70 */ u8 _70;
     /* 0x71 */ u8 _71;
     /* 0x72 */ u8 _72;
+#ifdef __OLD3DS__
+    bool projectOnLastPlane(const TVec3f& rStart, const TVec3f& rDirection);
+
+    bool mIsRealProjection;  // the last one looked for the ground
+#endif
 };
 
 namespace MR {

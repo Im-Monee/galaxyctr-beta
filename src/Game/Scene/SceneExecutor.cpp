@@ -13,6 +13,7 @@
 #include <JSystem/J3DGraphBase/J3DSys.hpp>
 
 #ifdef __3DS__
+#include <host.h>
 // Parts of the update outside the scene categories, timed for the 3DS profile log as kind "sys"
 // (platform/3ds/gx/native_submit.cpp).
 extern "C" void rvlGXCategoryMark(int kind, int type, unsigned long long* pMark);
@@ -340,7 +341,13 @@ void SceneFunction::executeDrawAfterIndirect() {
 }
 
 void SceneFunction::executeDrawImageEffect() {
+#ifdef __OLD3DS__
+    // Old 3DS light mode (96 MB): no bloom, nor the models drawn only for it. Its captures and
+    // blurs cost about 10 ms a frame in the Peach's Castle festival, at 9% speed (CIA 0.25.26).
+    if (MR::isNormalBloomOn() && !hostLowMemory()) {
+#else
     if (MR::isNormalBloomOn()) {
+#endif
         MR::reinitGX();
         CategoryList::execute(MR::DrawType_BloomEffectPreDraw);
 

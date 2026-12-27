@@ -44,8 +44,9 @@ static const u32 kMem2ArenaMaxSize = kMem2ArenaWiiSize + 5 * 1024 * 1024;
 // use with the title scene loaded). With 4 MB, MEM2 ended up 320 KB smaller than the Wii's,
 // and stages ran out of scene heap.
 static const u32 kHostReserve = 3 * 1024 * 1024;
-// About 1.5 MB stayed in use through the stages of the console logs.
-static const u32 kHostLowReserve = 2560 * 1024;
+// About 1.5 MB stayed in use through the stages of the console logs. With 2.5 MB the NW4C sound
+// index (about 1.2 MB while it is built, 167 KB kept) found 133 KB free (CIA 0.25.2).
+static const u32 kHostLowReserve = 3 * 1024 * 1024;
 
 // Emulated Wii low memory (0x80000000-0x80003FFF). Only the boot info is filled in.
 u8 rvlLowMemory[0x4000] ATTRIBUTE_ALIGN(32);

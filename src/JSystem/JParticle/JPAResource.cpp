@@ -16,6 +16,12 @@
 #include "JPADraw3DS.hpp"
 #endif
 
+#ifdef __3DS__
+// Bit n set: emitter group n is never drawn in this scene (set by ParticleCalcExecutor). Its
+// emitters do not come to JPAResource::calc below, but to platform/3ds/rvl/effects.cpp.
+u32 gJPAUndrawnGroups;
+#endif
+
 JPAResource::JPAResource() {
     mpDrawEmitterChildFuncList = NULL;
     mpDrawEmitterFuncList = NULL;

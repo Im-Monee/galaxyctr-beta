@@ -113,6 +113,7 @@ AccessControlInfo:
     Break: 60
     OutputDebugString: 61
     InvalidateProcessDataCache: 82
+    FlushProcessDataCache: 84
   ServiceAccessControl:
     - APT:U
     - cfg:u
@@ -129,7 +130,9 @@ AccessControlInfo:
 SystemControlInfo:
   SaveDataSize            : 0KB
   RemasterVersion         : 2
-  StackSize               : 0x40000
+  # Only the first instructions run on it: libctru moves the main thread to a stack of its own
+  # in the heap (main.c, __stacksize__). 256 KB here were taken from the game's memory for nothing.
+  StackSize               : 0x4000
   Dependency:
     # mvd (New 3DS only) is not last: pm (Luma3DS loadWithDependencies) ignores a missing title
     # unless it is the last dependency, so an Old 3DS still launches the game without it.
@@ -139,6 +142,9 @@ SystemControlInfo:
     cfg: 0x0004013000001702
     dsp: 0x0004013000001a02
     gsp: 0x0004013000001c02
+    # codec before hid: hid waits for it without listing it (Luma3DS hbldr.c), and with no
+    # HOME Menu to start it (the Old 3DS restart into 96 MB) hidInit never returned.
+    codec: 0x0004013000001802
     hid: 0x0004013000001d02
     ir: 0x0004013000003302
     socket: 0x0004013000002e02

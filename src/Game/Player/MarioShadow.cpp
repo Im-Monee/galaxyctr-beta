@@ -237,6 +237,13 @@ CollisionShadow::CollisionShadow(f32 radius, f32 length) : NameObj("投影シャ
     createDL();
 }
 
+// Old 3DS: the floor under the shadow is only searched in the loops that are drawn (create). A
+// picture without its own create, as when the game pauses, searches it in calcView.
+#ifdef __OLD3DS__
+extern bool gRvl3DSSkipJointCalc;  // LiveActor.cpp
+static bool sFloorPending3DS;
+#endif
+
 void CollisionShadow::create(const TVec3f& rPosition, const TVec3f& rDirection, const TVec3f& rUp) {
     TVec3f corners[8];
     TVec3f blended;
@@ -260,6 +267,13 @@ void CollisionShadow::create(const TVec3f& rPosition, const TVec3f& rDirection, 
     if (_C == 3) {
         return;
     }
+
+#ifdef __OLD3DS__
+    sFloorPending3DS = gRvl3DSSkipJointCalc && hostLowMemory();
+    if (sFloorPending3DS) {
+        return;
+    }
+#endif
 
     _E++;
     TVec3f side;
@@ -517,6 +531,12 @@ void CollisionShadow::calcView(J3DModelX* pModel, u32 view, J3DModelX* pReferenc
     if (!_304) {
         return;
     }
+
+#ifdef __OLD3DS__
+    if (sFloorPending3DS) {
+        create(TVec3f(_2F0), TVec3f(_24), TVec3f(_30));
+    }
+#endif
 
     const TVec3f& rDirection = _24;
     _304 = 0;

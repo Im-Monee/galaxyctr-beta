@@ -11,6 +11,17 @@
 | [FFmpeg](https://ffmpeg.org/) | encoding the movies |
 | [pysar-core](https://github.com/Ogu-99/pysar_backend) by Ogu99, the library behind [Pysar 2](https://github.com/Developers-Collective/Pysar) | converting the game's audio to the 3DS sound formats |
 
+## Contributors
+
+| Contributor | Work |
+|---|---|
+| [@stev-minecraf](https://github.com/stev-minecraf) | the 5:3 top screen ([#3](https://github.com/Im-Monee/galaxyctr-beta/pull/3)), the Mii fixes ([#4](https://github.com/Im-Monee/galaxyctr-beta/pull/4)), the sound mixing on core 2 ([#8](https://github.com/Im-Monee/galaxyctr-beta/pull/8)) |
+| [@frilxy](https://github.com/frilxy) | the Linux build fixes ([#5](https://github.com/Im-Monee/galaxyctr-beta/pull/5)) |
+
+Everyone who reported bugs is thanked in the [release notes](https://github.com/Im-Monee/galaxyctr-beta/releases).
+
+## Licenses
+
 The builder carries nodtool, makerom, bannertool, Python, certifi, Qt for Python (with FFmpeg
 and, on Windows, Mesa) and pysar-core. Their licenses are in [licenses/](../licenses/README.md).
 Because of pysar-core, the builder executables are distributed under the GPL-3.0.

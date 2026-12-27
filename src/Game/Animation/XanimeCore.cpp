@@ -6,6 +6,11 @@
 #include <JSystem/J3DGraphAnimator/J3DMtxBuffer.hpp>
 #include <JSystem/JMath/JMath.hpp>
 
+#ifdef __3DS__
+void rvlCalcSingle(const J3DAnmTransformKey*, u16, XjointInfo*, bool, f32, TVec3f*, TVec3f*,
+                   f32 (*)[4]);  // platform/3ds/rvl/anim_math.cpp
+#endif
+
 TVec3f (TVec3f::* XanimeCore_FORCE_EMIT())(const TVec3f&) const {
     (void)1.0f;
     (void)0.0f;
@@ -252,6 +257,13 @@ void XanimeCore::calcSingle(TVec3f* pScale, TVec3f* pTranslate) {
         return;
     }
 
+#ifdef __3DS__
+    if (mTrackList[0]._0->getKind() == 8) {
+        rvlCalcSingle(static_cast< const J3DAnmTransformKey* >(mTrackList[0]._0), joint, &mJointList[joint], _29 != 0, _1C, pScale, pTranslate,
+                      pMtx);
+        return;
+    }
+#endif
     mTrackList[0]._0->getTransform(joint, &transform);
     JMAEulerToQuat(transform.mRotation.x, transform.mRotation.y, transform.mRotation.z, &rotation);
     *pScale = reinterpret_cast< const TVec3f& >(transform.mScale);

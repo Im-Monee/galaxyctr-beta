@@ -27,40 +27,73 @@ void PSMTXIdentity(Mtx m) {
     m[2][3] = 0.0f;
 }
 
+// Copied as one block: the compiler then moves 4 words per instruction (ldm/stm), not 1.
 void PSMTXCopy(const Mtx src, Mtx dst) {
-    if (src == dst) {
-        return;
-    }
-
-    for (int i = 0; i < 3; i++) {
-        for (int j = 0; j < 4; j++) {
-            dst[i][j] = src[i][j];
-        }
+    struct Block {
+        f32 v[12];
+    };
+    if (src != dst) {
+        *reinterpret_cast< Block* >(dst) = *reinterpret_cast< const Block* >(src);
     }
 }
 
 // ##############################################################################################
-// # PSMTXConcat without a temporary matrix                                                     #
+// # PSMTXConcat in ARM assembly                                                                #
 // #                                                                                            #
 // # ab = a * b, treating both as 4x4 matrices with an implicit last row of (0, 0, 0, 1). The   #
-// # animations and the draw call it thousands of times a frame (J3DPSMtxArrayConcat, the       #
-// # native.cpp packet matrices). Until CIA 0.24.14 it wrote a temporary matrix and copied it   #
-// # to ab; now all of b sits in registers and each row of a is read before the same row of ab  #
-// # is written, so ab may still be a or b. The sums are the same, in the same order: identical #
-// # results.                                                                                   #
+// # animations and the draw call it for every joint (J3DPSMtxArrayConcat, native.cpp). On the  #
+// # ARM11 a sum waits about 8 cycles for the result it adds to. The compiler often waited,     #
+// # here the three rows advance together, one row of b and one column of a per step, so each   #
+// # result is ready when needed: about 78 cycles for 129, by a count on paper.                 #
+// # The sums are the same, in the same order: identical results (tools/3ds/tests/mtx).         #
+// # ab is written after a and b are read whole, so ab may be a or b.                           #
+// #                                                                                            #
+// # Registers: s0-s11 ab, s12-s15 the row of b, s16-s18 the column of a.                       #
 // ##############################################################################################
 void PSMTXConcat(const Mtx a, const Mtx b, Mtx ab) {
-    const f32 b00 = b[0][0], b01 = b[0][1], b02 = b[0][2], b03 = b[0][3];
-    const f32 b10 = b[1][0], b11 = b[1][1], b12 = b[1][2], b13 = b[1][3];
-    const f32 b20 = b[2][0], b21 = b[2][1], b22 = b[2][2], b23 = b[2][3];
-
-    for (int i = 0; i < 3; i++) {
-        const f32 a0 = a[i][0], a1 = a[i][1], a2 = a[i][2], a3 = a[i][3];
-        ab[i][0] = a0 * b00 + a1 * b10 + a2 * b20;
-        ab[i][1] = a0 * b01 + a1 * b11 + a2 * b21;
-        ab[i][2] = a0 * b02 + a1 * b12 + a2 * b22;
-        ab[i][3] = a0 * b03 + a1 * b13 + a2 * b23 + a3;
-    }
+    const f32* row = b[0];
+    __asm__ volatile(
+        "vldmia %[b]!, {s12-s15}\n"
+        "vldr s16, [%[a], #0]\n"
+        "vldr s17, [%[a], #16]\n"
+        "vldr s18, [%[a], #32]\n"
+        "vmul.f32 s0, s16, s12\n vmul.f32 s1, s16, s13\n"
+        "vmul.f32 s2, s16, s14\n vmul.f32 s3, s16, s15\n"
+        "vmul.f32 s4, s17, s12\n vmul.f32 s5, s17, s13\n"
+        "vmul.f32 s6, s17, s14\n vmul.f32 s7, s17, s15\n"
+        "vmul.f32 s8, s18, s12\n vmul.f32 s9, s18, s13\n"
+        "vmul.f32 s10, s18, s14\n vmul.f32 s11, s18, s15\n"
+        "vldmia %[b]!, {s12-s15}\n"
+        "vldr s16, [%[a], #4]\n"
+        "vldr s17, [%[a], #20]\n"
+        "vldr s18, [%[a], #36]\n"
+        "vmla.f32 s0, s16, s12\n vmla.f32 s1, s16, s13\n"
+        "vmla.f32 s2, s16, s14\n vmla.f32 s3, s16, s15\n"
+        "vmla.f32 s4, s17, s12\n vmla.f32 s5, s17, s13\n"
+        "vmla.f32 s6, s17, s14\n vmla.f32 s7, s17, s15\n"
+        "vmla.f32 s8, s18, s12\n vmla.f32 s9, s18, s13\n"
+        "vmla.f32 s10, s18, s14\n vmla.f32 s11, s18, s15\n"
+        "vldmia %[b]!, {s12-s15}\n"
+        "vldr s16, [%[a], #8]\n"
+        "vldr s17, [%[a], #24]\n"
+        "vldr s18, [%[a], #40]\n"
+        "vmla.f32 s0, s16, s12\n vmla.f32 s1, s16, s13\n"
+        "vmla.f32 s2, s16, s14\n vmla.f32 s3, s16, s15\n"
+        "vmla.f32 s4, s17, s12\n vmla.f32 s5, s17, s13\n"
+        "vmla.f32 s6, s17, s14\n vmla.f32 s7, s17, s15\n"
+        "vmla.f32 s8, s18, s12\n vmla.f32 s9, s18, s13\n"
+        "vmla.f32 s10, s18, s14\n vmla.f32 s11, s18, s15\n"
+        "vldr s16, [%[a], #12]\n"
+        "vldr s17, [%[a], #28]\n"
+        "vldr s18, [%[a], #44]\n"
+        "vadd.f32 s3, s3, s16\n"
+        "vadd.f32 s7, s7, s17\n"
+        "vadd.f32 s11, s11, s18\n"
+        "vstmia %[ab], {s0-s11}\n"
+        : [b] "+&r"(row)
+        : [a] "r"(a), [ab] "r"(ab)
+        : "s0", "s1", "s2", "s3", "s4", "s5", "s6", "s7", "s8", "s9", "s10", "s11", "s12", "s13",
+          "s14", "s15", "s16", "s17", "s18", "memory");
 }
 
 u32 PSMTXInverse(const Mtx src, Mtx inv) {

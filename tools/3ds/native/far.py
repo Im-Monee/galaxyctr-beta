@@ -16,7 +16,8 @@ Format (little-endian):
   header   "N3DF", u32 version, u16 draw matrix (DRW1 index whose joint space the vertices are
            in), u16 main material (J3D index: its lighting, fog, depth mode), u32 vertex count,
            u32 index count, f32 position scale, f32 sphere[4] (centre, radius), u8 cull none,
-           u8 pad[3], u32 source triangles                                       (0x30 bytes)
+           u8 scenery (1, 2: scenery.py's, with a block of its own after the header), u8 pad[2],
+           u32 source triangles                                                  (0x30 bytes)
            A header with no vertices: the model gets no far model (the converter does not
            look at it again).
   vertex   s16 position[3] (times the position scale), s8 normal[3] (/ 127), u8 pad,
@@ -40,7 +41,7 @@ from tevcheck import gx_eval
 # ##############################################################################################
 MAGIC = b"N3DF"
 VERSION = 3  # 2: none over a texture pattern (_hides_detail). 3: none for _CODE_MOVED
-HEADER = struct.Struct("<4sIHHIIf4fB3xI")
+HEADER = struct.Struct("<4sIHHIIf4fBB2xI")
 VERTEX = struct.Struct("<3h3bx4B2x")
 
 # Animation files that change a model's shape or colours from frame to frame.
@@ -165,8 +166,8 @@ def _draw_matrices(data, found):
 class _Textures:
     """Each TEX1 texture as a grid of average colours, decoded on first use."""
 
-    def __init__(self, data, found):
-        self.data, self.cache, self.colours = data, {}, {}
+    def __init__(self, data, found, cells=_TEXTURE_CELLS):
+        self.data, self.cache, self.colours, self.cells = data, {}, {}, cells
         self.block = found["TEX1"][0] if "TEX1" in found else None
 
     def grid(self, index):
@@ -184,8 +185,7 @@ class _Textures:
             if texreduce is not None and fmt in texreduce.BLOCKS and fmt not in (texreduce.C4, texreduce.C8, texreduce.C14X2):
                 image = h + _be32(self.data, h + 0x1C)
                 channels = texreduce.decode(fmt, self.data[image:image + texreduce.image_size(fmt, width, height)], width, height)
-                cells = _TEXTURE_CELLS
-                cw, ch = max(1, width // cells), max(1, height // cells)
+                cw, ch = max(1, width // self.cells), max(1, height // self.cells)
                 gw, gh = max(1, width // cw), max(1, height // ch)
                 cells_rgba = []
                 for gy in range(gh):
@@ -337,7 +337,7 @@ def _vertex_colour(m, v, textures):
 
 def none():
     """The .far of a model that gets no far model."""
-    return HEADER.pack(MAGIC, VERSION, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0)
+    return HEADER.pack(MAGIC, VERSION, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0.0, 0, 0, 0)
 
 
 def is_current(header):
@@ -366,70 +366,30 @@ def build(data, animations):
         return None
     draws = _draw_matrices(data, found)
 
-    # The shapes, as n3d decodes them, with their material.
-    stats = n3d.Stats()
-    vtx = n3d.VertexArrays(data, *found["VTX1"])
-    sb, _ = found["SHP1"]
-    shape_count = _be16(data, sb + 0x08)
-    shape_material = _shape_materials(data, found, shape_count)
-    init, index, _, vtx_desc, mtx_table, dl_data, mtx_init, draw_init = [_be32(data, sb + 0x0C + 4 * i) for i in range(8)]
+    walk = shape_triangles(data, found, joints, draws, range(len(materials)))
+    if walk is None:
+        return None
+    triangles, used_draws = walk
     corners = []  # (position in model space, normal, colour) per triangle corner
-    used_draws = set()
     material_triangles = [0] * len(materials)
     textures = _Textures(data, found)
-    source_triangles = 0
+    source_triangles = len(triangles)
     total_area = detail_area = 0.0  # model-space triangle areas, all and patterned (_hides_detail)
-    for s in range(shape_count):
-        si = sb + init + _be16(data, sb + index + s * 2) * 0x28
-        if data[si] not in (0, 3):
-            return None  # billboard shape
-        mi = shape_material.get(s)
-        if mi is None or mi >= len(materials):
-            return None
-        m = materials[mi]
-        desc = []
-        p = sb + vtx_desc + _be16(data, si + 0x04)
-        while True:
-            attr, kind = struct.unpack_from(">II", data, p)
-            p += 8
-            if attr == n3d.GX_END:
-                break
-            if kind != n3d.GX_NONE:
-                desc.append((attr, kind))
-        previous = [0xFFFF] * 10
-        for g in range(_be16(data, si + 0x02)):
-            gi = sb + mtx_init + (_be16(data, si + 0x06) + g) * 8
-            use_mtx, mcount, mstart = struct.unpack_from(">HHI", data, gi)
-            matrices = [_be16(data, sb + mtx_table + (mstart + k) * 2) for k in range(mcount)]
-            if mcount == 0 or data[si] != 3:
-                matrices = [use_mtx]
-            matrices = [previous[k] if mm == 0xFFFF and k < len(previous) else mm for k, mm in enumerate(matrices)]
-            previous = matrices + previous[len(matrices):]
-            di = sb + draw_init + (_be16(data, si + 0x08) + g) * 8
-            dl_size, dl_offset = struct.unpack_from(">II", data, di)
-            verts, tris = n3d.decode_list(data, sb + dl_data + dl_offset, dl_size, desc, vtx, stats)
-            placed = []
-            for v in verts:
-                slot = v["slot"] if v["slot"] < len(matrices) else 0
-                drw = matrices[slot]
-                if drw >= len(draws) or draws[drw][0] or draws[drw][1] >= len(joints):
-                    return None  # weighted (skinned) or unknown matrix
-                used_draws.add(drw)
-                w = joints[draws[drw][1]]
-                normal = _rotate(w, v.get(n3d.GX_NRM, [0.0, 0.0, 0.0]))
-                colour = _vertex_colour(m, v, textures)
-                if colour is None:
-                    return None
-                placed.append((_apply(w, v[n3d.GX_POS]), normal, colour))
-            for k in range(0, len(tris) - 2, 3):
-                triangle = (placed[tris[k]], placed[tris[k + 1]], placed[tris[k + 2]])
-                area = _area(*(corner[0] for corner in triangle))
-                total_area += area
-                if _hides_detail(m, [verts[tris[k + c]] for c in range(3)], textures):
-                    detail_area += area
-                corners.append(triangle)
-            material_triangles[mi] += len(tris) // 3
-            source_triangles += len(tris) // 3
+    colours = {}  # by vertex: a vertex is in several triangles
+    for mi, triangle in triangles:
+        placed = []
+        for position, normal, v in triangle:
+            if id(v) not in colours:
+                colours[id(v)] = _vertex_colour(materials[mi], v, textures)
+            if colours[id(v)] is None:
+                return None
+            placed.append((position, normal, colours[id(v)]))
+        area = _area(*(corner[0] for corner in placed))
+        total_area += area
+        if _hides_detail(materials[mi], [v for _, _, v in triangle], textures):
+            detail_area += area
+        corners.append(tuple(placed))
+        material_triangles[mi] += 1
     if not corners or not used_draws:
         return None
     if total_area > 0.0 and detail_area > _DETAIL_SHARE * total_area:
@@ -446,6 +406,63 @@ def build(data, animations):
     main = max(range(len(materials)), key=lambda i: material_triangles[i])
     cull_none = any(m["cull"] == 0 for m in materials)
     return _write(base, main, positions, indices, cull_none, source_triangles)
+
+
+def shape_triangles(data, found, joints, draws, wanted):
+    """The triangles of the shapes whose material is in wanted, as n3d decodes them: a list of
+    (material, 3 corners), a corner being (position and normal in model space, the vertex), and
+    the set of draw matrices they use. None for a billboard, a shape without a material or a
+    weighted (skinned) vertex."""
+    stats = n3d.Stats()
+    vtx = n3d.VertexArrays(data, *found["VTX1"])
+    sb, _ = found["SHP1"]
+    shape_count = _be16(data, sb + 0x08)
+    shape_material = _shape_materials(data, found, shape_count)
+    init, index, _, vtx_desc, mtx_table, dl_data, mtx_init, draw_init = [
+        _be32(data, sb + 0x0C + 4 * i) for i in range(8)]
+    triangles, used_draws = [], set()
+    for s in range(shape_count):
+        si = sb + init + _be16(data, sb + index + s * 2) * 0x28
+        mi = shape_material.get(s)
+        if mi is not None and mi not in wanted and mi < _be16(data, found["MAT3"][0] + 0x08):
+            continue
+        if data[si] not in (0, 3) or mi not in wanted:
+            return None
+        desc = []
+        p = sb + vtx_desc + _be16(data, si + 0x04)
+        while True:
+            attr, kind = struct.unpack_from(">II", data, p)
+            p += 8
+            if attr == n3d.GX_END:
+                break
+            if kind != n3d.GX_NONE:
+                desc.append((attr, kind))
+        previous = [0xFFFF] * 10
+        for g in range(_be16(data, si + 0x02)):
+            gi = sb + mtx_init + (_be16(data, si + 0x06) + g) * 8
+            use_mtx, mcount, mstart = struct.unpack_from(">HHI", data, gi)
+            matrices = [_be16(data, sb + mtx_table + (mstart + k) * 2) for k in range(mcount)]
+            if mcount == 0 or data[si] != 3:
+                matrices = [use_mtx]
+            matrices = [previous[k] if mm == 0xFFFF and k < len(previous) else mm
+                        for k, mm in enumerate(matrices)]
+            previous = matrices + previous[len(matrices):]
+            di = sb + draw_init + (_be16(data, si + 0x08) + g) * 8
+            dl_size, dl_offset = struct.unpack_from(">II", data, di)
+            verts, tris = n3d.decode_list(data, sb + dl_data + dl_offset, dl_size, desc, vtx, stats)
+            placed = []
+            for v in verts:
+                slot = v["slot"] if v["slot"] < len(matrices) else 0
+                drw = matrices[slot]
+                if drw >= len(draws) or draws[drw][0] or draws[drw][1] >= len(joints):
+                    return None  # weighted (skinned) or unknown matrix
+                used_draws.add(drw)
+                w = joints[draws[drw][1]]
+                normal = _rotate(w, v.get(n3d.GX_NRM, [0.0, 0.0, 0.0]))
+                placed.append((_apply(w, v[n3d.GX_POS]), normal, v))
+            for k in range(0, len(tris) - 2, 3):
+                triangles.append((mi, [placed[tris[k + c]] for c in range(3)]))
+    return triangles, used_draws
 
 
 def _shape_materials(data, found, shape_count):
@@ -534,7 +551,7 @@ def _write(base, main, vertices, indices, cull_none, source_triangles):
     radius = math.sqrt(sum(((high[i] - low[i]) * 0.5) ** 2 for i in range(3)))
     scale = (max(abs(c) for v in vertices for c in v[0]) or 1.0) / 32767
     out = bytearray(HEADER.pack(MAGIC, VERSION, base, main, len(vertices), len(indices), scale, *centre, radius,
-                                1 if cull_none else 0, source_triangles))
+                                1 if cull_none else 0, 0, source_triangles))
     for p, n, c in vertices:
         out += VERTEX.pack(*[n3d.quantize(x, scale, 32767) for x in p], *[n3d.quantize(x, 1.0 / 127, 127) for x in n], *c)
     out += struct.pack("<%dH" % len(indices), *indices)

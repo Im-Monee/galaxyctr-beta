@@ -8,9 +8,11 @@
 // # that the game relies on: a null %s or %ls argument prints nothing (newlib prints           #
 // # "(null)"); wide strings use the game's 16-bit wchar_t.                                     #
 // #                                                                                            #
-// # Each conversion is formatted with the C library's snprintf, so field widths, precision and #
-// # flags behave as usual. The game's calls to sprintf and friends are redirected here with    #
-// # the linker's --wrap option (see printf.cpp); __real_snprintf is the library's own.         #
+// # Plain numbers and strings (%d, %u, %04x, %s) are written here, since the game makes such   #
+// # texts at every step: the camera's area, a counter. Any other conversion goes through the   #
+// # C library's snprintf, so precision and flags behave as usual. The game's calls to sprintf  #
+// # and friends are redirected here with the linker's --wrap option (see printf.cpp).          #
+// # __real_snprintf is the library's own. Test: tools/3ds/tests/game.                          #
 // ##############################################################################################
 
 #include <stdarg.h>
@@ -48,6 +50,30 @@ namespace rvl {
         size_t mLength;
     };
 
+    // A number with nothing but a width, with zeros or spaces before it.
+    template < typename CharT >
+    void putNumber(FormatSink< CharT >& sink, unsigned long left, bool isHex, bool isNegative,
+                   size_t width, bool hasZeros) {
+        char digits[12];
+        size_t count = 0;
+        do {
+            digits[count++] = "0123456789abcdef"[isHex ? left % 16 : left % 10];
+            left = isHex ? left / 16 : left / 10;
+        } while (left != 0);
+        if (isNegative && hasZeros) {
+            sink.put('-');
+        }
+        for (size_t length = count + isNegative; length < width; length++) {
+            sink.put(hasZeros ? '0' : ' ');
+        }
+        if (isNegative && !hasZeros) {
+            sink.put('-');
+        }
+        while (count != 0) {
+            sink.put(digits[--count]);
+        }
+    }
+
     template < typename CharT >
     size_t formatString(CharT* pDst, size_t size, const CharT* pFormat, va_list args) {
         FormatSink< CharT > sink(pDst, size);
@@ -55,6 +81,32 @@ namespace rvl {
         while (*pFormat != 0) {
             if (*pFormat != '%') {
                 sink.put(*pFormat++);
+                continue;
+            }
+
+            const CharT* plain = pFormat + 1;
+            const bool hasZeros = *plain == '0';
+            size_t width = 0;
+            for (; *plain >= '0' && *plain <= '9'; plain++) {
+                width = width * 10 + (*plain - '0');
+            }
+            if (*plain == 's' && width == 0) {
+                const char* str = va_arg(args, const char*);
+                for (; str != nullptr && *str != 0; str++) {
+                    sink.put(static_cast< CharT >(static_cast< unsigned char >(*str)));
+                }
+                pFormat = plain + 1;
+                continue;
+            }
+            plain += *plain == 'l' && plain[1] != 'l' && plain[1] != 's' && plain[1] != 'c';
+            if (*plain == 'd' || *plain == 'u' || *plain == 'x') {
+                static_assert(sizeof(int) == sizeof(long), "%ld and %d take the same argument");
+                const long value = va_arg(args, long);
+                const bool isNegative = *plain == 'd' && value < 0;
+                const unsigned long left = value;
+                putNumber(sink, isNegative ? 0 - left : left, *plain == 'x', isNegative, width,
+                          hasZeros);
+                pFormat = plain + 1;
                 continue;
             }
 

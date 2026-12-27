@@ -7,6 +7,12 @@
 #include "Game/Util/SoundUtil.hpp"
 #include <JSystem/J3DGraphAnimator/J3DAnimation.hpp>
 
+// Old 3DS: the prologue's pages are open. Their opaque background covers the whole screen, so
+// GameScene.cpp leaves out the 3D scene behind them.
+#ifdef __OLD3DS__
+bool gRvl3DSPictureBookOpen;
+#endif
+
 namespace {
     static const s32 sBookPageInfo[] = {0, 350, 700, 1050, 1400, 1748, -1};
 };  // namespace
@@ -35,12 +41,18 @@ void ProloguePictureBook::appear() {
     LayoutActor::appear();
     MR::requestMovementOn(mIconAButton);
     MR::startAnim(this, "Prologue", 0);
+#ifdef __OLD3DS__
+    gRvl3DSPictureBookOpen = true;
+#endif
     setNerve(GET_NERVE(ProloguePictureBook, ProloguePictureBookPlaying));
 }
 
 void ProloguePictureBook::kill() {
     LayoutActor::kill();
     mIconAButton->kill();
+#ifdef __OLD3DS__
+    gRvl3DSPictureBookOpen = false;
+#endif
 }
 
 void ProloguePictureBook::exeActive() {

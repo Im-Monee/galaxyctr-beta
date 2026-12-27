@@ -20,6 +20,10 @@
 // A shake is a few samples of large alternating acceleration, which the game's swing
 // detection (WPadHVSwing) sees as a flick of the remote.
 
+#include "Game/System/WPad.hpp"
+#include "Game/System/WPadAcceleration.hpp"
+#include "Game/System/WPadLeaveWatcher.hpp"
+#include "Game/System/WPadRumble.hpp"
 #include "Pad3DS.hpp"
 #include "host.h"
 #include "rvl_internal.h"
@@ -426,6 +430,45 @@ s32 KPADRead(s32 chan, KPADStatus* samples, u32 length) {
     s->ex_status.fs.acc = kRestAcceleration;
     s->ex_status.fs.acc_value = 1.0f;
     return 1;
+}
+
+// ##############################################################################################
+// # The remotes' motion without the work nobody reads                                          #
+// #                                                                                            #
+// # At every update the game takes the mean and the turning of the last 128 samples of 4       #
+// # motion sensors. Nothing reads them, and they are 5/6 of what the remotes cost. The second  #
+// # remote never has a sample. The linker puts these 2 functions in the place of the game's    #
+// # (tools/3ds/configure.py, "rule link"). Test: tools/3ds/tests/pads.                         #
+// ##############################################################################################
+void __wrap__ZN16WPadAcceleration6updateEv(WPadAcceleration* self) {
+    // KPADRead gives 1 sample at most. Without one the game repeats the last.
+    const KPADStatus* status = self->mPad->getKPadStatus(0);
+    TVec3f sample(0.0f, 0.0f, 0.0f);
+    if (status == nullptr) {
+        self->getAcceleration(&sample);
+    } else {
+        const Vec& acc = self->_4 == WPAD_DEV_CORE ? status->acc : status->ex_status.fs.acc;
+        sample.set(-acc.x, acc.z, -acc.y);
+    }
+    self->_624 = (self->_624 + 1) % 128;
+    self->mHistory[self->_624] = sample;
+    if (self->_628 < 128) {
+        self->_628++;
+    }
+    self->updateAccAverage();
+    self->updateIsStable();
+}
+
+void __real__ZN4WPad6updateEv(WPad* self);
+void __wrap__ZN4WPad6updateEv(WPad* self) {
+    // 128 updates fill the second remote's empty history. After them only these change.
+    if (self->mChannel > 0 && self->getEnableAccelPastCount(WPAD_DEV_CORE) == 128) {
+        self->_18->update();
+        self->_1C->update();
+        self->mLeaveWatcher->update();
+        return;
+    }
+    __real__ZN4WPad6updateEv(self);
 }
 
 }  // extern "C"

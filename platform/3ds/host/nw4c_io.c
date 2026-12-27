@@ -32,6 +32,7 @@
 #define FILE_CACHE_BYTES (384 * 1024)
 #define WAVE_CACHE_MIN (1024 * 1024)
 #define WAVE_CACHE_MAX (3 * 1024 * 1024)
+#define WAVE_CACHE_LOW_MAX (2560 * 1024)  // with 96 MB: the pictures' textures need the rest more
 #define KEEP_MS 2000
 #define RETRY_MS 5000
 #define QUEUE_SIZE 64
@@ -110,10 +111,9 @@ static void touch(Entry* e, void* arg) {
     e->used = *(u32*)arg;
 }
 
+// Counted also for a file not in memory yet: it may arrive before the sound lets go of it, and
+// a release without its hold would take another sound's.
 static void hold(Entry* e, void* arg) {
-    if (e->data == NULL) {
-        return;
-    }
     if (*(int*)arg) {
         e->holds++;
     } else if (e->holds > 0) {
@@ -330,7 +330,7 @@ int hostNw4cInit(void) {
     }
     char path[160];
     hostBcsarPath(path, sizeof(path));
-    sFile = fopen(path, "rb");
+    sFile = hostFileOpenUnbuffered(path);
     sFiles = calloc((size_t)sArchive->fileCount + 1, sizeof(Entry));
     sWaves = calloc((size_t)sArchive->waveCount + 1, sizeof(Entry));
     sState = calloc((size_t)sArchive->soundCount + 1, 1);
@@ -345,8 +345,9 @@ int hostNw4cInit(void) {
     LightLock_Init(&sLock);
     LightEvent_Init(&sWake, RESET_ONESHOT);
     u32 linearBytes = (u32)linearSpaceFree();
+    const u32 most = hostLowMemory() ? WAVE_CACHE_LOW_MAX : WAVE_CACHE_MAX;
     sWaveBudget = linearBytes / 2;
-    sWaveBudget = sWaveBudget < WAVE_CACHE_MIN ? WAVE_CACHE_MIN : sWaveBudget > WAVE_CACHE_MAX ? WAVE_CACHE_MAX : sWaveBudget;
+    sWaveBudget = sWaveBudget < WAVE_CACHE_MIN ? WAVE_CACHE_MIN : sWaveBudget > most ? most : sWaveBudget;
     sThread = threadCreate(loaderThread, NULL, 0x4000, 0x2E, 0, false);
     if (sThread == NULL) {
         hostLog("nw4c: the loader thread did not start, no NW4C sound effects\n");

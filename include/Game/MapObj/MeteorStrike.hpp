@@ -43,4 +43,10 @@ public:
     /* 0xA4 */ s32 mStepsLeft;
     /* 0xA8 */ s32 mTotalSteps;
     /* 0xAC */ TMtx34f mLavaColumnPos;
+#ifdef __OLD3DS__
+    void updateFreeFlight3DS();
+
+    s32 mContactStep3DS;    // First step of the path that touched the map, 0 until known.
+    bool mIsFreeFlight3DS;  // The collision and the gravity are off, far from that step.
+#endif
 };

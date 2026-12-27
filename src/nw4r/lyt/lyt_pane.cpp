@@ -239,6 +239,13 @@ namespace nw4r {
             if (!IsVisible()) {
                 return;
             }
+#ifdef __3DS__
+            // A pane that passes a global alpha of 0 to its children draws nothing visible.
+            // It is skipped with them, for speed (the HP meter faded out while Mario runs).
+            if (IsInfluencedAlpha() && mGlbAlpha == 0) {
+                return;
+            }
+#endif
 
             DrawSelf(rInfo);
             for (PaneList::Iterator it = mChildList.GetBeginIter(); it != mChildList.GetEndIter(); ++it) {

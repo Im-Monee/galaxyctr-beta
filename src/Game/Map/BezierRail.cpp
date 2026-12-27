@@ -140,7 +140,30 @@ void BezierRailPart::calcVelocity(TVec3f* pOut, f32 t) const {
     pOut->scale(3.0f);
 }
 
+#ifdef __3DS__
+// getVelocityLength, with the numbers of the curve read once for a whole length. The same steps
+// in the same order, so the same bits: a Luma on a rail asks for it 126 times a loop.
+namespace {
+    struct Speed {
+        TVec3f _0, _1, _2;
+
+        f32 at(f32 t) const {
+            const f32 square = t * t;
+            const f32 twice = 2.0f * t;
+            const f32 x = (_0.x + _1.x * twice + _2.x * square) * 3.0f;
+            const f32 y = (_0.y + _1.y * twice + _2.y * square) * 3.0f;
+            const f32 z = (_0.z + _1.z * twice + _2.z * square) * 3.0f;
+            return __builtin_sqrtf(x * x + y * y + z * z);
+        }
+    };
+};  // namespace
+#endif
+
 f32 BezierRailPart::getLength(f32 t1, f32 t2, int k) const {
+#ifdef __3DS__
+    const Speed speed = {mCtrlDegree1, mCtrlDegree2, mCtrlDegree3};
+#define getVelocityLength speed.at
+#endif
     f32 len1, len2;
 
     f32 m3 = (1.0f / 2.0f) * (getVelocityLength(t1) + getVelocityLength(t2));
@@ -170,6 +193,9 @@ f32 BezierRailPart::getLength(f32 t1, f32 t2, int k) const {
     f32 rescale = 1.0f / 1024.0f;
     len *= rescale;
     return len;
+#ifdef __3DS__
+#undef getVelocityLength
+#endif
 }
 
 f32 BezierRailPart::getParam(f32 t) const {

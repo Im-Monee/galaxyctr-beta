@@ -33,4 +33,9 @@ public:
     /* 0x20 */ ActorLightInfo mLightInfo;
     /* 0x50 */ s32 mInterpolate;
     /* 0x54 */ s32 _54;
+#ifdef __3DS__
+    // Where and when the light was last looked for (tryFindNewAreaLight), 0 for never.
+    TVec3f mFoundAt;
+    u32 mFoundWhen;
+#endif
 };

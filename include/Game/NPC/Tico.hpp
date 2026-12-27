@@ -58,5 +58,8 @@ public:
     /* 0x178 */ MtxPtr _178;
     /* 0x17C */ Color8 _17C;
     /* 0x180 */ const Nerve* _180;
+#ifdef __OLD3DS__
+    bool mIsFloatSoundTurn;  // control: which of its 2 sounds is asked for in this loop
+#endif
     /* 0x184 */ DemoStarter mDemoStarter;
 };

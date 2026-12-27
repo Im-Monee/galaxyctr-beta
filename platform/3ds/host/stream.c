@@ -3,8 +3,9 @@
 // The game's stream code (platform/3ds/snd/JASAramStream.cpp) opens a stream here by path, then
 // starts, pauses, stops it and sets each channel's volume, pan and the pitch. Every channel of
 // the stream plays on its own ndsp channel in DSP-ADPCM, the format of the files, so the CPU
-// neither decodes nor mixes the music. A thread reads the blocks from the SD card ahead of the
-// DSP. The position and the loop count go back to the game for its rhythm sync.
+// neither decodes nor mixes the music. A thread opens the files and reads their blocks from the
+// SD card ahead of the DSP: the game never waits for the card. The position and the loop count
+// go back to the game for its rhythm sync.
 //
 // Layout of a .bcstm, as checked on the converted files (_workspace/tools/nw4c/bcstm_check.py):
 // the INFO block (stream info, channel ADPCM coefficients and loop context), the SEEK block (the
@@ -32,8 +33,8 @@
 // # The channels a slot does not use are lent to the voices (voice.c): sHeld has a bit for     #
 // # each ndsp channel a stream holds. A slot holds all 4 from the moment it is reserved, and   #
 // # lets go of the ones past the stream's channel count once the header is read. Before it     #
-// # sets up its channels, hostStreamOpen waits for a whole DSP frame to pass, so the voices    #
-// # (run in the same ndsp callback, after hostStreamFrame) have seen the bits and left them.   #
+// # sets up its channels, openStream waits for a whole DSP frame to pass, so the voices (run   #
+// # in the same ndsp callback, after hostStreamFrame) have seen the bits and left them.        #
 // ##############################################################################################
 #define STREAM_SLOTS 2
 #define STREAM_CHANNELS 4
@@ -43,17 +44,19 @@
 
 enum {
     STATE_FREE,
-    STATE_RESERVED,  // being opened by the game thread: the stream thread leaves it alone
+    STATE_OPENING,   // reserved: the stream thread opens the file and reads its header
     STATE_OPEN,      // header read, blocks being read ahead, channels paused
     STATE_PLAYING,
     STATE_STOPPING,  // fading out
     STATE_FINISHED,  // nothing more to play: the game side closes it
+    STATE_FAILED,    // the file could not be opened: the game side closes it
 };
 
 typedef struct {
     int state;
     FILE* file;
-    char name[48];
+    char path[160], name[48];
+    u32 heldFrame;  // sFrames when its channels were taken from the voices
 
     // From the file.
     int channels;
@@ -77,7 +80,7 @@ typedef struct {
     int primed;     // the ring was filled once (the game may start the stream)
 
     // Requests from the game, applied by the stream thread or the ndsp callback.
-    int startRequested, paused, pauseApplied;
+    int startRequested, cancelled, paused, pauseApplied;
     unsigned fadeFrames;
     float fade;
     float volume[STREAM_CHANNELS], pan[STREAM_CHANNELS], pitch;
@@ -88,6 +91,8 @@ typedef struct {
 } Stream;
 
 static Stream sStreams[STREAM_SLOTS];
+// For the slots, between the game, the stream thread and the ndsp callback. The stream thread
+// lets go of it while it reads the card, so the game's calls do not wait for that.
 static LightLock sLock;
 static LightEvent sWake;
 static bool sReady;
@@ -121,9 +126,9 @@ static u32 rd32(const u8* p) {
 // ##############################################################################################
 // # Opening a stream                                                                           #
 // #                                                                                            #
-// # Reads the header, the INFO block (stream values, then each channel's coefficients) and    #
-// # the whole SEEK block, and sets the slot's ndsp channels to ADPCM, paused. The stream       #
-// # thread then fills the ring.                                                               #
+// # hostStreamOpen, on the game's side, only reserves a slot. The stream thread reads the      #
+// # header, the INFO block (stream values, then each channel's coefficients) and the whole     #
+// # SEEK block, sets the slot's ndsp channels to ADPCM, paused, and then fills the ring.       #
 // ##############################################################################################
 static int readAt(FILE* file, unsigned long offset, void* dst, unsigned long size) {
     return fseek(file, (long)offset, SEEK_SET) == 0 && fread(dst, 1, size, file) == size;
@@ -195,6 +200,42 @@ static int parseStream(Stream* s) {
     return s->seek != NULL && readAt(s->file, seek + 8, s->seek, seekBytes);
 }
 
+// Opens a reserved slot's file, without sLock: until it is STATE_OPEN the slot is the stream
+// thread's alone, but for the game's requests.
+static int openStream(Stream* s, int slot) {
+    s->file = hostFileOpenUnbuffered(s->path);
+    if (s->file == NULL || !parseStream(s)) {
+        hostLog("stream: cannot read %s (%s)\n", s->path, s->name);
+        s->channels = 0;
+        return 0;
+    }
+
+    // A callback that started before the slot's bits were set may still be running a voice on
+    // these channels: wait for the next one to start (one DSP frame, 4.9 ms, usually long gone
+    // while the file was read). The limit only counts if ndsp stops calling back, and then no
+    // voice runs either.
+    for (int ms = 0; (int32_t)(sFrames - s->heldFrame) < 1 && ms < 50; ms++) {
+        svcSleepThread(1000000);
+    }
+
+    for (int c = 0; c < s->channels; c++) {
+        int ch = ndspChannel(slot, c);
+        ndspChnWaveBufClear(ch);  // a borrowed voice's buffers (voice.c)
+        ndspChnReset(ch);
+        ndspChnSetInterp(ch, NDSP_INTERP_POLYPHASE);
+        ndspChnSetFormat(ch, NDSP_FORMAT_MONO_ADPCM);
+        ndspChnSetAdpcmCoefs(ch, s->coefs[c]);
+        ndspChnSetRate(ch, (float)s->rate);
+        float mix[12] = {0};
+        ndspChnSetMix(ch, mix);
+        ndspChnSetPaused(ch, true);
+    }
+    hostLog("stream: %s open (%d channels, %u Hz, %u blocks, loop %s %u-%u)\n", s->name,
+            s->channels, s->rate, s->blockCount, s->loop ? "on" : "off", s->loopStart,
+            s->sampleCount);
+    return 1;
+}
+
 int hostStreamOpen(const char* path, const char* name) {
     if (!sReady || !hostAudioActive()) {
         return -1;
@@ -216,35 +257,8 @@ int hostStreamOpen(const char* path, const char* name) {
     memcpy(ring, s->ring, sizeof(ring));
     memset(s, 0, sizeof(*s));
     memcpy(s->ring, ring, sizeof(ring));
+    snprintf(s->path, sizeof(s->path), "%s", path);
     snprintf(s->name, sizeof(s->name), "%s", name);
-    s->state = STATE_RESERVED;
-    sHeld |= slotBits(slot, STREAM_CHANNELS);
-    LightLock_Unlock(&sLock);
-    __sync_synchronize();
-    const u32 heldFrame = sFrames;
-
-    s->file = fopen(path, "rb");
-    if (s->file == NULL || !parseStream(s)) {
-        hostLog("stream: cannot read %s (%s)\n", path, name);
-        if (s->file != NULL) {
-            fclose(s->file);
-        }
-        free(s->seek);
-        LightLock_Lock(&sLock);
-        s->state = STATE_FREE;
-        sHeld &= ~slotBits(slot, STREAM_CHANNELS);
-        LightLock_Unlock(&sLock);
-        return -1;
-    }
-
-    // A callback that started before the bits were set may still be running a voice on these
-    // channels: wait for the next one to start (one DSP frame, 4.9 ms, usually long gone while
-    // the file was read). The limit only counts if ndsp stops calling back, and then no voice
-    // runs either.
-    for (int ms = 0; (int32_t)(sFrames - heldFrame) < 1 && ms < 50; ms++) {
-        svcSleepThread(1000000);
-    }
-
     s->pitch = 1.0f;
     s->fade = 1.0f;
     for (int c = 0; c < STREAM_CHANNELS; c++) {
@@ -253,23 +267,10 @@ int hostStreamOpen(const char* path, const char* name) {
         s->appliedL[c] = s->appliedR[c] = -1.0f;
     }
     s->appliedPitch = -1.0f;
-    for (int c = 0; c < s->channels; c++) {
-        int ch = ndspChannel(slot, c);
-        ndspChnWaveBufClear(ch);  // a borrowed voice's buffers (voice.c)
-        ndspChnReset(ch);
-        ndspChnSetInterp(ch, NDSP_INTERP_POLYPHASE);
-        ndspChnSetFormat(ch, NDSP_FORMAT_MONO_ADPCM);
-        ndspChnSetAdpcmCoefs(ch, s->coefs[c]);
-        ndspChnSetRate(ch, (float)s->rate);
-        float mix[12] = {0};
-        ndspChnSetMix(ch, mix);
-        ndspChnSetPaused(ch, true);
-    }
-    hostLog("stream: %s open (%d channels, %u Hz, %u blocks, loop %s %u-%u)\n", name, s->channels, s->rate, s->blockCount,
-            s->loop ? "on" : "off", s->loopStart, s->sampleCount);
-    LightLock_Lock(&sLock);
-    s->state = STATE_OPEN;
-    sHeld &= ~(slotBits(slot, STREAM_CHANNELS) & ~slotBits(slot, s->channels));
+    sHeld |= slotBits(slot, STREAM_CHANNELS);
+    __sync_synchronize();
+    s->heldFrame = sFrames;
+    s->state = STATE_OPENING;
     LightLock_Unlock(&sLock);
     LightEvent_Signal(&sWake);
     return slot;
@@ -297,18 +298,25 @@ static int entryFree(Stream* s, int slot, int r) {
     return 1;
 }
 
+// With sLock held, but not while it reads: the state may have changed after it.
 static void fillEntry(Stream* s, int slot, int r) {
     unsigned block = s->nextBlock;
     int last = block == s->blockCount - 1;
     unsigned stride = last ? s->lastBlockPadded : s->blockSize;
     unsigned samples = last ? s->lastBlockSamples : s->blockSamples;
     unsigned long offset = s->dataOffset + (unsigned long)block * s->blockSize * s->channels;
-    if (!readAt(s->file, offset, s->ring[r], (unsigned long)stride * s->channels)) {
+    LightLock_Unlock(&sLock);
+    const int read = readAt(s->file, offset, s->ring[r], (unsigned long)stride * s->channels);
+    if (read) {
+        DSP_FlushDataCache(s->ring[r], stride * s->channels);
+    } else {
         hostLog("stream: %s read failed at block %u, stream ends\n", s->name, block);
+    }
+    LightLock_Lock(&sLock);
+    if (!read) {
         s->endQueued = 1;
         return;
     }
-    DSP_FlushDataCache(s->ring[r], stride * s->channels);
     s->ringStart[r] = block * s->blockSamples;
     s->ringLoops[r] = s->queuedLoops;
     s->ringUsed[r] = 1;
@@ -390,23 +398,42 @@ static void stopChannels(Stream* s, int slot) {
 // ##############################################################################################
 // # The stream thread                                                                          #
 // #                                                                                            #
-// # Woken after every DSP frame (hostStreamFrame) and by the game's requests. It refills the   #
-// # ring, applies the parameters and the fade, follows the position and marks a stream        #
-// # finished when its channels have played everything. The SD reads happen here, never on    #
-// # the game's threads.                                                                        #
+// # Woken after every DSP frame (hostStreamFrame) and by the game's requests. It opens the     #
+// # files, refills the ring, applies the parameters and the fade, follows the position and     #
+// # marks a stream finished when its channels have played everything. The SD reads happen      #
+// # here, never on the game's threads. It alone finishes a stream, so the game side never      #
+// # closes a file while it is being read.                                                      #
 // ##############################################################################################
 static void serviceStream(Stream* s, int slot) {
-    if (s->state == STATE_FREE || s->state == STATE_RESERVED || s->state == STATE_FINISHED) {
+    if (s->state == STATE_FREE || s->state == STATE_FINISHED || s->state == STATE_FAILED) {
         return;
     }
-    if (!s->endQueued) {
-        for (int r = 0; r < STREAM_RING && !s->endQueued; r++) {
-            if (entryFree(s, slot, r)) {
-                fillEntry(s, slot, r);
-            }
+    if (s->state == STATE_OPENING) {
+        LightLock_Unlock(&sLock);
+        const int open = openStream(s, slot);
+        LightLock_Lock(&sLock);
+        s->state = open ? STATE_OPEN : STATE_FAILED;
+        if (!open) {
+            return;
+        }
+        sHeld &= ~(slotBits(slot, STREAM_CHANNELS) & ~slotBits(slot, s->channels));
+    }
+    if (s->cancelled) {
+        stopChannels(s, slot);
+        s->state = STATE_FINISHED;
+        return;
+    }
+    // One block a pass (a DSP frame wakes the thread again), so the other slot's fade goes on
+    // while this one fills its ring.
+    int filled = 1;
+    for (int r = 0; r < STREAM_RING && !s->endQueued; r++) {
+        if (entryFree(s, slot, r)) {
+            filled = r == STREAM_RING - 1;
+            fillEntry(s, slot, r);
+            break;
         }
     }
-    s->primed = 1;
+    s->primed = s->primed || filled || s->endQueued;
 
     if (s->state == STATE_STOPPING) {
         float step = s->fadeFrames > 0 ? 1.0f / (float)s->fadeFrames : 1.0f;
@@ -451,11 +478,11 @@ void hostStreamFrame(void) {
     if (LightLock_TryLock(&sLock) == 0) {
         for (int i = 0; i < STREAM_SLOTS; i++) {
             Stream* s = &sStreams[i];
-            if (s->state == STATE_FREE || s->state == STATE_RESERVED) {
+            if (s->state == STATE_FREE || s->state == STATE_OPENING) {
                 continue;
             }
             int run = s->state == STATE_PLAYING || s->state == STATE_STOPPING;
-            if (s->state == STATE_OPEN && s->startRequested && s->primed) {
+            if (s->state == STATE_OPEN && s->startRequested && s->primed && !s->cancelled) {
                 s->state = STATE_PLAYING;
                 run = 1;
                 s->pauseApplied = -1;
@@ -529,9 +556,8 @@ void hostStreamPause(int id, int paused) {
 void hostStreamStop(int id, unsigned fadeFrames) {
     LightLock_Lock(&sLock);
     Stream* s = &sStreams[id];
-    if (s->state == STATE_OPEN) {
-        stopChannels(s, id);
-        s->state = STATE_FINISHED;
+    if (s->state == STATE_OPENING || s->state == STATE_OPEN) {
+        s->cancelled = 1;
     } else if (s->state == STATE_PLAYING) {
         s->fadeFrames = fadeFrames;
         s->state = STATE_STOPPING;
@@ -553,14 +579,10 @@ int hostStreamStatus(int id, unsigned* pPosition, unsigned* pLoops) {
     Stream* s = &sStreams[id];
     *pPosition = s->position;
     *pLoops = s->loops;
-    if (s->state == STATE_FINISHED) {
-        return HOST_STREAM_FINISHED;
+    if (s->state == STATE_FINISHED || s->state == STATE_FAILED) {
+        return s->state == STATE_FINISHED ? HOST_STREAM_FINISHED : HOST_STREAM_FAILED;
     }
     return s->primed ? HOST_STREAM_READY : HOST_STREAM_LOADING;
-}
-
-int hostStreamChannels(int id) {
-    return sStreams[id].channels;
 }
 
 void hostStreamClose(int id) {

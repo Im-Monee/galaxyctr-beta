@@ -13,6 +13,7 @@
 // # ready to run. Handlers therefore run with the same guarantees as on the Wii.               #
 // ##############################################################################################
 
+#include "Game/Speaker/SpkSpeakerCtrl.hpp"
 #include "host.h"
 #include "rvl_internal.h"
 #include "SysTimer3DS.hpp"
@@ -454,9 +455,12 @@ void OSCancelThread(OSThread* thread) {
 
     __OSUnlockAllMutex(thread);
 
-    // Let a parked host thread notice it was cancelled and end itself.
+    // Let a parked host thread notice it was cancelled and end itself. One that never ran has no
+    // host thread to give its slot back: it is free here (64 of them stopped the game).
     HostThread* host = findHostThread(thread);
-    if (host != nullptr && host->mStarted && host != tSelf) {
+    if (host != nullptr && !host->mStarted) {
+        host->mThread = nullptr;
+    } else if (host != nullptr && host != tSelf) {
         hostSemaphoreSignal(host->mSemaphore);
     }
 
@@ -752,6 +756,11 @@ void OSSetAlarm(OSAlarm* alarm, OSTime tick, OSAlarmHandler handler) {
 }
 
 void OSSetPeriodicAlarm(OSAlarm* alarm, OSTime start, OSTime period, OSAlarmHandler handler) {
+    // It feeds the remote's speaker 150 times a second. There is none here (kpad.cpp,
+    // WPADControlSpeaker), and waking up for it cost 0.3 ms a loop on the Old 3DS.
+    if (handler == SpkSpeakerCtrl::updateSpeaker) {
+        return;
+    }
     BOOL enabled = OSDisableInterrupts();
     alarm->period = period;
     alarm->start = start;

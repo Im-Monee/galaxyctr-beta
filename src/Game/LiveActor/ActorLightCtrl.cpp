@@ -1,4 +1,7 @@
 #include "Game/LiveActor/ActorLightCtrl.hpp"
+#ifdef __3DS__
+#include "Game/AreaObj/AreaObj.hpp"
+#endif
 #include "Game/Map/LightFunction.hpp"
 #include "Game/NameObj/NameObjExecuteHolder.hpp"
 #include "Game/System/DrawBuffer.hpp"
@@ -8,6 +11,9 @@ ActorLightCtrl::ActorLightCtrl(const LiveActor* pActor) : mActor(pActor), _4(-1)
     _1C = 0;
     mInterpolate = -1;
     _54 = -1;
+#ifdef __3DS__
+    mFoundWhen = 0;
+#endif
 }
 
 void ActorLightCtrl::init(int interpolate, bool /* unused */) {
@@ -41,6 +47,9 @@ void ActorLightCtrl::loadLight() const {
 
 void ActorLightCtrl::reset() {
     mLightID.clear();
+#ifdef __3DS__
+    mFoundWhen = 0;
+#endif
 
     if (LightFunction::tryFindNewAreaLightID(mActor->mPosition, &mLightID)) {
         resetCurrentLightInfo();
@@ -58,6 +67,9 @@ void ActorLightCtrl::reset() {
 void ActorLightCtrl::copy(const ActorLightCtrl* pCtrl) {
     mAreaLightInf = pCtrl->mAreaLightInf;
     mLightID = pCtrl->mLightID;
+#ifdef __3DS__
+    mFoundWhen = 0;
+#endif
     _1C = pCtrl->_1C;
     mLightInfo = pCtrl->mLightInfo;
     mInterpolate = pCtrl->mInterpolate;
@@ -90,6 +102,17 @@ void ActorLightCtrl::initActorLightInfo() {
 }
 
 void ActorLightCtrl::tryFindNewAreaLight(bool a2) {
+#ifdef __3DS__
+    // An object that stays where it was, among the same areas, finds the light it has.
+    const TVec3f& place = mActor->mPosition;
+    if (mFoundWhen != 0 && mFoundWhen == gRvl3DSAreaChanges && mFoundAt.x == place.x && mFoundAt.y == place.y && mFoundAt.z == place.z) {
+        return;
+    }
+    mFoundAt.x = place.x;
+    mFoundAt.y = place.y;
+    mFoundAt.z = place.z;
+    mFoundWhen = gRvl3DSAreaChanges;
+#endif
     if (LightFunction::tryFindNewAreaLightID(mActor->mPosition, &mLightID)) {
         if (mAreaLightInf != nullptr) {
             const ActorLightInfo* inf = getTargetActorLight(mAreaLightInf);

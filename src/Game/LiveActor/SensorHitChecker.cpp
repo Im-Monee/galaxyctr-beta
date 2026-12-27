@@ -4,6 +4,9 @@
 #endif
 #include "Game/LiveActor/SensorHitChecker.hpp"
 #include "Game/LiveActor/HitSensor.hpp"
+#ifdef __3DS__
+#include "Game/LiveActor/LiveActor.hpp"
+#endif
 #include "Game/Scene/SceneFunction.hpp"
 #include "Game/Scene/SceneObjHolder.hpp"
 #include "Game/Util/ActorSensorUtil.hpp"
@@ -68,6 +71,72 @@ void SensorHitChecker::initGroup(HitSensor* pSensor) {
     }
 }
 
+#ifdef __3DS__
+// ##############################################################################################
+// # The sensors that can touch something                                                       #
+// #                                                                                            #
+// # The game walks 14 pairs of groups, and asks each time whether each sensor and its actor    #
+// # are awake. Nothing changes that while it does, so the answer is taken once, with the place #
+// # and the size: 24 bytes for each sensor awake, in the order of its group. Above the room    #
+// # there is for them the game's own walk is left to do it.                                    #
+// ##############################################################################################
+namespace {
+    struct Awake {
+        f32 x, y, z, radius;
+        const LiveActor* host;
+        HitSensor* sensor;
+    };
+    Awake sAwake[512];
+
+    struct AwakeGroup {
+        const Awake* begin;
+        const Awake* end;
+    };
+
+    // The sensors of a group from pNext on, or false when there is no room.
+    bool takeAwake(const SensorGroup* pGroup, AwakeGroup* pAwake, Awake** ppNext) {
+        Awake* next = *ppNext;
+        pAwake->begin = next;
+        for (s32 i = 0; i < pGroup->mSensorCount; i++) {
+            HitSensor* const sensor = pGroup->mSensors[i];
+            if (sensor->isValid() && !sensor->mHost->mFlag.mIsClipped) {
+                if (next == sAwake + ARRAY_SIZE(sAwake)) {
+                    return false;
+                }
+                const TVec3f& position = sensor->mPosition;
+                *next++ = {position.x, position.y, position.z, sensor->mRadius, sensor->mHost, sensor};
+            }
+        }
+        pAwake->end = *ppNext = next;
+        return true;
+    }
+
+    // SensorHitChecker::checkAttack of a sensor with those from other on.
+    inline void touch(const Awake& rOne, const Awake* other, const Awake* end) {
+        const f32 x = rOne.x, y = rOne.y, z = rOne.z, radius = rOne.radius;
+        for (; other != end; other++) {
+            const f32 xPos = x - other->x, yPos = y - other->y, zPos = z - other->z;
+            const f32 totalSize = radius + other->radius;
+            if (xPos * xPos + yPos * yPos + zPos * zPos >= totalSize * totalSize || rOne.host == other->host) {
+                continue;
+            }
+            if (!other->sensor->isType(ATYPE_EYE)) {
+                rOne.sensor->addHitSensor(other->sensor);
+            }
+            if (!rOne.sensor->isType(ATYPE_EYE)) {
+                other->sensor->addHitSensor(rOne.sensor);
+            }
+        }
+    }
+
+    void touchGroups(const AwakeGroup& rOne, const AwakeGroup& rTwo) {
+        for (const Awake* one = rOne.begin; one != rOne.end; one++) {
+            touch(*one, rTwo.begin, rTwo.end);
+        }
+    }
+};  // namespace
+#endif
+
 void SensorHitChecker::movement() {
     // 3DS: profile timing (SysTimer3DS.hpp, type 44).
 #ifdef __3DS__
@@ -79,6 +148,30 @@ void SensorHitChecker::movement() {
     mSimpleGroup->clear();
     mMapObjGroup->clear();
     mCharacterGroup->clear();
+#ifdef __3DS__
+    AwakeGroup player, ride, eye, simple, mapObj, character;
+    Awake* next = sAwake;
+    if (takeAwake(mPlayerGroup, &player, &next) && takeAwake(mRideGroup, &ride, &next) && takeAwake(mEyeGroup, &eye, &next) &&
+        takeAwake(mSimpleGroup, &simple, &next) && takeAwake(mMapObjGroup, &mapObj, &next) && takeAwake(mCharacterGroup, &character, &next)) {
+        touchGroups(player, character);
+        touchGroups(player, mapObj);
+        touchGroups(player, ride);
+        touchGroups(player, simple);
+        touchGroups(player, eye);
+        touchGroups(ride, character);
+        touchGroups(ride, mapObj);
+        touchGroups(ride, simple);
+        touchGroups(ride, eye);
+        touchGroups(eye, character);
+        touchGroups(eye, mapObj);
+        touchGroups(eye, simple);
+        touchGroups(character, mapObj);
+        for (const Awake* one = character.begin; one != character.end; one++) {
+            touch(*one, one, character.end);
+        }
+        return;
+    }
+#endif
     doObjColGroup(mPlayerGroup, mCharacterGroup);
     doObjColGroup(mPlayerGroup, mMapObjGroup);
     doObjColGroup(mPlayerGroup, mRideGroup);

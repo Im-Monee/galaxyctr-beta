@@ -1,12 +1,13 @@
-"""GalaxyCTR builder: everything the New 3DS port needs, made from the user's own game disc.
+"""GalaxyCTR builder: everything the 3DS port needs, made from the user's own game disc.
 
 Run it with no arguments and answer its questions. It:
-  1. asks for a disc image of Super Mario Galaxy (USA, RMGE01) and checks it is that game;
+  1. asks whether the game is for a New 3DS or an Old 3DS (CONSOLES), then for a disc image of Super Mario Galaxy (USA, RMGE01) and checks it is that game;
   2. extracts the disc's data partition (nodtool);
   3. checks main.dol is the original one (SHA-1);
   4. converts the game files for the 3DS (tools/3ds/convert_smg_files.py, the same pipeline the
      developers use);
-  5. builds the CIA: the port's program plus the HOME Menu icon and banner taken from the disc;
+  5. builds the console's CIA files: the port's program plus the HOME Menu icon and banner taken
+     from the disc;
   6. says the build is complete and asks whether to copy now, over FTP to the 3DS or to the SD card in
      this computer, without touching the saves; copied later, the steps are saved in install_guide.txt;
   7. deletes its temporary files (unless the user keeps them, settings.txt) and says whether everything
@@ -91,7 +92,49 @@ SD_SPACE = 4 << 30
 SD_ITEMS = ("files", "native", "port", "cache", "loading", "files_version.txt")
 OPTIONAL_SD_ITEMS = ("loading",)
 
-CIA_NAME = "GalaxyCTR.cia"
+# ############################################################################
+# # The 2 consoles                                                          #
+# #                                                                         #
+# # The port's program and the converted files are the same for both, what #
+# # changes is how the program is packed (console_rsf) and the movies.      #
+# #                                                                         #
+# # An Old 3DS gives the game enough memory only in its 96 MB mode, and the #
+# # HOME Menu crashes when a title asks for it. So it gets 2 CIA files: the #
+# # game in that mode, and the title the user opens, which restarts the     #
+# # console into the game (platform/3ds/host/main.c, refuseOriginal3DS).    #
+# # Both have an icon in the HOME Menu: it draws a title that asks to be    #
+# # hidden as a black icon, and a game installed as update data does not    #
+# # start. So the game has a warning sign (branding/old3ds_game_*.png), and #
+# # its name, banner and description say what not to do. System             #
+# # Settings breaks a description after about 33 letters, even in a word.   #
+# # It has no video decoder and skips the movies, which are left out.       #
+# #                                                                         #
+# # Each CIA: its file, the title's unique ID and its memory mode on an Old #
+# # 3DS (None: cia_showcase.rsf as it is, the New 3DS), its 2 HOME Menu     #
+# # names.                                                                  #
+# ############################################################################
+
+CONSOLES = {
+    "new": ("New 3DS", (
+        ("GalaxyCTR-New3DS.cia", None, None, "Super Mario Galaxy", "GalaxyCTR - New 3DS port (beta)"),)),
+    "old": ("Old 3DS", (
+        ("GalaxyCTR-Old3DS-1-game.cia", "0xF3D5B", "96MB", "DO NOT DELETE OR OPEN",
+         "DO NOT DELETE OR OPEN\nNeeded by Super Mario Galaxy"),
+        ("GalaxyCTR-Old3DS-2-start.cia", "0xF3D5C", "64MB", "Super Mario Galaxy",
+         "GalaxyCTR - Old 3DS port (beta)"))),
+}
+# Every CIA a builder has ever written into cias/: a copy deletes the ones of another console or
+# release, so the user cannot install the wrong one. GalaxyCTR.cia is from up to release 0.25.0.
+ALL_CIA_NAMES = ("GalaxyCTR.cia", *(cia[0] for _, cias in CONSOLES.values() for cia in cias))
+
+
+def install_lines(console):
+    """The last steps on the 3DS, a short sentence each (the window never breaks one)."""
+    names = [cia[0] for cia in CONSOLES[console][1]]
+    if len(names) == 1:
+        return [f"Install cias/{names[0]} with FBI or another CIA installer."]
+    return ["Install the 2 GalaxyCTR-Old3DS files in the folder cias with FBI or another CIA installer.",
+            "Then open Super Mario Galaxy: the 3DS restarts into the game."]
 
 
 # ############################################################################
@@ -833,7 +876,30 @@ def convert_audio(original_files, files):
     say("  The sounds are ready for the 3DS.")
 
 
-def convert_files(disc, originals=None):
+def set_movies_aside(work, console):
+    """The kept game/ serves both consoles. For an Old 3DS its movies wait beside it, in a folder
+    named after the version of the converted files, and a New 3DS build of the same version takes
+    them back. Movies of another version are deleted and converted again."""
+    game = work / "game"
+    movies = game / "files" / "MovieData"
+    try:
+        version = (game / "files_version.txt").read_text(encoding="ascii").strip()
+    except OSError:
+        version = "unknown"
+    aside = work / f"movies-{version}"
+    if console == "old":
+        if movies.is_dir():
+            shutil.rmtree(aside, ignore_errors=True)
+            movies.rename(aside)
+        return
+    if aside.is_dir() and not movies.exists():
+        movies.parent.mkdir(parents=True, exist_ok=True)
+        aside.rename(movies)
+    for stale in work.glob("movies-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+
+
+def convert_files(disc, originals=None, movies=True):
     """Converts disc/files in place, or, with the kept original extraction, fills and updates the
     kept converted tree from it: only the files a new release converts differently are redone."""
     import convert_smg_files as converter
@@ -842,6 +908,8 @@ def convert_files(disc, originals=None):
     sys.argv = ["convert_smg_files", "--source", str(disc / "files"), "--native", str(disc / "native"), "--validated"]
     if originals is not None:
         sys.argv += ["--originals", str(originals / "files")]
+    if not movies:
+        sys.argv.append("--no-movies")
     sys.stdout = sys.stderr = ConverterOutput(saved_out)
     log("The converter's report:")
     try:
@@ -860,7 +928,7 @@ def convert_files(disc, originals=None):
 
 
 # ############################################################################
-# # Step 5: the CIA                                                         #
+# # Step 5: the CIA files                                                   #
 # #                                                                         #
 # # The HOME Menu icon and banner are the game's own save icon and banner,  #
 # # from ObjectData/SaveIconBanner.arc on the disc (the Wii shows them in  #
@@ -942,29 +1010,58 @@ def make_icon_and_banner(disc, work):
     meta.mkdir(exist_ok=True)
     write_png(meta / "icon.png", icon)
     write_png(meta / "banner.png", scale_into(banner, 256, 128))
-    with wave.open(str(meta / "banner.wav"), "wb") as sound:  # the banner's sound: one silent second
-        sound.setnchannels(1); sound.setsampwidth(2); sound.setframerate(22050); sound.writeframes(bytes(44100))
+    # The banner's sound, one silent second. HOME Menu makes a short noise when it is mono (3dbrew,
+    # CBMD), which the owner wants for the icons to open. The Old 3DS's game gets the stereo one.
+    for name, channels in (("banner.wav", 1), ("silent.wav", 2)):
+        with wave.open(str(meta / name), "wb") as sound:
+            sound.setnchannels(channels); sound.setsampwidth(2); sound.setframerate(22050)
+            sound.writeframes(bytes(44100 * channels))
     say("  HOME Menu icon and banner taken from the disc.")
 
 
-def make_cia(work):
+def console_rsf(text, unique_id, memory):
+    """cia_showcase.rsf's text for an Old 3DS title: its own ID and memory mode, none of the New
+    3DS's speed-up and extra memory, and the service that restarts the console (ns:s)."""
+    for name, new, old in (("UniqueId", "0xF3D5A", unique_id), ("SystemMode", "64MB", memory),
+                           ("SystemModeExt", "124MB", "Legacy"), ("CpuSpeed", "804MHz", "268MHz"),
+                           ("EnableL2Cache", "true", "false"), ("- ndsp", "U", "U\n    - ns:s")):
+        text, count = re.subn(rf"(?m)^( *{name} *: *){new}$", lambda found: found[1] + old, text)
+        if count != 1:
+            raise BuildError(f"{name} was not found in the CIA's description. Download the builder again.")
+    return text
+
+
+def make_cias(work, console):
+    """The console's CIA files (CONSOLES), and none of the other console's from an earlier build."""
     meta = work / "cia"
-    elf, rsf = ELF, REPO / "tools" / "3ds" / "cia_showcase.rsf"
-    if not elf.is_file():
+    rsf = REPO / "tools" / "3ds" / "cia_showcase.rsf"
+    if not ELF.is_file():
         raise BuildError("The port's program is missing from the builder. Download the builder again.")
+    for name in ALL_CIA_NAMES:
+        (work / name).unlink(missing_ok=True)
     major, minor, micro = port_version()
-    run_tool("bannertool", "makesmdh", "-s", "Super Mario Galaxy", "-l", "GalaxyCTR - New 3DS port (beta)",
-             "-p", "GalaxyCTR", "-i", meta / "icon.png", "-o", meta / "icon.smdh")
-    run_tool("bannertool", "makebanner", "-i", meta / "banner.png", "-a", meta / "banner.wav", "-o", meta / "banner.bnr")
-    cia = work / CIA_NAME
-    # makerom's micro has 4 bits (0 to 15): 0.25.27 goes in as 0.26.11, the same title version
-    # (minor * 16 + micro), as the port's own test CIAs do.
-    title_minor, title_micro = divmod(minor * 16 + micro, 16)
-    run_tool("makerom", "-f", "cia", "-o", cia, "-rsf", rsf, "-target", "t", "-elf", elf,
-             "-icon", meta / "icon.smdh", "-banner", meta / "banner.bnr",
-             "-major", major, "-minor", title_minor, "-micro", title_micro)
-    say(f"  {CIA_NAME} built (version {major}.{minor}.{micro}).")
-    return cia
+    # HOME Menu keeps an icon until the title's version changes. makerom ignores -minor and its micro
+    # has 4 bits (0 to 15), so 0.25.27 goes in as major 26, micro 11, and a newer one is always higher.
+    # shortcut: the port's major is left out, add it when 1.0 comes.
+    title_major, title_micro = divmod(minor * 16 + micro, 16)
+    cias = []
+    for name, unique_id, memory, title, description in CONSOLES[console][1]:
+        cia, title_rsf = work / name, rsf
+        if unique_id:
+            title_rsf = meta / "old3ds.rsf"
+            title_rsf.write_text(console_rsf(rsf.read_text(encoding="utf-8"), unique_id, memory), encoding="utf-8")
+        # The Old 3DS's game is not to be opened: a warning sign instead of the disc's pictures.
+        pictures = REPO / "branding" / "old3ds_game_" if memory == "96MB" else f"{meta}{os.sep}"
+        run_tool("bannertool", "makebanner", "-i", f"{pictures}banner.png", "-a", meta / ("silent.wav" if memory == "96MB" else "banner.wav"),
+                 "-o", meta / "banner.bnr")
+        run_tool("bannertool", "makesmdh", "-s", title, "-l", description, "-p", "GalaxyCTR",
+                 "-i", f"{pictures}icon.png", "-o", meta / "icon.smdh")
+        run_tool("makerom", "-f", "cia", "-o", cia, "-rsf", title_rsf, "-target", "t", "-elf", ELF,
+                 "-icon", meta / "icon.smdh", "-banner", meta / "banner.bnr",
+                 "-major", title_major, "-micro", title_micro)
+        say(f"  {name} built (version {major}.{minor}.{micro}).")
+        cias.append(cia)
+    return cias
 
 
 def port_version():
@@ -1048,11 +1145,12 @@ def choose_sd_card(settings):
         return card
 
 
-def copy_to_sd(disc, cia, card):
+def copy_to_sd(disc, cias, card):
+    cia_size = sum(cia.stat().st_size for cia in cias)
     needed = sum(f.stat().st_size for item in SD_ITEMS for f in ([disc / item] if (disc / item).is_file() else (disc / item).rglob("*")) if f.is_file())
     old = sum(f.stat().st_size for item in SD_ITEMS[:-1] if (card / "smg" / item).is_dir() for f in (card / "smg" / item).rglob("*") if f.is_file())
-    if free_space(card) + old < needed + cia.stat().st_size:
-        raise BuildError(f"The SD card needs about {(needed + cia.stat().st_size) >> 20} MB free, "
+    if free_space(card) + old < needed + cia_size:
+        raise BuildError(f"The SD card needs about {(needed + cia_size) >> 20} MB free, "
                          f"it has {free_space(card) >> 20} MB.")
     smg = card / "smg"
     smg.mkdir(exist_ok=True)
@@ -1111,12 +1209,15 @@ def copy_to_sd(disc, cia, card):
     if same:
         say(f"  {same}/{files} files were already on the card as they are: not copied again.")
     (card / "cias").mkdir(exist_ok=True)
-    shutil.copyfile(cia, card / "cias" / CIA_NAME)
+    for name in ALL_CIA_NAMES:
+        (card / "cias" / name).unlink(missing_ok=True)
+    for cia in cias:
+        shutil.copyfile(cia, card / "cias" / cia.name)
     sent_files = {"/smg/" + path.relative_to(disc).as_posix(): path.stat().st_size for item in SD_ITEMS
                   for path in ([disc / item] if (disc / item).is_file() else (disc / item).rglob("*")) if path.is_file()}
     (smg / SENT_LIST).write_text(sent_list_text(sent_files), encoding="utf-8")
     say(f"  Copied in {duration(time.monotonic() - started)}. The game files are in {smg}.")
-    say(f"  The CIA is in {card / 'cias' / CIA_NAME}.")
+    say(f"  In {card / 'cias'}: {' and '.join(cia.name for cia in cias)}.")
 
 
 def check_dsp_firmware(card):
@@ -1556,7 +1657,7 @@ def ftp_parallel(ftplib, address, count, jobs, work, label, sizes=None, unit="fi
     log(f"  {label}: {len(jobs)} files with {state['opened']} connections in {time.monotonic() - started:.1f} s")
 
 
-def copy_over_ftp(disc, cia, address, connections=FTP_DEFAULT_CONNECTIONS):
+def copy_over_ftp(disc, cias, address, connections=FTP_DEFAULT_CONNECTIONS):
     try:
         import ftplib
     except ImportError:
@@ -1566,7 +1667,7 @@ def copy_over_ftp(disc, cia, address, connections=FTP_DEFAULT_CONNECTIONS):
              for item in SD_ITEMS
              for f in ([disc / item] if (disc / item).is_file() else sorted((disc / item).rglob("*")))
              if f.is_file()]
-    files.append((cia, f"/cias/{CIA_NAME}"))
+    files += [(cia, f"/cias/{cia.name}") for cia in cias]
     host, port = address
     say(f"  Connecting to {host}:{port}...")
     started = time.monotonic()
@@ -1660,6 +1761,11 @@ def copy_over_ftp(disc, cia, address, connections=FTP_DEFAULT_CONNECTIONS):
         import io
         listing = sent_list_text({remote: path.stat().st_size for path, remote in files if remote.startswith("/smg/")})
         ftp.storbinary(f"STOR /smg/{SENT_LIST}", io.BytesIO(listing.encode("utf-8")))
+        for name in set(ALL_CIA_NAMES) - {cia.name for cia in cias}:
+            try:
+                ftp.delete(f"/cias/{name}")
+            except ftplib.error_perm:
+                pass  # not there
         try:
             ftp.size("/3ds/dspfirm.cdc")
             sound = True
@@ -1669,7 +1775,8 @@ def copy_over_ftp(disc, cia, address, connections=FTP_DEFAULT_CONNECTIONS):
     except (OSError, EOFError, ftplib.Error) as error:
         end_progress()
         raise BuildError(f"The FTP copy stopped ({error}). Check the address and that the FTP app is still running.")
-    say(f"  Copied in {duration(time.monotonic() - started)}. The game files are in smg, the CIA in cias.")
+    say(f"  Copied in {duration(time.monotonic() - started)}. The game files are in smg, "
+        f"in cias: {' and '.join(cia.name for cia in cias)}.")
     if not sound:
         say("  Note: the SD card has no 3ds/dspfirm.cdc, so the game would have no sound.")
         say("  Run the homebrew app 'DSP1' once on your 3DS. It saves that file from your own console.")
@@ -1683,16 +1790,17 @@ def copy_over_ftp(disc, cia, address, connections=FTP_DEFAULT_CONNECTIONS):
 # # printed and saved as install_guide.txt next to the builder.             #
 # ############################################################################
 
-def write_install_guide(disc, cia, work, keep):
+def write_install_guide(disc, cias, work, keep, console):
+    names = " and ".join(cia.name for cia in cias)
     items = ", ".join(SD_ITEMS)
-    names = [item for item in SD_ITEMS if "." not in item]
-    folders = ", ".join(names[:-1]) + " and " + names[-1]
+    parts = [item for item in SD_ITEMS if "." not in item]
+    folders = ", ".join(parts[:-1]) + " and " + parts[-1]
     lines = [
-        "How to put GalaxyCTR on your 3DS",
+        f"How to put GalaxyCTR on your {CONSOLES[console][0]}",
         "",
         "Your files",
         f"  Game files: {disc}",
-        f"  CIA: {cia}",
+        *(f"  CIA: {cia}" for cia in cias),
         "",
         "1. Put the 3DS's SD card into this computer. Or connect to an FTP app on the 3DS. "
         "The folders below are the same.",
@@ -1701,10 +1809,10 @@ def write_install_guide(disc, cia, work, keep):
         f"3. In smg, delete the old folders {folders} if they are there. "
         "Do not touch the folder nand: your saves are in it.",
         f"4. Copy {items} from the game files folder into smg.",
-        f"5. Copy {CIA_NAME} into the folder cias on the SD card. Create it if it is missing.",
+        f"5. Copy {names} into the folder cias on the SD card. Create it if it is missing.",
         "6. For the sound, the SD card needs the file 3ds/dspfirm.cdc. If it is missing, run the "
         "homebrew app DSP1 once on your 3DS.",
-        f"7. Put the SD card back into the 3DS. Install cias/{CIA_NAME} with FBI or another CIA installer.",
+        "7. Put the SD card back into the 3DS. " + " ".join(install_lines(console)),
     ]
     if keep:
         # The folder's name only: its whole path is in "Game files" above (the folder that holds
@@ -1728,6 +1836,20 @@ def write_install_guide(disc, cia, work, keep):
 # ############################################################################
 # # The whole build                                                         #
 # ############################################################################
+
+def ask_console():
+    """Asked at every build: the wrong console's CIA would not run. A key of CONSOLES."""
+    say()
+    say("  1  New 3DS: New 3DS, New 3DS XL and New 2DS XL")
+    say("  2  Old 3DS: the first 3DS, 3DS XL and 2DS")
+    while True:
+        answer = ask("Which console is the game for? (1 or 2) ", "console")
+        if answer in ("1", "2"):
+            console = ("new", "old")[int(answer) - 1]
+            say(f"  Building for {CONSOLES[console][0]}.")
+            return console
+        problem("  Type 1 or 2.")
+
 
 def ask_keep_files(settings):
     """Asked once, right after the update check: the answer is kept in settings.txt."""
@@ -1791,14 +1913,14 @@ def kept_folder(settings):
     return None
 
 
-def copy_now(disc, cia, settings):
+def copy_now(disc, cias, settings):
     """Step 5: asks whether and how to copy. True when copied, with the sound check's result."""
     if not ask_yes("Copy the files to your 3DS now?"):
         return False, None
     if ask_yes("Copy over Wi-Fi with FTP? Answer n to copy to the SD card in this computer."):
-        return True, copy_over_ftp(disc, cia, *choose_ftp_address(settings))
+        return True, copy_over_ftp(disc, cias, *choose_ftp_address(settings))
     card = choose_sd_card(settings)
-    copy_to_sd(disc, cia, card)
+    copy_to_sd(disc, cias, card)
     return True, check_dsp_firmware(card)
 
 
@@ -1859,16 +1981,16 @@ def send_wii_save(path):
 
 
 # How the last build ended, for the window's last page: copied (bool), sound (the DSP firmware was
-# found), work (the folder of the files), guide (install_guide.txt when written), keep.
+# found), work (the folder of the files), guide (install_guide.txt when written), keep, console.
 RESULT = {}
 
 
 def build(disc_arg=None, sd_arg=None, work_arg=None):
     RESULT.clear()
-    say("GalaxyCTR builder: Super Mario Galaxy for New Nintendo 3DS (beta)")
+    say("GalaxyCTR builder: Super Mario Galaxy for Nintendo 3DS (beta)")
     say("Everything is made from your own copy of the game. Only the USA release (RMGE01) is supported.")
-    say("The game needs a New 3DS, New 3DS XL or New 2DS XL.")
     settings = Settings()
+    console = ask_console()
     keep = ask_keep_files(settings)
 
     total = 6
@@ -1890,7 +2012,7 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             work = Path(tempfile.mkdtemp(prefix="galaxyctr-", dir=parent))
     if not kept:  # with the kept files, the line before already said where they are
         say(f"  {'The game files will be kept in' if keep else 'Working in the temporary folder'} {work}.")
-    RESULT.update(work=work, keep=keep)
+    RESULT.update(work=work, keep=keep, console=console)
     if kept:
         check_keep_space(work)
 
@@ -1912,7 +2034,8 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             refresh_look_disc(originals / "files", image)
             step(3, total, "Converting the game files for the 3DS (only what changed)")
             convert_audio(originals / "files", disc / "files")
-            convert_files(disc, originals)
+            set_movies_aside(work, console)
+            convert_files(disc, originals, console != "old")
         else:
             step(2, total, "Extracting the disc (about a minute)")
             disc = extract_disc(image, work)
@@ -1922,19 +2045,21 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             refresh_look_disc(disc / "files", image)
             step(3, total, "Converting the game files for the 3DS (this takes a while)")
             convert_audio(disc / "files", disc / "files")  # before the converter rewrites AudioRes
+            if console == "old":
+                shutil.rmtree(disc / "files" / "MovieData", ignore_errors=True)
             convert_files(disc)
         step(4, total, "Building the CIA")
-        cia = make_cia(work)
+        cias = make_cias(work, console)
         failed = False
 
         step(5, total, "Copying to the 3DS")
         say("  The build is complete, without errors.")
         if sd_arg:
-            copy_to_sd(disc, cia, Path(sd_arg))
+            copy_to_sd(disc, cias, Path(sd_arg))
             copied, sound = True, check_dsp_firmware(Path(sd_arg))
         else:
             try:
-                copied, sound = copy_now(disc, cia, settings)
+                copied, sound = copy_now(disc, cias, settings)
             except BuildError as error:
                 say(f"  ERROR: {error}")
                 say("  The files were not all copied.")
@@ -1950,12 +2075,13 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
             say(f"  The files stay in {work}.")
 
     if not copied:
-        write_install_guide(disc, cia, work, keep)
+        write_install_guide(disc, cias, work, keep, console)
         return
     say()
     say("Done. Everything went well." if sound else "Done, with the note above about the sound.")
     say("If the SD card is in this computer, put it back into your 3DS.")
-    say(f"Then install cias/{CIA_NAME} with FBI or another CIA installer.")
+    for line in install_lines(console):
+        say(line)
 
 
 # ############################################################################

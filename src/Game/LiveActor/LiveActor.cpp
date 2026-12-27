@@ -27,6 +27,7 @@
 #ifdef __3DS__
 #include "Game/LiveActor/HitSensorInfo.hpp"
 #include <JSystem/J3DGraphAnimator/J3DJoint.hpp>
+#include <JSystem/JUtility/JUTNameTab.hpp>
 
 // Set by GameScene::calcAnim around the scene's list on a frame that will not be drawn.
 bool gRvl3DSSkipJointCalc;
@@ -35,13 +36,7 @@ namespace {
     // A joint of the actor's model has a callback (JointController::registerCallBack, made again
     // each loop and cleared by the calculation).
     bool hasJointCallBack3DS(const LiveActor* pActor) {
-        const J3DModelData* data = MR::getJ3DModel(pActor)->getModelData();
-        for (u16 i = 0; i < data->getJointNum(); i++) {
-            if (data->getJointNodePointer(i)->getCallBack() != nullptr) {
-                return true;
-            }
-        }
-        return false;
+        return MR::getJ3DModel(pActor)->getModelData()->mCallBackNum != 0;
     }
 
     // An enemy attack sensor that follows a joint (MR::addHitSensorAtJointEnemyAttack) is valid
@@ -61,6 +56,14 @@ namespace {
             }
         }
         return false;
+    }
+
+    // The model has a "MarioPosition" joint: a demo puts Mario there each loop
+    // (MR::setPlayerBaseMtx in PrologueDirector and the boss demos). With the joints of the last
+    // drawn frame Mario went back and forth in the run to the castle (owner, CIA 0.25.41).
+    bool hasMarioPositionJoint3DS(const LiveActor* pActor) {
+        const JUTNameTab* names = MR::getJ3DModel(pActor)->getModelData()->getJointName();
+        return names->getIndex("MarioPosition") >= 0;
     }
 }  // namespace
 #endif
@@ -224,7 +227,8 @@ void LiveActor::calcAnmMtx() {
     // (Dino Piranha's tail nodes take their joints' places and directions; with them a loop or two
     // old the tail shook and stretched, CIA 0.19.10).
     if (gRvl3DSSkipJointCalc && (mCollisionParts == nullptr || mModelManager->mXanimePlayer == nullptr) && !hasJointCallBack3DS(this) &&
-        !hasValidJointAttackSensor3DS(this) && mModelManager->calcAnimSkipped()) {
+        !hasValidJointAttackSensor3DS(this) && !hasMarioPositionJoint3DS(this) &&
+        mModelManager->calcAnimSkipped()) {
         return;
     }
 #endif

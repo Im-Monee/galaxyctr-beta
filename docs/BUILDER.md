@@ -1,68 +1,121 @@
 # The Builder
 
 The builder turns your disc image into everything the 3DS needs and copies it to the SD card.
-It is one program per system, downloaded from [Releases](../../../releases/latest).
+It is one program per system, downloaded from [Releases](../../../releases/latest). It makes the
+game for the New 3DS or for the Old 3DS, and asks which one at every build.
 
 It opens a window: a start page, *Settings*, the build with its 6 steps, its progress and
 everything it says, and a last page that says how it ended. Its questions open small dialogs
-with the matching picker (a file, a folder, the SD card's drive). When the system asks for less
-motion, its background and effects stand still. Without a display, or with
-`--console`, it asks the same questions in a terminal. The window is
+with the matching buttons or picker (a file, a folder, the SD card's drive). Without a display, or
+with `--console`, it asks the same questions in a terminal. The window is
 [`builder_window.py`](../tools/beta/builder_window.py), drawn with Qt (PySide6).
+
+## New 3DS or Old 3DS
+
+At every build a small window asks which console the game is for, with a button for each. The
+answer is not saved, because each console needs its own CIA files.
+
+| | New 3DS | Old 3DS |
+|---|---|---|
+| **For** | New 3DS, New 3DS XL, New 2DS XL | Old 3DS, Old 3DS XL, 2DS |
+| **CIA files** | `GalaxyCTR-New3DS.cia` | `GalaxyCTR-Old3DS-1-game.cia` and `GalaxyCTR-Old3DS-2-start.cia`, install both |
+| **Movies** | converted and copied | left out, so the build is shorter |
+| **Other game files** | the same | the same |
+
+An Old 3DS shows 2 icons in the HOME Menu. Open *Super Mario Galaxy*, which restarts the console
+into the game. The other one, *DO NOT DELETE OR OPEN*, is the game itself. It has to stay installed,
+and opening it crashes the HOME Menu ([why](DETAILS.md#11-new-3ds-and-old-3ds)).
+
+With the kept game files, both versions come from the same folder. The disc image is not needed
+again. After an Old 3DS build the converted movies wait beside the game, and the next New 3DS build
+takes them back. If a release changed the version of the game files in between, they are converted
+again. The folder holds the CIA files of the last build only.
+
+The copy to the 3DS deletes from `cias/` the CIA files of the other console and of older releases,
+so you cannot install the wrong one.
 
 ## The Game's Look
 
-On the first start, before anything else, Windows' own file dialog asks for your disc image,
-and a small window reads it once. That window appears, in the game's look, as soon as the game's
-layouts have come out of the disc (a few seconds), and the update check and everything after it
-wear the game's own look too. When the builder already knows the disc, it does not ask. From the disc it takes
-the game's own layouts, font, menu sounds, music, particle effects, the GalaxySky, CometNearOrbitSky and PowerStarHalo models. The window then draws them as
-the game does. Each button is the game's own: its panes in the same order (the shadow, the frame,
-the face, the text, the shine), its size, and its animations and sounds when the pointer comes on
-it, leaves it and presses it. Every button casts the same shadow, the one of the galaxy's Start
-button, as all the buttons of one game screen do. The steps of a build show the pause menu's star places: an empty
-dark place until the step is done, then the star on it, and the running step spins the star
-the game shows while it saves, once the build is at work (not while a question waits for
-you). A step that fails shows the same red "no" sign as a stopped build. The name of the
-page is at the top left on the same plate as the main menu's notes, with Mario's head. Every graphic, colour and animation comes from the game, as it
-is: the game's sky behind every page, the font of its messages, the Mii screen's page counter
-for short words, fields and choices. The panels and the questions are the
-game's system window, the one that asks to create a new save file: its frame and shadow, its
-text colour, and the striped dimming behind it. The choice of keeping the game files, and the
-number of FTP connections in the copy's window, move with the Mii screen's blue arrows, one step a press, with their
-animations and page sound. A
-finished build shows the Power Star with the sound of a star collected. A stopped one shows
-the camera's red "no" sign with the sound of the file select's refused choice. Both pages lead back to the main menu with the same
-button. The Comet Observatory's music, from the disc too, plays behind every page. The
-small button in the top right corner pauses it, and it goes on from the same moment. That
-button is the pause menu's button for Luigi's letter, with the music note of the game's
-message font in place of the letter, drawn as the letter is, and while the music is off
-the camera's small red "no" sign on its corner, moving with the button. The same
-button with the font's open hand chooses a file or a folder. Short messages come up from
-the bottom of the window in the game's system window, and in *Settings* they stay between
-*Back* and *Save*. The mouse
-pointer is the game's pointing hand, as in its menus. Behind the logo on the main menu
-shines the PowerStarHalo, the light the game shows where a Power Star is while the camera
-is still far from it, fading in with its own animation, its glow flickering as in the game. The window opens on the game's
-title screen: its sky with the comet, its small shooting stars and the planet, the logo with its animations and
-lights, and its music. Where the game asks to press A and B, it asks to press the Space bar,
-and that leads to the main menu, each of its parts coming in from its own side. The button at the bottom of the main menu goes back to the title
-screen: the parts of the menu leave the way they came, while the music fades, and the title
-screen starts again from the beginning with its music. The title screen's sky stays behind
-every page and keeps turning, also when the title screen comes back. When Windows' Animation effects setting is off, the window stands still, its sky
-too, and the main menu says so with a button that turns the setting back on. Everything
-moves again at once. Settings has a General part, a Video part and a Save data part, the Video one with the frame rate (60 by default, the
-screen's own, a number up to 240, or no limit), VSync, which graphics card draws the window
-on a computer with 2, the motion (follow the system, always or still) and a frame rate
-counter. The game's own frames stay 60 a second, as in the game, and past 60 its layouts are
-drawn in between, so the title screen and the buttons move smoothly at any rate. Everything is kept in
-`GalaxyCTR-game-ui`, in your user settings folder (see [Your Settings](#your-settings)), on your
-computer only. Nothing of the game is in the builder or this repository. Every file of it is
-checked at each start: if one was changed (a texture drawn over, for example) or deleted, the
-builder makes the whole set again from your disc. Changed graphics are not used. You can choose *Later* and build straight away. The build reads the
-disc anyway and makes them too. The builder needs OpenGL 2.1 or newer, for the window and for the 3DS loading screen. Without it a message says how to install it on your system (the graphics driver on Windows, Mesa on Linux, 3D acceleration in a virtual machine) and the builder does not start. The build runs in a
-process of its own, below normal priority, so the window, its sky and its music stay smooth
-while the game files are converted.
+The window looks like the game, and everything in it comes from your own disc. Nothing of the
+game is in the builder or this repository. Every graphic, colour and animation is used as it is.
+
+**The first start.** Before anything else, your system's file dialog asks for your disc image, and
+a small window reads it once. That window appears in the game's look as soon as the game's layouts
+have come out of the disc, after a few seconds. The update check and everything after it wear the
+same look. When the builder already knows the disc, it does not ask. You can choose *Later* and
+build straight away. The build reads the disc anyway and makes the graphics too.
+
+**What it takes from the disc.** The game's layouts, font, menu sounds, music and particle effects,
+and the GalaxySky, CometNearOrbitSky and PowerStarHalo models. The window then draws them as the
+game does.
+
+**The title screen.** The window opens on the game's title screen: its sky with the comet, its
+small shooting stars and the planet, the logo with its animations and lights, and its music. Where
+the game asks to press A and B, it asks to press the Space bar. That leads to the main menu, and
+each of its parts comes in from its own side.
+
+**The main menu.** Behind the logo shines the PowerStarHalo, the light the game shows where a Power
+Star is while the camera is still far from it. It fades in with its own animation, and its glow
+flickers as in the game. The button at the bottom goes back to the title screen. The parts of the
+menu leave the way they came while the music fades, and the title screen starts again from the
+beginning. Its sky stays behind every page and keeps turning.
+
+**Buttons.** Each button is the game's own. Its panes are in the same order (the shadow, the frame,
+the face, the text, the shine), and it has the game's size. It plays its animations and sounds when
+the pointer comes on it, leaves it and presses it. Every button casts the shadow of the galaxy's
+Start button, as all the buttons of one game screen do. The mouse pointer is the game's pointing
+hand.
+
+**Panels, questions and messages.** They are the game's system window, the one that asks to create
+a new save file, with its frame, its shadow, its text colour and the striped dimming behind it.
+Short messages come up from the bottom of the window in the same style. In *Settings* they stay
+between *Back* and *Save*. Words are in the font of the game's messages. Short words, fields and
+choices use the Mii screen's page counter. The name of the page is at the top left, on the same
+plate as the main menu's notes, with Mario's head.
+
+**Choices.** The choice of keeping the game files and the number of FTP connections move with the
+Mii screen's blue arrows, 1 step a press, with their animations and page sound. A button with the
+font's open hand chooses a file or a folder.
+
+**The steps of a build.** They are the pause menu's star places: an empty dark place until the step
+is done, then the star on it. While the build is at work, the running step spins the star the game
+shows while it saves. It does not spin while a question waits for you. A step that fails shows the
+same red "no" sign as a stopped build.
+
+**The end of a build.** A finished build shows the Power Star with the sound of a star collected. A
+stopped one shows the camera's red "no" sign with the sound of the file select's refused choice.
+Both pages lead back to the main menu with the same button.
+
+**Music.** The Comet Observatory's music plays behind every page. The small button in the top right
+corner pauses it, and it goes on from the same moment. That button is the pause menu's button for
+Luigi's letter, with the music note of the game's message font in place of the letter. While the
+music is off, the camera's small red "no" sign is on its corner and moves with the button.
+
+**Motion.** When the system asks for less motion (on Windows, the *Animation effects* setting), the
+window and its sky stand still. The main menu then says so, with a button that turns the setting
+back on in Windows. Everything moves again at once.
+
+**Settings.** They have 3 parts: *General*, *Video* and *Save data*. *Video* holds:
+
+- the frame rate: 60 by default, or 30, 120, 144, 165, 240, the screen's own, or no limit
+- VSync
+- which graphics card draws the window, on a computer with 2
+- the motion: follow the system, always or still
+- a frame rate counter
+
+The game's own frames stay 60 a second. Past 60 its layouts are drawn in between, so the title
+screen and the buttons move smoothly at any rate.
+
+**Where it is kept.** In `GalaxyCTR-game-ui`, in your user settings folder (see
+[Your Settings](#your-settings)), on your computer only. Every file of it is checked at each start.
+If one was changed (a texture drawn over, for example) or deleted, the builder makes the whole set
+again from your disc. Changed graphics are not used.
+
+**What it needs.** OpenGL 2.1 or newer, for the window and for the 3DS loading screen. Without it a
+message says how to install it on your system (the graphics driver on Windows, Mesa on Linux, 3D
+acceleration in a virtual machine) and the builder does not start. The build runs in a process of
+its own, below normal priority, so the window, its sky and its music stay smooth while the game
+files are converted.
 
 | File | What it does |
 |---|---|
@@ -85,12 +138,13 @@ while the game files are converted.
 | Step | What it does | Source code |
 |---|---|---|
 | Update | Checks GitHub for a newer release. If there is one, downloads its source code and port program into `GalaxyCTR-Builder-files`. Without internet, uses the newest copy it already has. | [`launcher.py`](../tools/beta/launcher.py) |
+| Console | Asks at every build whether the game is for a New 3DS or an Old 3DS. The answer decides the CIA files and whether the movies are converted ([details](#new-3ds-or-old-3ds)). | `ask_console`, `CONSOLES` |
+| Settings | Asks once whether to keep the game files between builds, and saves the answer in `settings.txt`. | `ask_keep_files`, `Settings` |
 | 1. Disc image | Asks for the disc image, in any format [nod-rs](https://github.com/encounter/nod-rs) reads (ISO, WBFS, RVZ and others). Checks that it is *Super Mario Galaxy*, USA, revision 0. An image that cannot be read yet is named as such: one still being copied or unpacked, an incomplete ISO, or one a cloud folder such as OneDrive keeps online. | `choose_disc`, `read_disc_info`, `disc_not_ready` |
 | 2. Extracting | Checks the free space, extracts the disc and checks that `main.dol` is the original (SHA-1). Takes the HOME Menu icon and banner from the game's own save icon. | `extract_disc`, `make_icon_and_banner` |
-| 3. Converting | First the sounds, into the 3DS sound formats (`smg/files/NW4C`, with [pysar-core](https://github.com/Ogu-99/pysar_backend), about 10 minutes, once with the kept files). Then the game files: byte order, textures, models, music, movies (H.264, with FFmpeg, downloaded if missing), the game data inside `main.dol`, and the SD file cache. The longest step. | `convert_audio`, which runs [`nw4c_audio.py`](../tools/3ds/nw4c_audio.py), and `convert_files`, which runs [`convert_smg_files.py`](../tools/3ds/convert_smg_files.py) |
-| 4. Building the CIA | Makes the icon and banner with bannertool, then the CIA with makerom from the port's program. | `make_cia`, [`cia_showcase.rsf`](../tools/3ds/cia_showcase.rsf) |
-| Settings | Asks once whether to keep the game files between builds, and saves the answer in `settings.txt`. | `ask_keep_files`, `Settings` |
-| 5. Copying to the 3DS | Says the build is complete and asks whether to copy now. Then asks how: over Wi-Fi with FTP (the address an FTP app on the 3DS shows, as `ip:port`, and how many files to send at once, 1 to 10, 5 by default) or to the SD card in this computer (its drive letter). Replaces the game files in `smg/` and deletes only the ones the new build no longer uses (on a card in this computer, the files already there unchanged are not copied again), **keeps your saves** (`smg/nand`), copies the CIA to `cias/GalaxyCTR.cia`, and warns if the sound firmware is missing. If you copy later, it prints the steps to do it by hand and saves them in `install_guide.txt`. | `copy_now`, `copy_over_ftp`, `ftp_parallel`, `choose_sd_card`, `copy_to_sd`, `write_install_guide` |
+| 3. Converting | First the sounds, into the 3DS sound formats (`smg/files/NW4C`, with [pysar-core](https://github.com/Ogu-99/pysar_backend), about 10 minutes, only the first time with the kept files). Then the game files: byte order, textures, models, music, movies (H.264, with FFmpeg, downloaded if missing, only for a New 3DS), the game data inside `main.dol`, and the SD file cache. The longest step. | `convert_audio`, which runs [`nw4c_audio.py`](../tools/3ds/nw4c_audio.py), and `convert_files`, which runs [`convert_smg_files.py`](../tools/3ds/convert_smg_files.py) |
+| 4. Building the CIA | Makes the icon and banner with bannertool, then the CIA with makerom from the port's program. The New 3DS gets 1 CIA file, the Old 3DS gets 2. | `make_cias`, `console_rsf`, [`cia_showcase.rsf`](../tools/3ds/cia_showcase.rsf) |
+| 5. Copying to the 3DS | Says the build is complete and asks whether to copy now. Then asks how: over Wi-Fi with FTP (the address an FTP app on the 3DS shows, as `ip:port`, and how many files to send at once, 1 to 10, 5 by default) or to the SD card in this computer (its drive letter). Replaces the game files in `smg/` and deletes only the ones the new build no longer uses (on a card in this computer, the files already there unchanged are not copied again), **keeps your saves** (`smg/nand`), copies the CIA files to `cias/` and deletes there the ones of the other console and of older releases, and warns if the sound firmware is missing. If you copy later, it prints the steps to do it by hand and saves them in `install_guide.txt`. | `copy_now`, `copy_over_ftp`, `ftp_parallel`, `choose_sd_card`, `copy_to_sd`, `write_install_guide` |
 | 6. Cleaning up | Deletes the temporary folder, also when a step failed. It keeps the folder when you copy later, or when you chose to keep the game files. | `build` |
 
 Steps 1 to 6 are in [`galaxyctr_builder.py`](../tools/beta/galaxyctr_builder.py). The last
@@ -110,8 +164,10 @@ On the SD card, the builder writes only these, and leaves everything else as it 
 | `smg/port/` | the game data that is inside `main.dol` on the disc |
 | `smg/cache/` | the file cache, so the game finds its files faster |
 | `smg/loading/` | the loading screen shown before the title screen |
-| `smg/files_version.txt` | which version of the converted files this is, written last |
-| `cias/GalaxyCTR.cia` | the game, to install with FBI |
+| `smg/files_version.txt` | which version of the converted files this is |
+| `smg/galaxyctr_files.txt` | the list of the files copied, so the next copy over FTP does not look through every folder. Written last. |
+| `cias/GalaxyCTR-New3DS.cia` | on a New 3DS: the game, to install with FBI |
+| `cias/GalaxyCTR-Old3DS-1-game.cia`, `cias/GalaxyCTR-Old3DS-2-start.cia` | on an Old 3DS: the game and the title that starts it, to install both with FBI |
 
 `smg/nand/` holds your saves and `smg/log.txt` the game's log. A build never touches them.
 Only the Save File Converter writes there, when you ask (see [Bringing Your Wii Save](#bringing-your-wii-save)).
@@ -121,8 +177,8 @@ On the computer:
 | On the computer | What it is |
 |---|---|
 | your user settings folder (see below) | `settings.txt`, the game's look (`GalaxyCTR-game-ui`) and the release in use (`GalaxyCTR-Builder-files`) |
-| the kept files' folder (`GalaxyCTR-files` by default) | only with `keep_files = yes`: `original/` (the disc as extracted), `game/` (the converted game) and the CIA |
-| a temporary folder | without `keep_files`: the same, deleted at the end |
+| the kept files' folder (`GalaxyCTR-files` by default) | only with `keep_files = yes`: `original/` (the disc as extracted), `game/` (the converted game), the CIA files of the last build, and `movies-<version>/` (the converted movies, kept aside after an Old 3DS build) |
+| a temporary folder | without `keep_files`: the disc, the converted game and the CIA files. Deleted at the end, unless you copy later. |
 | next to the builder | `install_guide.txt`, only when you copy later |
 | your user folder | `galaxyctr-builder-log.txt`, the log of the last run |
 
@@ -130,7 +186,7 @@ On the computer:
 
 | File | |
 |---|---|
-| `settings.txt` | your answers: `keep_files` (yes or no), `work_folder` (where the kept files are), `ftp_address`, `ftp_connections` (1 to 10, 5 when missing, the last number chosen in the FTP copy's window), `last_sd_letter`, and `remember_window` (yes or no) with `window_geometry` (where the window was left: its position, its size as you dragged its borders, whether it was maximized, and the screen). Change them in *Settings* (the FTP connections in the copy's window), edit the file, or delete it to be asked again. |
+| `settings.txt` | your answers: `keep_files` (yes or no), `work_folder` (where the kept files are), `disc_image` (the disc image chosen last), `look_disc` (the disc the game's look was made from), `ftp_address`, `ftp_connections` (1 to 10, 5 when missing, the last number chosen in the FTP copy's window), `last_sd_letter`, and `remember_window` (yes or no) with `window_geometry` (where the window was left: its position, its size as you dragged its borders, whether it was maximized, and the screen). The *Video* settings are here too. The console is not, because the builder asks for it every time. Change them in *Settings* (the FTP connections in the copy's window), edit the file, or delete it to be asked again. |
 | `install_guide.txt` | the steps to copy the files by hand, when you chose to copy later. It is the only file made next to the builder. |
 
 Everything else the builder keeps is in your user settings folder (`%APPDATA%\GalaxyCTR` on
@@ -140,7 +196,7 @@ Windows, `~/Library/Application Support/GalaxyCTR` on macOS, `~/.config/GalaxyCT
 there. What an older builder left next to the program is moved there the first time.
 
 You can edit `settings.txt`, but each line must be a comment (starting with `#`), empty, or
-`name = value` with a name from the list above (or one of the graphics settings) written once,
+`name = value` with a name from the list above (or one of the *Video* settings) written once,
 and a value of the right kind: `yes` or `no`, a full path with its brackets closed, an address
 such as `192.168.1.10:5000`, a number from 1 to 10, a single letter. If any line is wrong, the
 builder empties the file at once, before it asks anything, and asks its questions again.
@@ -153,8 +209,9 @@ refuses some connections, the builder carries on with the ones it accepted.
 With `keep_files = yes` the builder keeps the extracted disc and the converted game in a folder
 you choose the first time (by default `GalaxyCTR-files`, next to the disc image). The next builds
 do not ask for the disc image again, and they convert only the files a new release changes, so they
-are much faster. The folder takes about 5 GB, and up to 9 GB while converting: the builder checks
-the free space on its drive before it starts.
+are much faster. The same folder serves the New 3DS and the Old 3DS
+([details](#new-3ds-or-old-3ds)). It takes about 5 GB, and up to 9 GB while converting. The builder
+checks the free space on its drive before it starts.
 
 ## Bringing Your Wii Save
 
@@ -170,7 +227,7 @@ with a save manager instead.
 ## Running It on macOS
 
 Download `GalaxyCTR-Builder-macos-arm64.zip` (Apple silicon) or `GalaxyCTR-Builder-macos-x86_64.zip`
-(Intel) and open it: it holds the app *GalaxyCTR Builder*. You can move the app to *Applications*
+(Intel) and unzip it. It holds the app *GalaxyCTR Builder*. You can move the app to *Applications*
 or keep it in a folder of its own. The install guide is saved next to it.
 
 The app is not signed with an Apple developer account, so macOS stops it the first time. Open
@@ -205,8 +262,12 @@ downloading it again.
 Only a change to the launcher or to the helper programs needs a new download of the builder
 program. The builder then tells you so, with the link.
 
+**From 0.25.0 to 0.26.0.** The 0.25.0 builder updates itself, with no new program to download. If
+you kept the game files, the first update converts some models again, among them the planets. The
+CIA files have new names. The copy deletes the old `GalaxyCTR.cia` from `cias/`. Your saves stay.
+
 A builder program from before the window (the first releases, which ran in a terminal) replaces
-itself: it downloads the new program for your system, puts it in its own place under the same
+itself. It downloads the new program for your system, puts it in its own place under the same
 name, starts it and closes. If that fails, it builds in the terminal as before and gives the
 link. How this works inside is in [DETAILS.md](DETAILS.md#8-the-builder-and-its-updates).
 

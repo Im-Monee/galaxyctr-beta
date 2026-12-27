@@ -525,7 +525,9 @@ void StarPointerLayout::tearDownHide() {
 void StarPointerLayout::calcAnim() {
     LayoutActor::calcAnim();
     mCommandStream->calcAnim();
+#ifndef __3DS__  // 3DS: the 1P and 2P tags show with 2 remotes only, so they are left out
     mNumber->calcAnim();
+#endif
 }
 
 void StarPointerLayout::draw() const {
@@ -541,7 +543,9 @@ void StarPointerLayout::draw() const {
 
     drawDecoration();
     LayoutActor::draw();
+#ifndef __3DS__  // 3DS: no 1P and 2P tags (calcAnim, above)
     mNumber->draw();
+#endif
 }
 
 void StarPointerLayout::drawDecoration() const {
@@ -558,7 +562,9 @@ void StarPointerLayout::drawDecoration() const {
 
 void StarPointerLayout::control() {
     mAppearTime++;
+#ifndef __3DS__  // 3DS: no 1P and 2P tags (calcAnim, above)
     mNumber->movement();
+#endif
     MR::convertPaneLocalPosToScreenPos(&mPosition, MR::getRootPane(this), TVec2f(0.0f, 0.0f));
 
     if (isNerve(GET_NERVE(StarPointerLayout, HostTypeNrvNotConnected))) {

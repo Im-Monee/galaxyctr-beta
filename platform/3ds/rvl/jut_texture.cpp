@@ -33,13 +33,14 @@ namespace {
         TF_CMPR = 0xE,
     };
 
-    struct CacheEntry {
+    // One cache line: a lookup reads one entry, and marks it used.
+    struct alignas(32) CacheEntry {
         const ResTIMG* timg;
         const void* pixels;
         const void* palette;
-        u32 format;
-        u32 paletteFormat;
-        u32 mode;
+        u16 format;
+        u8 paletteFormat;
+        u8 mode;
         u32 age;
         unsigned long frame;  // hostGfxFrameId of its last use
         void* handle;
@@ -89,13 +90,21 @@ namespace {
 
     void rememberCached(const CacheEntry& e);
 
-    CacheEntry* findCached(const void* timg, const void* pixels, const void* palette, u32 format, u32 paletteFormat, u32 mode) {
+    // By the index alone: the scan below also finds an entry its slots have lost.
+    CacheEntry* findIndexed(const void* timg, const void* pixels, const void* palette, u32 format, u32 paletteFormat, u32 mode) {
         const u32 slot = cacheSlot(timg, pixels, mode);
         for (u32 k = 0; k < kCacheProbes; k++) {
             const u32 known = sCacheIndex[(slot + k) & kCacheIndexMask];
             if (known != 0 && cacheMatches(sCache[known - 1], timg, pixels, palette, format, paletteFormat, mode)) {
                 return &sCache[known - 1];
             }
+        }
+        return nullptr;
+    }
+
+    CacheEntry* findCached(const void* timg, const void* pixels, const void* palette, u32 format, u32 paletteFormat, u32 mode) {
+        if (CacheEntry* entry = findIndexed(timg, pixels, palette, format, paletteFormat, mode)) {
+            return entry;
         }
         for (u32 i = 0; i < kCacheEntries; i++) {
             if (cacheMatches(sCache[i], timg, pixels, palette, format, paletteFormat, mode)) {
@@ -183,22 +192,32 @@ namespace {
     // cache filled the linear heap within a few seconds of Good Egg (CIA 0.10.14) and textures
     // made later failed: HUD parts and others drawn white, black or not at all.
     const unsigned long kLinearReserve = 1536 * 1024;
+    const unsigned long kLinearFloor = 512 * 1024;
+    const unsigned long kIdleFrames = 30;
 
-    // Largest side kept for a texture. Model and effect textures are halved down to 128 (the top
-    // screen is 400x240); layout and font images keep theirs, up to the GPU's 1024: font sheets
-    // (1024x256) at 128 left the text unreadable and blurred (CIA 0.10.15).
-    const u32 kModelTextureLimit = 128;
-    // A quarter of the memory where the linear heap is 22 MB instead of 32 (Old 3DS).
-    const u32 kModelTextureLowLimit = 64;
+    // Largest side kept for a texture. Model and effect textures decoded here are halved down to 64
+    // (the top screen is 400x240, and the converted ones keep up to 128). Layout and font images
+    // keep theirs, up to the GPU's 1024: font sheets (1024x256) at 128 left the text unreadable
+    // and blurred (CIA 0.10.15).
+    const u32 kModelTextureLimit = 64;
     const u32 kLayoutTextureLimit = 1024;
 
-    // Frees at once the least recently used cached texture the GPU no longer reads (last used in a
-    // frame it has finished). Returns false when there is none.
-    bool evictFinishedTexture() {
+    // The same of the video memory (host/gfx.c, "Textures in the video memory").
+    const unsigned long kVideoReserve = 1024 * 1024;
+
+    // Frees at once the least recently used cached texture in a memory that the GPU no longer
+    // reads (last used in a frame it has finished, and idleFrames before that). False when there
+    // is none.
+    bool evictFinishedTexture(unsigned long idleFrames = 0, int place = HOST_TEXTURE_MAIN) {
         CacheEntry* oldest = nullptr;
+        if (idleFrames == 0) {
+            hostGfxWaitForGpu();  // the last frame's too
+        }
         const unsigned long completed = hostGfxCompletedFrameId();
         for (CacheEntry& entry : sCache) {
-            if (entry.handle != nullptr && entry.frame <= completed && (oldest == nullptr || entry.age < oldest->age)) {
+            if (entry.handle != nullptr && entry.frame + idleFrames <= completed &&
+                (oldest == nullptr || entry.age < oldest->age) &&
+                hostGfxTexturePlace(entry.handle) == place) {
                 oldest = &entry;
             }
         }
@@ -208,6 +227,26 @@ namespace {
         hostGfxTextureDestroyNow(oldest->handle);
         oldest->handle = nullptr;
         return true;
+    }
+
+    // ##########################################################################################
+    // # Which textures leave                                                                   #
+    // #                                                                                        #
+    // # Under kLinearReserve only textures not drawn for kIdleFrames drawn frames leave, and   #
+    // # under kLinearFloor any the GPU has finished with. Every finished one used to leave     #
+    // # under the reserve, the last frame's too: where a scene's own textures fill the memory  #
+    // # past it (the festival on an Old 3DS, 1.0 MB free), each new texture threw out all the  #
+    // # others, and they were decoded again as they were drawn: up to 182 decodes in 100       #
+    // # loops, and frames of 200 to 285 ms (CIA 0.25.44).                                      #
+    // ##########################################################################################
+    void makeTextureRoom() {
+        while (hostGfxLinearFree() < kLinearReserve && evictFinishedTexture(kIdleFrames)) {
+        }
+        while (hostGfxLinearFree() < kLinearFloor && evictFinishedTexture()) {
+        }
+        while (hostGfxVideoFree() < kVideoReserve &&
+               evictFinishedTexture(kIdleFrames, HOST_TEXTURE_VIDEO)) {
+        }
     }
 
     // ##############################################################################################
@@ -359,11 +398,35 @@ namespace {
         }
     }
 
+    // An I8 image of whole tiles at half its size, in one reading: the same texels as decodeImage
+    // and one turn of fitImage. The snow of a planet changes such an image at every step.
+    void decodeHalfI8(const u8* src, u32 width, u32 height, u32* dst) {
+        const u32 half = width / 2;
+        for (u32 y = 0; y < height; y += 4, dst += 2 * half) {
+            for (u32 x = 0; x < half; x += 4, src += 32) {
+                for (u32 k = 0; k < 4; k++) {
+                    const u8* p = src + 2 * k;
+                    dst[x + k] = ((p[0] + p[1] + p[8] + p[9] + 2) >> 2) * 0x01010101u;
+                    dst[x + k + half] = ((p[16] + p[17] + p[24] + p[25] + 2) >> 2) * 0x01010101u;
+                }
+            }
+        }
+    }
+
     // Decodes the image into sDecoded, at half size as many times as the scratch needs; width and
-    // height become the decoded size.
-    void decodeToScratch(const u8* src, u32& width, u32& height, u32 format, const u8* palette, u32 paletteFormat) {
+    // height become the decoded size. limit: the largest side fitImage will leave.
+    void decodeToScratch(const u8* src, u32& width, u32& height, u32 format, const u8* palette, u32 paletteFormat,
+                         u32 limit = 1024) {
         const u64 start = hostGetTick();
         sDecodes++;
+        if (format == TF_I8 && (width > limit || height > limit) && width > 8 && height > 8 &&
+            width % 8 == 0 && height % 4 == 0 && width * height <= kScratchTexels) {
+            decodeHalfI8(src, width, height, sDecoded);
+            width /= 2;
+            height /= 2;
+            sDecodeTicks += hostGetTick() - start;
+            return;
+        }
         u32 shift = 0;
         while ((((width + (1u << shift) - 1) >> shift) * ((height + (1u << shift) - 1) >> shift)) > kScratchTexels) shift++;
         decodeImage(src, width, height, format, palette, paletteFormat, sDecoded, shift);
@@ -435,11 +498,10 @@ namespace {
         f32 minLod, maxLod, lodBias;
     };
     static_assert(sizeof(TexObj3DS) <= sizeof(GXTexObj), "TexObj3DS must fit in a GXTexObj");
-    // Uploads sDecoded, keeping kLinearReserve free and evicting finished textures when the
+    // Uploads sDecoded after makeTextureRoom, evicting finished textures when the
     // upload does not fit.
     void* createTexture(u32 width, u32 height, u32 potWidth, u32 potHeight, u32 mode) {
-        while (hostGfxLinearFree() < kLinearReserve && evictFinishedTexture()) {
-        }
+        makeTextureRoom();
         for (;;) {
             void* handle = hostGfxTextureCreate(reinterpret_cast<const unsigned long*>(sDecoded), width, height, potWidth, potHeight,
                                                 mode & 3, (mode >> 2) & 3, (mode >> 4) & 1, (mode >> 5) & 1);
@@ -455,8 +517,7 @@ namespace {
     void* createNativeTexture(const void* image, u32 format, u32 width, u32 height, u32 mode) {
         const u64 start = hostGetTick();
         sDecodes++;
-        while (hostGfxLinearFree() < kLinearReserve && evictFinishedTexture()) {
-        }
+        makeTextureRoom();
         void* handle;
         do {
             handle = hostGfxTextureCreateNative(image, format - kNativeFormatFirst, width, height, mode & 3, (mode >> 2) & 3, (mode >> 4) & 1,
@@ -518,8 +579,7 @@ namespace {
         sDecodeTicks += hostGetTick() - start;
         const f32 bias = timg->mLodBias * 0.01f + kScreenLodBias;
         const bool mipLinear = timg->mMinType == GX_NEAR_MIP_LIN || timg->mMinType == GX_LIN_MIP_LIN;
-        while (hostGfxLinearFree() < kLinearReserve && evictFinishedTexture()) {
-        }
+        makeTextureRoom();
         void* handle;
         do {
             handle = hostGfxTextureCreateMipmap(reinterpret_cast< const unsigned long* >(sDecoded), timg->mWidth >> skip, timg->mHeight >> skip,
@@ -803,12 +863,14 @@ void* rvl3DSGetJUTTexture(const JUTTexture* texture) {
     } else {
         const u8* paletteBytes = indexed ? reinterpret_cast<const u8*>(paletteData) : nullptr;
         u32 decodedWidth = width, decodedHeight = height;
-        decodeToScratch(reinterpret_cast<const u8*>(address), decodedWidth, decodedHeight, format, paletteBytes, paletteFormat);
+        const u32 limit = kModelTextureLimit;
+        decodeToScratch(reinterpret_cast<const u8*>(address), decodedWidth, decodedHeight, format, paletteBytes, paletteFormat,
+                        limit);
         u32 potWidth = 8, potHeight = 8;
         while (potWidth < decodedWidth) potWidth <<= 1;
         while (potHeight < decodedHeight) potHeight <<= 1;
         u32 uploadWidth = decodedWidth, uploadHeight = decodedHeight;
-        fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, hostLowMemory() ? kModelTextureLowLimit : kModelTextureLimit);
+        fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, limit);
         handle = createTexture(uploadWidth, uploadHeight, potWidth, potHeight, mode);
     }
     if (handle == nullptr) return nullptr;
@@ -951,9 +1013,28 @@ void rvl3DSDumpJUTTextureCapture(const JUTTexture* texture, const char* path) {
     }
 }
 
+// The images of the captures there are, made again when sCaptureEpoch changes: every texture of
+// every native draw asks for its capture, few have one, and sCaptures spans 36 cache lines.
+static const void* sCaptureImages[32];
+static u32 sCaptureImageCount, sCaptureImagesEpoch = ~0u;
+
 void* rvl3DSGetNativeTIMGCapture(const ResTIMG* timg, f32* coeffs) {
     if (timg == nullptr) return nullptr;
     const u8* image = reinterpret_cast<const u8*>(timg) + (timg->mImageDataOffset ? timg->mImageDataOffset : 0x20);
+    if (sCaptureImagesEpoch != sCaptureEpoch) {
+        sCaptureImagesEpoch = sCaptureEpoch;
+        sCaptureImageCount = 0;
+        for (const CaptureEntry& capture : sCaptures) {
+            if (capture.handle != nullptr) {
+                sCaptureImages[sCaptureImageCount++] = capture.image;
+            }
+        }
+    }
+    u32 found = 0;
+    while (found < sCaptureImageCount && sCaptureImages[found] != image) {
+        found++;
+    }
+    if (found == sCaptureImageCount) return nullptr;
     // By the image kept at the capture (the texture itself may be gone) and the TIMG's size and
     // format, as captureMatches.
     for (const CaptureEntry& capture : sCaptures) {
@@ -973,18 +1054,23 @@ void* rvl3DSGetNativeTIMGTexture(const ResTIMG* timg) {
     const u8* image = reinterpret_cast<const u8*>(timg) + (timg->mImageDataOffset ? timg->mImageDataOffset : 0x20);
     const u32 address = reinterpret_cast<u32>(image);
     const bool indexed = format == TF_C4 || format == TF_C8 || format == TF_C14X2;
-    const bool native = isNativeFormat(format);
-    if (native ? !validNativeImage(address, format, width, height) : !validImage(address, format, width, height)) return nullptr;
-    const u8* palette = nullptr;
-    const u32 paletteBytes = static_cast<u32>(timg->mPaletteNum) * sizeof(u16);
-    if (indexed) {
-        if (timg->mPaletteDataOffset == 0 || timg->mPaletteNum == 0) return nullptr;
-        palette = reinterpret_cast<const u8*>(timg) + timg->mPaletteDataOffset;
-        if (!hostIsValidRange(reinterpret_cast<u32>(palette), paletteBytes)) return nullptr;
-    }
+    const u8* palette = indexed ? reinterpret_cast<const u8*>(timg) + timg->mPaletteDataOffset : nullptr;
     const u32 paletteFormat = indexed ? timg->mPaletteFormat : 0;
 
     const u32 mode = (timg->mWrapS & 3) | ((timg->mWrapT & 3) << 2) | ((timg->mMagType & 1) << 4) | ((timg->mMinType & 1) << 5);
+    // Before the checks: an image in the cache passed them when it was decoded.
+    if (CacheEntry* entry = findIndexed(timg, image, palette, format, paletteFormat, mode)) {
+        entry->age = ++sTextureUse;
+        entry->frame = hostGfxFrameId();
+        return entry->handle;
+    }
+    const bool native = isNativeFormat(format);
+    if (native ? !validNativeImage(address, format, width, height) : !validImage(address, format, width, height)) return nullptr;
+    if (indexed) {
+        const u32 paletteBytes = static_cast<u32>(timg->mPaletteNum) * sizeof(u16);
+        if (timg->mPaletteDataOffset == 0 || timg->mPaletteNum == 0) return nullptr;
+        if (!hostIsValidRange(reinterpret_cast<u32>(palette), paletteBytes)) return nullptr;
+    }
     if (CacheEntry* entry = findCached(timg, image, palette, format, paletteFormat, mode)) {
         entry->age = ++sTextureUse;
         entry->frame = hostGfxFrameId();
@@ -1006,16 +1092,18 @@ void* rvl3DSGetNativeTIMGTexture(const ResTIMG* timg) {
     u32 skip, levels;
     if (native) {
         handle = createNativeTexture(image, format, width, height, mode);
-    } else if (mipmapLevels(timg, address, hostLowMemory() ? kModelTextureLowLimit : kModelTextureLimit, skip, levels)) {
+    } else if (mipmapLevels(timg, address, kModelTextureLimit, skip, levels)) {
         handle = createMipmapTexture(timg, image, skip, levels, mode);
     } else {
         u32 decodedWidth = width, decodedHeight = height;
-        decodeToScratch(image, decodedWidth, decodedHeight, format, palette, paletteFormat);
+        const u32 limit = kModelTextureLimit;
+        decodeToScratch(image, decodedWidth, decodedHeight, format, palette, paletteFormat,
+                        limit);
         u32 potWidth = 8, potHeight = 8;
         while (potWidth < decodedWidth) potWidth <<= 1;
         while (potHeight < decodedHeight) potHeight <<= 1;
         u32 uploadWidth = decodedWidth, uploadHeight = decodedHeight;
-        fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, hostLowMemory() ? kModelTextureLowLimit : kModelTextureLimit);
+        fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, limit);
         handle = createTexture(uploadWidth, uploadHeight, potWidth, potHeight, mode);
     }
     if (handle == nullptr) return nullptr;
@@ -1081,6 +1169,13 @@ void* rvl3DSGetNativeTexture(const void* image, u16 width, u16 height, u32 forma
     u32 uploadWidth = decodedWidth, uploadHeight = decodedHeight;
     fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, kLayoutTextureLimit);
     void* handle = createTexture(uploadWidth, uploadHeight, potWidth, potHeight, mode);
+    // Halved until it fits: in 96 MB the prologue book's pages did not, drew white and were
+    // decoded again every frame, at 4% game speed (Old 3DS, CIA 0.25.25).
+    while (handle == nullptr && potWidth > 64 && potHeight > 64) {
+        const u32 longSide = potWidth > potHeight ? potWidth : potHeight;
+        fitImage(sDecoded, uploadWidth, uploadHeight, potWidth, potHeight, longSide / 2);
+        handle = createTexture(uploadWidth, uploadHeight, potWidth, potHeight, mode);
+    }
     if (handle == nullptr) return nullptr;
     slot->timg = reinterpret_cast<const ResTIMG*>(image);
     slot->pixels = image;

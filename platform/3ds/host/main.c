@@ -30,6 +30,7 @@
 void smgMain(void);
 
 static FILE* sLogFile;
+const int gHostShowcase = SMG_SHOWCASE;
 static bool sConsoleLog = !SMG_SHOWCASE;  // log lines also on the bottom screen
 static bool sCstick;  // irrst (C-Stick, ZL/ZR) available
 static bool sAccel;   // accelerometer turned on (shake the console to spin, rvl/kpad.cpp)
@@ -95,13 +96,23 @@ static void connectToPc(void) {
 // ##############################################################################################
 // # The log file                                                                               #
 // #                                                                                            #
-// # sdmc:/smg/log.txt, overwritten at every start. Lines collect in a buffer in memory; a      #
-// # thread of its own writes them to the card every quarter second, so the game does not wait  #
-// # for the card on every line and the log still reaches the card while the game hangs. In     #
+// # sdmc:/smg/log.txt, overwritten at every start. Lines collect in one of two buffers in      #
+// # memory. Every quarter second a thread of its own swaps them and writes the filled one to   #
+// # the card, so the log reaches the card even while the game hangs. The swap keeps the game   #
+// # from waiting for the card: with a single buffer, every line logged during a write waited   #
+// # for it, 0.5 to 1.2 seconds in total at each start (CIA 0.25.26 and 0.25.54). In            #
 // # development builds the lines also show on the bottom screen.                               #
 // ##############################################################################################
+// Committing every line (O_SYNC) took the loading thread to the card a thousand times before
+// the first frame, hence the buffers.
+#define LOG_BUFFER_SIZE (32 * 1024)
+#define LOG_FLUSH_MS 250
+static char sLogBuffers[2][LOG_BUFFER_SIZE];
+static LightLock sLogLock;       // the buffer being filled: the two lines below
+static unsigned sLogFilling;     // which of the two it is
+static unsigned long sLogLength; // its bytes in use
+static LightLock sLogCardLock;   // held while the other one is written to the card
 static void logFlushThread(void* arg);
-static LightLock sLogLock;
 static Thread sLogThread;
 static volatile bool sLogThreadRunning = true;
 
@@ -113,38 +124,32 @@ static void openLogFile(void) {
     int fd = open("sdmc:/smg/log.txt", O_WRONLY | O_CREAT | O_TRUNC | O_SYNC, 0666);
     sLogFile = fd >= 0 ? fdopen(fd, "w") : NULL;
     LightLock_Init(&sLogLock);
+    LightLock_Init(&sLogCardLock);
     if (sLogFile != NULL) {
         // Above the game threads (0x30), so it runs even while one of them never yields.
         sLogThread = threadCreate(logFlushThread, NULL, 0x2000, 0x2E, 0, false);
     }
 }
 
-// Log lines collect in memory and a thread of their own commits them to the card every
-// LOG_FLUSH_MS. Committing every line (O_SYNC) took the loading thread to the card a thousand
-// times before the first frame; the thread still writes the log while the game hangs.
-#define LOG_BUFFER_SIZE (64 * 1024)
-#define LOG_FLUSH_MS 250
-static char sLogBuffer[LOG_BUFFER_SIZE];
-static unsigned long sLogLength;
-
 // Time the game's threads spent logging (lines buffered or written), for hostLogLoadProfile.
 static unsigned long long sLogTicks;
 static u64 sStartTime;  // osGetTime at main
 static unsigned long sLogWrites;
 
-// Commits the buffered lines. With sLogLock held.
-static void flushLogLocked(void) {
-    if (sLogFile != NULL && sLogLength != 0) {
-        fwrite(sLogBuffer, 1, sLogLength, sLogFile);
+// Writes the lines so far to the card. Takes sLogLock only to swap the buffers.
+static void hostLogFlush(void) {
+    LightLock_Lock(&sLogCardLock);
+    LightLock_Lock(&sLogLock);
+    const char* lines = sLogBuffers[sLogFilling];
+    const unsigned long length = sLogLength;
+    sLogFilling ^= 1;
+    sLogLength = 0;
+    LightLock_Unlock(&sLogLock);
+    if (sLogFile != NULL && length != 0) {
+        fwrite(lines, 1, length, sLogFile);
         fflush(sLogFile);
     }
-    sLogLength = 0;
-}
-
-static void hostLogFlush(void) {
-    LightLock_Lock(&sLogLock);
-    flushLogLocked();
-    LightLock_Unlock(&sLogLock);
+    LightLock_Unlock(&sLogCardLock);
 }
 
 static void logFlushThread(void* arg) {
@@ -171,7 +176,44 @@ static void stopHostThreads(void) {
     }
 }
 
+// A line with the time and the card reads so far, before the first line of each second: where a
+// load's seconds go, the card or the processor.
+static void logTime(void) {
+    static u64 sLastTime;
+    const u64 now = osGetTime();
+    if (now - sLastTime < 1000 || sStartTime == 0) {
+        return;
+    }
+    sLastTime = now;  // first: the line below comes back here
+    unsigned long opens, reads;
+    unsigned long long openTicks, readTicks, readBytes;
+    hostFileStats(&opens, &openTicks, &reads, &readTicks, &readBytes);
+    const unsigned long long msTicks = SYSCLOCK_ARM11 / 1000;
+    hostLog("time: %lu ms; card: %lu opens %lu ms, %lu reads %lu KB %lu ms\n",
+            (unsigned long)(now - sStartTime), opens, (unsigned long)(openTicks / msTicks),
+            reads, (unsigned long)(readBytes / 1024), (unsigned long)(readTicks / msTicks));
+}
+
+// Formats a line straight into the buffer being filled. With sLogLock held. False, and nothing
+// added, when it does not fit whole. cut: it is added anyway, cut at the buffer's end.
+static bool appendLineLocked(const char* fmt, va_list args, bool cut) {
+    const unsigned long room = LOG_BUFFER_SIZE - sLogLength;
+    va_list copy;
+    va_copy(copy, args);
+    const int length = vsnprintf(sLogBuffers[sLogFilling] + sLogLength, room, fmt, copy);
+    va_end(copy);
+    if (length > 0 && (unsigned long)length >= room) {
+        if (cut) {
+            sLogLength += room - 1;
+        }
+        return cut;
+    }
+    sLogLength += length > 0 ? (unsigned long)length : 0;
+    return true;
+}
+
 void hostVLog(const char* fmt, va_list args) {
+    logTime();
     va_list copy;
     va_copy(copy, args);
     if (sConsoleLog) {
@@ -190,19 +232,12 @@ void hostVLog(const char* fmt, va_list args) {
     if (sLogFile != NULL) {
         unsigned long long start = svcGetSystemTick();
         LightLock_Lock(&sLogLock);
-        va_list measure;
-        va_copy(measure, copy);
-        int length = vsnprintf(NULL, 0, fmt, measure);
-        va_end(measure);
-        if (length > 0 && sLogLength + (unsigned long)length >= LOG_BUFFER_SIZE) {
-            flushLogLocked();
-        }
-        if (length > 0 && (unsigned long)length < LOG_BUFFER_SIZE) {
-            vsnprintf(sLogBuffer + sLogLength, LOG_BUFFER_SIZE - sLogLength, fmt, copy);
-            sLogLength += (unsigned long)length;
-        } else if (length > 0) {
-            vfprintf(sLogFile, fmt, copy);  // longer than the buffer: straight to the card
-            fflush(sLogFile);
+        if (!appendLineLocked(fmt, copy, false)) {
+            // No room left: the card takes this buffer, and the line goes to the other one.
+            LightLock_Unlock(&sLogLock);
+            hostLogFlush();
+            LightLock_Lock(&sLogLock);
+            appendLineLocked(fmt, copy, true);
         }
         LightLock_Unlock(&sLogLock);
         sLogTicks += svcGetSystemTick() - start;
@@ -355,6 +390,7 @@ void hostFatal(const char* fmt, ...) {
         gspWaitForVBlank();
     }
 
+    stopHostThreads();
     hostLogFlush();
     if (sLogFile != NULL) {
         fclose(sLogFile);
@@ -383,6 +419,38 @@ int hostMainLoop(void) {
     return 1;
 }
 
+// Old 3DS in its 96 MB layout only: HOME Menu crashes in that layout, as it did after every quit
+// with START+SELECT (CIA 0.25.22). NS restarts the console in the normal layout (0) instead, the
+// launcher's restart with no title of its own, so HOME Menu comes up as after power-on.
+static void restartOld3DSInNormalLayout(void) {
+    if (OS_KernelConfig->app_memtype != 2 || envIsHomebrew()) {
+        return;
+    }
+    Handle nsHandle = 0;
+    Result result = srvGetServiceHandle(&nsHandle, "ns:s");
+    if (R_FAILED(result)) {
+        return;
+    }
+    u32* command = getThreadCommandBuffer();
+    command[0] = IPC_MakeHeader(0x10, 6, 0); // NSS RebootSystem, as NS_RebootToTitle
+    command[1] = 0;                          // no title to start: HOME Menu comes up
+    command[2] = 0;
+    command[3] = 0;
+    command[4] = 0;
+    command[5] = 0;
+    command[6] = 0; // the normal layout
+    result = svcSendSyncRequest(nsHandle);
+    if (R_SUCCEEDED(result)) {
+        result = (Result)command[1];
+    }
+    if (R_SUCCEEDED(result)) {
+        for (;;) {
+            svcSleepThread(1000000000LL);
+        }
+    }
+    svcCloseHandle(nsHandle);
+}
+
 void hostQuit(void) {
     hostLog("Quit requested.\n");
     rvlShutdown();
@@ -395,6 +463,7 @@ void hostQuit(void) {
     if (sLogFile != NULL) {
         fclose(sLogFile);
     }
+    restartOld3DSInNormalLayout();
     gfxExit();
     exit(0);
 }
@@ -446,14 +515,16 @@ unsigned long hostMainStackUsed(void) {
 }
 
 // ##############################################################################################
-// # New 3DS family only                                                                        #
+// # The right package for the console                                                          #
 // #                                                                                            #
-// # The game needs the New 3DS's memory and CPU: on an original 3DS it does not fit in memory  #
-// # and runs far below game speed (DETAILS.md, section 11). A CIA installer cannot refuse a    #
+// # An original 3DS runs the game only in its 96 MB mode, which the New 3DS's CIA does not     #
+// # ask for (DETAILS.md, section 11, the builder makes both). A CIA installer cannot refuse a  #
 // # console model, so the check happens here, before anything else: the bottom screen explains #
 // # why and the app closes on START. The low-memory mode (hostLowMemory) is separate: it is    #
 // # the memory layout the app was started with, while this checks the console itself, so the   #
-// # Old 3DS test build still runs on a New model.                                              #
+// # Old 3DS's CIA still runs on a New model. On an original 3DS that CIA gets the              #
+// # 96 MB mode its rsf asks for and is let through. HOME Menu crashes in that mode, so a       #
+// # second title with the same program in the 64 MB mode (the launcher) restarts into it.      #
 // ##############################################################################################
 static void refuseOriginal3DS(void) {
     bool isNew = false;
@@ -461,12 +532,33 @@ static void refuseOriginal3DS(void) {
     if (R_FAILED(APT_CheckNew3DS(&isNew)) || isNew) {
         return;
     }
+    if (osGetMemRegionSize(MEMREGION_APPLICATION) >= 96 * 1024 * 1024) {
+        return;
+    }
+    // A 96 MB CIA started from HOME Menu crashed HOME Menu on a real Old 3DS (CIA 0.25.1), so
+    // did a 64 MB one restarting into itself in 96 MB (0.25.16). The launcher's title asks for
+    // 64 MB and the game's for 96 MB, which the system checks after the restart.
+    u64 titleId = 0;
+    if (!envIsHomebrew() && R_SUCCEEDED(APT_GetProgramID(&titleId)) &&
+        titleId == 0x000400000F3D5C00ULL) {
+        Result result = nsInit();
+        // 2 is the Old 3DS's 96 MB layout. On success the console restarts here.
+        if (R_SUCCEEDED(result)) {
+            result = NS_RebootToTitle(MEDIATYPE_SD, 0x000400000F3D5B00ULL, 2);
+            if (R_SUCCEEDED(result)) {
+                for (;;) {
+                    svcSleepThread(1000000000LL);
+                }
+            }
+            nsExit();
+        }
+    }
     gfxInitDefault();
     consoleInit(GFX_BOTTOM, NULL);
-    printf("\x1b[10;1HThis port needs a New Nintendo 3DS,");
-    printf("\x1b[11;1HNew 3DS XL or New 2DS XL.");
-    printf("\x1b[13;1HThe original 3DS, 3DS XL and 2DS do");
-    printf("\x1b[14;1Hnot have enough memory to run it.");
+    printf("\x1b[10;1HThis is not the Old 3DS version, or");
+    printf("\x1b[11;1Hone of its 2 CIA files is missing.");
+    printf("\x1b[13;1HRun the builder, choose Old 3DS and");
+    printf("\x1b[14;1Hinstall both CIA files it makes.");
     printf("\x1b[17;1HPress START to exit.");
     while (aptMainLoop()) {
         // The text is written through the CPU cache: without the flush the screen showed it with
@@ -514,9 +606,12 @@ int main(void) {
     // # line, 1-based, and each line is centred by its column.                                     #
     // ##############################################################################################
     if (SMG_PUBLIC_BETA) {
-        printf("\x1b[12;6HGalaxyCTR - First Public Beta");    // 29 characters
+        printf("\x1b[12;7HGalaxyCTR - Second Open Beta");     // 28 characters
         printf("\x1b[15;9HREPORT CRASH FILE + LOGS");         // 24 characters
         printf("\x1b[16;12HBEFORE RE-PLAYING!");              // 18 characters
+        if (hostLowMemory()) {  // the Old 3DS's build, the only one that runs in 96 MB
+            printf("\x1b[19;7HOLD 3DS: Experimental Build!");  // 28 characters
+        }
         gfxFlushBuffers();
     } else if (SMG_SHOWCASE) {
         printf("\x1b[13;3HSuper Mario Galaxy - 3DS Native Port");
@@ -534,6 +629,7 @@ int main(void) {
     hostLog("Super Mario Galaxy - 3DS port\n");
     hostLog("CIA version: %s\n", SMG_CIA_VERSION);
     hostLog("Hold START+SELECT to quit.\n\n");
+    hostLogMemoryCosts();
     if (!hostLowMemory()) {
         // Asked here as well, with its results: osSetSpeedupEnable alone left a CIA slow (0.16.10).
         Result init = ptmSysmInit();
@@ -544,6 +640,7 @@ int main(void) {
         hostLog("New 3DS speedup: service 0x%08lX, configure 0x%08lX\n", (unsigned long)init, (unsigned long)config);
     }
     hostDebugInit();
+    hostGfxStartWorker();
 
     rvlInit();
     rvlLoadPortData();  // game data from main.dol, converted on the PC (platform/3ds/rvl/port_data.cpp)

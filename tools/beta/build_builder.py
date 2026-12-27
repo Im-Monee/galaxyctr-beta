@@ -56,6 +56,8 @@ SOURCE_FILES = (
     "tools/beta/builder_exeicon.py",
     "tools/beta/builder_save.py",
     "branding/title.png",
+    "branding/old3ds_game_icon.png",
+    "branding/old3ds_game_banner.png",
     "tools/3ds/convert_smg_files.py",
     "tools/3ds/nw4c_audio.py",
     "tools/3ds/cia_showcase.rsf",
@@ -106,11 +108,14 @@ def stdlib_imports():
 # ##############################################################################################
 # # The public beta's program                                                                  #
 # #                                                                                            #
-# # The same switches the developer's CIA script sets for the title-screen CIAs                #
+# # The switches the developer's CIA script sets for the title-screen CIAs                     #
 # # (platform/3ds/host/showcase.h), plus SMG_PUBLIC_BETA for the beta's bottom screen text     #
-# # (main.c). The header is put back as it was afterwards, and the normal build rebuilt.       #
+# # (main.c), but without the profile's timers: they slowed the game to 81-90% of its speed    #
+# # for 100 loops in every 1200 (New 3DS, CIA 0.25.26). The header is put back as it was       #
+# # afterwards, and the normal build rebuilt.                                                  #
 # ##############################################################################################
-BETA_SWITCHES = {"SMG_SHOWCASE": "1", "SMG_SHOWCASE_NATIVE": "1", "SMG_SHOWCASE_PROFILE": "1", "SMG_PUBLIC_BETA": "1"}
+BETA_SWITCHES = {"SMG_SHOWCASE": "1", "SMG_SHOWCASE_NATIVE": "1", "SMG_SHOWCASE_PROFILE": "0",
+                 "SMG_PUBLIC_BETA": "1"}
 
 
 def build_release_elf():

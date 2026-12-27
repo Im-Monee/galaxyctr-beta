@@ -27,6 +27,7 @@
 #include "JSystem/JAudio2/JASTrack.hpp"
 #include "Game/RhythmLib/AudRhythmSeqParser.hpp"
 #include "JSystem/JAudio2/JASAiCtrl.hpp"
+#include "JSystem/JAudio2/JASAudioThread.hpp"
 #include "JSystem/JAudio2/JASBankTable.hpp"
 #include "JSystem/JAudio2/JASCalc.hpp"
 #include "JSystem/JAudio2/JASCriticalSection.hpp"
@@ -51,6 +52,7 @@
 // #   mFIR[1]      1 once the player was started (or could not be)                            #
 // #   mFIR[2]      on a child this file created: its NW4C track + 1                            #
 // #   mFIR[3]      the BMS beside it: 0 none, 1 running, 2 ended                               #
+// #   mFIR[4]      Old 3DS: the NW4C tracks open when the mix was last passed on (a bit each)  #
 // #   mSkipSample  player handle + 1 (0: none)                                                 #
 // # The FIR filter (setFIR) only shaped JAudio channels, which these tracks no longer start.  #
 // ##############################################################################################
@@ -68,6 +70,7 @@ namespace {
         t->mFIR[1] = 0;
         t->mFIR[2] = 0;
         t->mFIR[3] = 0;
+        t->mFIR[4] = 0;
         t->mSkipSample = 0;
     }
 
@@ -90,8 +93,15 @@ namespace {
         if (!(t->mFilterMode & 0x20)) {
             return NW4C_FILTER_OFF;
         }
+        // Asked about 400 times a second for every track: the track's last answer first.
+        static u8 sLast[64];
+        u8& last = sLast[reinterpret_cast< uintptr_t >(t) / sizeof(JASTrack) % 64];
+        if (memcmp(sIIRCutoff[last], t->mIIR, sizeof(sIIRCutoff[last])) == 0) {
+            return last;
+        }
         for (int i = 0; i < 128; i++) {
             if (memcmp(sIIRCutoff[i], t->mIIR, sizeof(sIIRCutoff[i])) == 0) {
+                last = static_cast< u8 >(i);
                 return i;
             }
         }
@@ -838,6 +848,11 @@ int JASTrack::tickProc() {
 // # the track closes as soon as its sequence has ended (its last notes fade out on their own)  #
 // # or JAudio stopped it (the notes are released). A music's BMS runs first, as the decomp's   #
 // # seqMain ran it, and the track closes when both have ended.                                 #
+// #                                                                                            #
+// # Old 3DS: the 7 sub-frames of a sound buffer run in one go in the audio thread, so the      #
+// # game cannot change the mix between them. It is passed on in the first one, and in a later  #
+// # one only when something here changed it: the player started, a track opened or closed, or  #
+// # the BMS stepped. The player keeps the values it has (nw4c_seq.c, mailboxes).               #
 // ##############################################################################################
 s32 JASTrack::seqMain() {
     if (mIsStopped) {
@@ -845,8 +860,11 @@ s32 JASTrack::seqMain() {
         close();
         return -1;
     }
+    bool sendMix = !OLD3DS_LIGHT_MODE() || !mFIR[1] ||
+                   JASAudioThread::getDSPSyncCount() == (int)JASDriver::getSubFrames();
     if (mFIR[3] == BMS_RUNNING) {
         while (mPlaytime >= 1.0f) {
+            sendMix = true;
             mPlaytime -= 1.0f;
             if (tickProc() < 0) {
                 mFIR[3] = BMS_ENDED;
@@ -880,6 +898,11 @@ s32 JASTrack::seqMain() {
         close();
         return -1;
     }
+
+    if (!sendMix && (u16)mFIR[4] == open) {
+        return 0;
+    }
+    mFIR[4] = (s16)open;
 
     // With a BMS, the filters are its own (for its silent notes) and the tracks' state is the
     // BMS's: the BMS opens and closes them as on the Wii.

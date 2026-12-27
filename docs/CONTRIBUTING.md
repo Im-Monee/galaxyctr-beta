@@ -18,7 +18,13 @@ To report a bug, create a new post in the **#bug-reports** forum of the
   device.
 - **The crash file** after a crash. It **must** be the one that matches the log, from the same
   start of the game.
-- Your console model and the game's version. The version is on the first lines of `log.txt`.
+- **Your console model**, New or Old, for example New 3DS XL or 2DS. The game does not
+  behave the same on both, so a report without the model is hard to use.
+- **The game's version.** It is on the first lines of `log.txt`.
+- **The files** below.
+
+On an Old 3DS, movies and some effects are off on purpose. Before you report something missing,
+check [the list](https://github.com/Im-Monee/galaxyctr-beta/blob/main/docs/DETAILS.md#temporarily-off-on-the-old-3ds).
 
 > [!WARNING]
 > Screenshots, logs and anything else from **emulators** are not accepted. The port is tested on
@@ -28,7 +34,7 @@ To report a bug, create a new post in the **#bug-reports** forum of the
 
 | File | Where | When |
 |---|---|---|
-| **Game log** | `sdmc:/smg/log.txt` | always |
+| **Game log** | `sdmc:/smg/log.txt` | for every problem with the game |
 | **Crash file** | the newest `.dmp` file in `sdmc:/luma/dumps/arm11/` | after a crash (Luma3DS shows an exception screen and saves it) |
 | **Screenshots** | `sdmc:/luma/screenshots/` | strongly recommended |
 | **Builder log** | `galaxyctr-builder-log.txt` in your user folder on the computer | only for problems with the builder |
@@ -62,3 +68,10 @@ Pull requests are welcome. The port's code and its design are described in
   and why, and lines whose purpose is not obvious get a comment
   ([how](https://github.com/Im-Monee/galaxyctr-beta/blob/main/docs/DETAILS.md#9-reading-the-code)).
 - Commit messages say what changed and why, in full sentences.
+
+### How Pull Requests Are Accepted
+
+This repository is generated from a separate development tree, so pull requests are not merged
+here directly. An accepted change is applied in the development tree and ships with the next
+release. The pull request is then closed with a comment that says so. You are credited in the
+release notes and in [CREDITS.md](https://github.com/Im-Monee/galaxyctr-beta/blob/main/docs/CREDITS.md).

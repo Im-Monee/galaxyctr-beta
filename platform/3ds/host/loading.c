@@ -51,6 +51,28 @@ static unsigned long* sFrameSizes;
 static unsigned short* sPixels;  // the frame being decoded, RGB565, box-sized
 static int sDecoded = -1;        // the frame sPixels holds
 
+// A rectangle of the box, x1 and y1 past its last pixel. Empty when x1 is 0.
+typedef struct {
+    unsigned x0, y0, x1, y1;
+} Area;
+static Area sChanged;      // what decodeFrame changed since the last frame shown
+static Area sLastShown;    // what the last frame shown changed (showFrame)
+static unsigned sCleared;  // framebuffers painted whole so far (showFrame)
+
+static void growArea(Area* area, Area add) {
+    if (add.x1 == 0) {
+        return;
+    }
+    if (area->x1 == 0) {
+        *area = add;
+        return;
+    }
+    area->x0 = add.x0 < area->x0 ? add.x0 : area->x0;
+    area->y0 = add.y0 < area->y0 ? add.y0 : area->y0;
+    area->x1 = add.x1 > area->x1 ? add.x1 : area->x1;
+    area->y1 = add.y1 > area->y1 ? add.y1 : area->y1;
+}
+
 // The sounds, in linear memory (ndsp reads them there).
 static short* sSaving;
 static unsigned long sSavingSamples;
@@ -60,7 +82,7 @@ static bool sSound;
 static ndspWaveBuf sSavingBuf, sSuccessBuf;
 
 static void* readWhole(const char* name, unsigned long* pSize, bool linear) {
-    FILE* file = fopen(name, "rb");
+    FILE* file = hostFileOpenUnbuffered(name);
     if (file == NULL) {
         return NULL;
     }
@@ -131,17 +153,20 @@ static void decodeFrame(unsigned index) {
     if ((int)index == sDecoded) {
         return;
     }
-    const bool partStart = index == 0 || index == sAppear || index == sAppear + sWait;
-    if (!partStart && (int)index != sDecoded + 1) {
-        // Out of order (never, but safe): decode from the part's start.
-        unsigned start = index >= sAppear + sWait ? sAppear + sWait : index >= sAppear ? sAppear : 0;
-        sDecoded = -1;
-        for (unsigned i = start; i < index; i++) {
+    const unsigned waitEnd = sAppear + sWait;
+    const unsigned part = index >= waitEnd ? waitEnd : index >= sAppear ? sAppear : 0;
+    if (index != part && (int)index != sDecoded + 1) {
+        // The thread was late and skipped frames: decode them too, from the last one decoded
+        // when it is of this part. From the part's start each time, an Old 3DS decoded up to 120
+        // frames for one, on the core the game loads with.
+        const bool samePart = sDecoded >= (int)part && sDecoded < (int)index;
+        for (unsigned i = samePart ? (unsigned)sDecoded + 1 : part; i < index; i++) {
             decodeFrame(i);
         }
     }
-    if (partStart) {
+    if (index == part) {
         memset(sPixels, 0, sWidth * sHeight * 2);
+        growArea(&sChanged, (Area){0, 0, sWidth, sHeight});
     }
     const unsigned long size = sFrameSizes[index];
     const unsigned char* sBlob = sFile + sFrameOffsets[index];
@@ -154,6 +179,14 @@ static void decodeFrame(unsigned index) {
             at += count & 0x7FFF;  // kept from the frame before
             continue;
         }
+        if (count != 0) {
+            // A run over a line's end touches both sides of the box: its whole lines then.
+            const unsigned x = at % sWidth, y = at / sWidth;
+            const unsigned long end = at + count < pixels ? at + count : pixels;
+            const bool oneLine = x + count <= sWidth;
+            growArea(&sChanged, (Area){oneLine ? x : 0, y, oneLine ? x + count : sWidth,
+                                       (unsigned)((end - 1) / sWidth) + 1});
+        }
         for (unsigned i = 0; i < count && p + 2 <= size && at < pixels; i++, p += 2) {
             sPixels[at++] = (unsigned short)readU16(sBlob + p);
         }
@@ -163,6 +196,11 @@ static void decodeFrame(unsigned index) {
 
 // sPixels onto the top screen's back framebuffer (BGR8, columns from the bottom of the screen),
 // black around it, and shown at the next retrace.
+//
+// Only the changed part is written. While the window waits, a frame changes about 90 pixels (the
+// star), and the thread shares its core with the loading game on an Old 3DS: the whole screen 60
+// times a second took time from every load (CIA 0.25.46). The two framebuffers take turns, so
+// each one misses the frame before as well. Both are painted whole once.
 static void showFrame(bool blank) {
     // The framebuffer being shown until the next retrace must not be written.
     while (gspIsPresentPending(GFX_TOP)) {
@@ -170,22 +208,35 @@ static void showFrame(bool blank) {
     }
     u16 fbWidth, fbHeight;
     u8* fb = gfxGetFramebuffer(GFX_TOP, GFX_LEFT, &fbWidth, &fbHeight);
-    const unsigned long bytes = (unsigned long)fbWidth * fbHeight * 3;
-    memset(fb, 0, bytes);
+    const bool whole = blank || sCleared < 2;
+    Area area = sChanged;
+    growArea(&area, sLastShown);
+    sLastShown = sChanged;
+    sChanged = (Area){0, 0, 0, 0};
+    if (whole) {
+        memset(fb, 0, (unsigned long)fbWidth * fbHeight * 3);
+        area = (Area){0, 0, sWidth, sHeight};
+        sCleared++;
+    }
     if (!blank) {
-        for (unsigned y = 0; y < sHeight; y++) {
-            const unsigned short* row = sPixels + y * sWidth;
-            const unsigned screenY = sTop + y;
-            for (unsigned x = 0; x < sWidth; x++) {
-                const unsigned short c = row[x];
-                u8* px = fb + ((sLeft + x) * fbWidth + (fbWidth - 1 - screenY)) * 3;
+        for (unsigned x = area.x0; x < area.x1; x++) {
+            // Down the screen is backwards in memory.
+            u8* px = fb + ((sLeft + x) * fbWidth + (fbWidth - 1 - sTop - area.y0)) * 3;
+            const unsigned short* from = sPixels + area.y0 * sWidth + x;
+            for (unsigned y = area.y0; y < area.y1; y++, px -= 3, from += sWidth) {
+                const unsigned short c = *from;
                 px[0] = (u8)((c & 0x1F) << 3);
                 px[1] = (u8)(((c >> 5) & 0x3F) << 2);
                 px[2] = (u8)((c >> 11) << 3);
             }
         }
     }
-    GSPGPU_FlushDataCache(fb, bytes);
+    if (whole) {
+        GSPGPU_FlushDataCache(fb, (unsigned long)fbWidth * fbHeight * 3);
+    } else if (area.x1 != 0) {
+        const unsigned long column = (unsigned long)fbWidth * 3;
+        GSPGPU_FlushDataCache(fb + (sLeft + area.x0) * column, (area.x1 - area.x0) * column);
+    }
     gfxScreenSwapBuffers(GFX_TOP, false);
 }
 

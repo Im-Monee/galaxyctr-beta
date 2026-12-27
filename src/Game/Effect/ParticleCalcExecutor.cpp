@@ -7,6 +7,12 @@
 #include "Game/Util/ObjUtil.hpp"
 #include <JSystem/JParticle/JPAEmitterManager.hpp>
 
+#ifdef __3DS__
+extern "C" int hostLowMemory(void);
+// JPAResource.cpp: the emitter groups whose particles only age (bit n: group n).
+extern u32 gJPAUndrawnGroups;
+#endif
+
 namespace {
     void connectToSceneCalcAnimAdaptor(NameObjAdaptor* pAdaptor, const MR::FunctorBase& rFunctor, int calcAnimType) {
         pAdaptor->connectToCalcAnim(rFunctor);
@@ -28,6 +34,11 @@ ParticleCalcExecutor::ParticleCalcExecutor(const EffectSystem* pEffectSystem, bo
 }
 
 void ParticleCalcExecutor::movementNormal() {
+#ifdef __OLD3DS__
+    // Old 3DS: the game scene (the one with adaptors) draws no 3D particles, groups 0 and 1.
+    // The scenario select has its own system with no adaptors, and still draws them.
+    gJPAUndrawnGroups = hostLowMemory() && mNormalAdaptor != nullptr ? 3 : 0;
+#endif
     if (mMovementEnabled && mUpdateRequested) {
         mEffectSystem->mEmitterHolder->update(false);
         mEffectSystem->mEmitterManager->calc(0);
@@ -45,6 +56,9 @@ void ParticleCalcExecutor::movementNormal() {
 }
 
 void ParticleCalcExecutor::movementIgnorePause3D() {
+#ifdef __OLD3DS__
+    gJPAUndrawnGroups = hostLowMemory() && mNormalAdaptor != nullptr ? 3 : 0;
+#endif
     if (mUpdateRequested) {
         mEffectSystem->mEmitterHolder->update(true);
         mEffectSystem->mEmitterManager->calc(1);

@@ -18,11 +18,12 @@
 #include <cstring>
 #endif
 // 3DS: GXToCitro3D.hpp, GX values as 3DS GPU values; JUTTexture3DS.hpp, GPU textures for
-// JUTTextures; NativeMaterial3DS.hpp, a model's material for immediate geometry; host.h, the port's
-// host interface.
+// JUTTextures; KeptStrips3DS.hpp, strips that do not move; NativeMaterial3DS.hpp, a model's
+// material for immediate geometry; host.h, the port's host interface.
 #ifdef __3DS__
 #include "GXToCitro3D.hpp"
 #include "JUTTexture3DS.hpp"
+#include "KeptStrips3DS.hpp"
 #include "NativeMaterial3DS.hpp"
 #include "host.h"
 #endif
@@ -742,7 +743,8 @@ namespace TDDraw {
     }
 
     void drawStageIndexed(const TVec3f* positions, const TVec2f* texcoords, u32 vertexCount, const u16* indices, u32 indexCount,
-                          JUTTexture* texture, u32 color, const HostGfxStage* stages, u32 stageCount) {
+                          JUTTexture* texture, u32 color, const HostGfxStage* stages, u32 stageCount,
+                          const u32* colors) {
         if (positions == nullptr || indices == nullptr || vertexCount == 0 || vertexCount > kStageIndexedVertices || indexCount < 3 ||
             indexCount % 3 != 0 || stages == nullptr || stageCount == 0 || stageCount > HOST_GFX_STAGES) {
             return;
@@ -774,6 +776,9 @@ namespace TDDraw {
             v.w = clip[3][0] * x + clip[3][1] * y + clip[3][2] * z + clip[3][3];
             if (v.w == 0.0f && noW) {
                 v.w = 1.0f;
+            }
+            if (colors != nullptr) {
+                color = colors[i];
             }
             v.rgba[0] = static_cast< u8 >(color >> 24);
             v.rgba[1] = static_cast< u8 >(color >> 16);
@@ -1054,6 +1059,18 @@ namespace TDDraw {
         JUTTexture* sImmediateTextures[3];
         void* sImmediateHandles[3];
         u32 sImmediateVertexColor = 0xFFFFFFFFu;
+        bool sIsKeepingStrips;  // startKeptStrips: they are kept, not drawn
+
+        // The combiners and textures of setDirectStagesFromState.
+        void setMaterialStages(HostGfxState& rState) {
+            for (u32 unit = 0; unit < 3; unit++) {
+                rState.textures[unit] = sImmediateHandles[unit];
+            }
+            rState.stageCount = sImmediateStageCount;
+            for (u32 i = 0; i < sImmediateStageCount; i++) {
+                rState.stages[i] = sImmediateStages[i];
+            }
+        }
     }  // namespace
 
     // A J3D material's combiners and Citro3D textures (NativeMaterial3DS.hpp).
@@ -1218,7 +1235,14 @@ namespace TDDraw {
     void endDirectPrimitive() {
         const u32 count = sImmediateCount;
         sImmediateCount = 0;
-        for (u32 unit = 0; unit < 3; unit++) {
+        if (sIsKeepingStrips) {
+            rvlAddStrip(sImmediatePosition, sImmediate, count);
+            return;
+        }
+        // Unit 0 last: its result takes the place of the vertex's coordinate, which the others
+        // read too (GX_TG_TEX0). It came first, and the light of the moving electric rails was
+        // not where they hurt.
+        for (u32 unit = 3; unit-- > 0;) {
             const ImmediateTexGen& g = sImmediateTexGen[unit];
             if (!g.enabled) {
                 continue;
@@ -1271,13 +1295,7 @@ namespace TDDraw {
         state.stageCount = 1;
         HostGfxStage& stage = state.stages[0];
         if (sImmediateCombine == DIRECT_COMBINE_STATE) {
-            for (u32 unit = 0; unit < 3; unit++) {
-                state.textures[unit] = sImmediateHandles[unit];
-            }
-            state.stageCount = sImmediateStageCount;
-            for (u32 i = 0; i < sImmediateStageCount; i++) {
-                state.stages[i] = sImmediateStages[i];
-            }
+            setMaterialStages(state);
         } else if (sImmediateCombine == DIRECT_COMBINE_STAGES) {
             for (u32 unit = 0; unit < 3; unit++) {
                 if (sImmediateTextures[unit] != nullptr) {
@@ -1358,6 +1376,37 @@ namespace TDDraw {
             // drawLine (quads one framebuffer pixel wide).
             break;
         }
+    }
+
+    // The Wii's display list of an object that stays where it is: DirectDraw.hpp.
+    bool drawKeptStrips(const void* pOwner) {
+        flushDirectPrimitive();
+        if (!rvlHasKeptStrips(pOwner)) {
+            return false;
+        }
+        RvlStripDraw draw = {};
+        setMaterialStages(draw.state);
+        applyDirectState(draw.state);
+        draw.view = ::mViewMtx;
+        draw.color = sImmediateVertexColor;
+        for (u32 unit = 0; unit < 3; unit++) {
+            const ImmediateTexGen& g = sImmediateTexGen[unit];
+            draw.texMtx[unit] = g.enabled ? g.matrix : nullptr;
+            draw.projective[unit] = g.projective;
+        }
+        rvlDrawKeptStrips(pOwner, draw);
+        return true;
+    }
+
+    void startKeptStrips() {
+        flushDirectPrimitive();
+        sIsKeepingStrips = true;
+    }
+
+    bool endKeptStrips(const void* pOwner) {
+        flushDirectPrimitive();
+        sIsKeepingStrips = false;
+        return rvlKeepStrips(pOwner) && drawKeptStrips(pOwner);
     }
 
     void setupDirectImmediate(JUTTexture* pTexture, u32 combine, u32 konst, u32 blendType, u32 blendSource, u32 blendDestination,

@@ -7,6 +7,15 @@
 class AreaForm;
 class StageSwitchCtrl;
 
+#ifdef __3DS__
+// Another number when an area begins or stops to count, 0 while some of the lights' areas move
+// (LightAreaHolder::sort). While it stays, a light found at a place is still the one there.
+extern u32 gRvl3DSAreaChanges;
+#define RVL_3DS_AREA_CHANGED() (gRvl3DSAreaChanges += gRvl3DSAreaChanges != 0)
+#else
+#define RVL_3DS_AREA_CHANGED() ((void)0)
+#endif
+
 class AreaObj : public NameObj {
 public:
     AreaObj(int, const char*);
@@ -30,10 +39,12 @@ public:
 
     void validate() {
         mIsValid = true;
+        RVL_3DS_AREA_CHANGED();
     }
 
     void invalidate() {
         mIsValid = false;
+        RVL_3DS_AREA_CHANGED();
     }
 
     bool isValid() const {
@@ -42,10 +53,12 @@ public:
 
     void awake() {
         mIsAwake = true;
+        RVL_3DS_AREA_CHANGED();
     }
 
     void sleep() {
         mIsAwake = false;
+        RVL_3DS_AREA_CHANGED();
     }
 
     template < typename T >

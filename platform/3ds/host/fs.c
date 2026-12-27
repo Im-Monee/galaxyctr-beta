@@ -11,6 +11,7 @@
 #include <ctype.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #define FILES_ROOT "sdmc:/smg/files"
 
@@ -75,8 +76,8 @@ void hostFileStats(unsigned long* pOpens, unsigned long long* pOpenTicks, unsign
 // # Opening a file on the SD card walks its folder, and ObjectData holds about 1800 files: an  #
 // # open took about 157 ms on the console (642 opens, 101 of the 125 seconds before Good Egg's #
 // # first frame, CIA 0.11.5). The PC converter (tools/3ds/convert_smg_files.py) writes every   #
-// # game file and native model up to 2 MB into sdmc:/smg/cache/pack.bin, and lists every file  #
-// # of both trees in index.bin.                                                                #
+// # game file up to 2 MB (archives and native models 4 MB) into sdmc:/smg/cache/pack.bin, and  #
+// # lists every file of both trees in index.bin.                                               #
 // #                                                                                            #
 // # A listed path opens at its offset in the pack, or from the card for a larger file; a path  #
 // # under those trees that is not listed does not exist, and fails with no folder walk.        #
@@ -108,6 +109,7 @@ typedef struct {
 static PackEntry sPackEntries[PACK_SLOTS];
 static unsigned long sPackCount;
 static FILE* sPack;
+static unsigned long sPackSize;
 static bool sPackTried;
 static LightLock sPackLock;
 
@@ -148,15 +150,19 @@ static void openPack(void) {
         hostLog("file cache: none (run the PC converter to make %s)\n", PACK_DIR);
         return;
     }
+    // Read in small pieces: with stdio's own 1 KB buffer the 430 KB took 430 reads of the card,
+    // most of the 1.5 seconds the list took at every start (Old 3DS, CIA 0.25.46).
+    setvbuf(index, NULL, _IOFBF, 64 * 1024);
     struct stat info;
-    unsigned long packSize = fstat(fileno(pack), &info) == 0 ? (unsigned long)info.st_size : 0;
+    sPackSize = fstat(fileno(pack), &info) == 0 ? (unsigned long)info.st_size : 0;
     unsigned long magic = 0;
     bool ok = fread(&magic, 4, 1, index) == 1 && magic == PACK_MAGIC;
     unsigned long record[3];  // offset, size, path length
     char path[256];
     while (ok && fread(record, sizeof(record), 1, index) == 1) {
         ok = record[2] < sizeof(path) && fread(path, 1, record[2], index) == record[2] &&
-             (record[0] == PACK_UNPACKED || record[0] + record[1] <= packSize) && sPackCount < PACK_SLOTS * 3 / 4;
+             (record[0] == PACK_UNPACKED || record[0] + record[1] <= sPackSize) &&
+             sPackCount < PACK_SLOTS * 3 / 4;
         if (ok) {
             path[record[2]] = '\0';
             PackEntry* e = findPackSlot(path);
@@ -183,13 +189,42 @@ static void openPack(void) {
     // Large reads go straight to the SD card; a big buffer only slows them down.
     setvbuf(pack, NULL, _IONBF, 0);
     sPack = pack;
-    hostLog("file cache: %lu files listed, pack %lu KB\n", sPackCount, packSize / 1024);
+    hostLog("file cache: %lu files listed, pack %lu KB\n", sPackCount, sPackSize / 1024);
 }
 
-static FILE* openUnpacked(const char* path, unsigned long* pSize) {
+// The whole paths the index lists under the game files (FILES_ROOT), in an array the caller
+// frees, with their count in pCount. NULL with no file cache: rvl/dvd.cpp then scans the card.
+const char** hostFileCacheGamePaths(unsigned long* pCount) {
+    if (!sPackTried) {
+        openPack();
+    }
+    *pCount = 0;
+    const char** paths = sPack != NULL ? malloc(sPackCount * sizeof(const char*)) : NULL;
+    if (paths == NULL) {
+        return NULL;
+    }
+    for (unsigned long i = 0; i < PACK_SLOTS; i++) {
+        const char* path = sPackEntries[i].path;
+        if (path != NULL && strncasecmp(path, FILES_ROOT "/", sizeof(FILES_ROOT)) == 0) {
+            paths[(*pCount)++] = path;
+        }
+    }
+    return paths;
+}
+
+// Without stdio's buffer each fread is one request to the card. Through that 1 KB buffer a large
+// one was two, the last bytes on their own, and each request costs some milliseconds.
+void* hostFileOpenUnbuffered(const char* path) {
     FILE* file = fopen(path, "rb");
     if (file != NULL) {
         setvbuf(file, NULL, _IONBF, 0);
+    }
+    return file;
+}
+
+static FILE* openUnpacked(const char* path, unsigned long* pSize) {
+    FILE* file = hostFileOpenUnbuffered(path);
+    if (file != NULL) {
         struct stat info;
         *pSize = fstat(fileno(file), &info) == 0 ? (unsigned long)info.st_size : 0;
     }
@@ -212,20 +247,21 @@ void* hostFileOpen(const char* path) {
     HostFile* handle = NULL;
     FILE* file = NULL;
     unsigned long size = 0;
-    PackEntry* packed = sPack != NULL ? findPackSlot(path) : NULL;
-    if (packed != NULL && packed->path != NULL && packed->offset != PACK_UNPACKED) {
-        handle = malloc(sizeof(HostFile));
-        handle->file = NULL;
-        handle->offset = packed->offset;
-        handle->size = packed->size;
-    } else if (packed == NULL || packed->path != NULL || !packCovers(path)) {
+    const PackEntry* packed = sPack != NULL ? findPackSlot(path) : NULL;
+    const bool listed = packed != NULL && packed->path != NULL;
+    const bool inPack = listed && packed->offset != PACK_UNPACKED;
+    if (!inPack && (packed == NULL || listed || !packCovers(path))) {
         file = openUnpacked(path, &size);
-        if (file != NULL) {
-            handle = malloc(sizeof(HostFile));
-            handle->file = file;
-            handle->offset = 0;
-            handle->size = size;
-        }
+    }
+    if (inPack || file != NULL) {
+        handle = malloc(sizeof(HostFile));
+    }
+    if (handle != NULL) {
+        handle->file = file;
+        handle->offset = inPack ? packed->offset : 0;
+        handle->size = inPack ? packed->size : size;
+    } else if (file != NULL) {
+        fclose(file);
     }
     sOpenTicks += svcGetSystemTick() - start;
     sOpenCount++;
@@ -236,31 +272,92 @@ long hostFileSize(void* file) {
     return (long)((HostFile*)file)->size;
 }
 
+// ##############################################################################################
+// # Read-ahead                                                                                 #
+// #                                                                                            #
+// # Each request to the card costs some milliseconds whatever its size, and the game's files   #
+// # are read in small pieces: a native model's header, tables and materials took about 7       #
+// # reads, an archive's first 32 bytes one more (Old 3DS, CIA 0.25.44: 1999 reads of 15 KB on  #
+// # average took 13.9 s). A read smaller than READ_AHEAD fetches READ_AHEAD bytes, never past  #
+// # the end of its game file, and the reads that follow take theirs from memory. Larger reads  #
+// # go straight to their destination.                                                          #
+// #                                                                                            #
+// # Only for a file that lies in the pack right after the last one read it goes on into the    #
+// # next ones: the converter puts together the 48 galaxies' scenario archives, 1 KB each,      #
+// # which every start reads one after the other.                                               #
+// # One buffer for every file, used with sPackLock held.                                       #
+// ##############################################################################################
+#define READ_AHEAD (16 * 1024)
+static unsigned char sAhead[READ_AHEAD];
+static FILE* sAheadFile;
+static unsigned long sAheadStart, sAheadEnd;  // the part of sAheadFile in the buffer
+static unsigned long sLastFileEnd;            // of the last packed file read, in the pack
+static bool sInOrder;                         // that file came right after the one before it
+
+// size bytes of file from offset on. limit: where a read-ahead ends, at least offset + size.
+static long readCard(FILE* file, unsigned char* dst, unsigned long size, unsigned long offset,
+                     unsigned long limit) {
+    unsigned long done = 0;
+    while (done < size) {
+        const unsigned long at = offset + done, left = size - done;
+        if (file == sAheadFile && at >= sAheadStart && at < sAheadEnd) {
+            const unsigned long ready = sAheadEnd - at < left ? sAheadEnd - at : left;
+            memcpy(dst + done, sAhead + (at - sAheadStart), ready);
+            done += ready;
+            continue;
+        }
+        if (fseek(file, (long)at, SEEK_SET) != 0) {
+            return done != 0 ? (long)done : -1;
+        }
+        const bool ahead = left < READ_AHEAD;
+        const unsigned long rest = limit - at < READ_AHEAD ? limit - at : READ_AHEAD;
+        const unsigned long want = ahead ? rest : left;
+        const unsigned long got = fread(ahead ? sAhead : dst + done, 1, want, file);
+        sReadCount++;
+        sReadBytes += got;
+        if (!ahead) {
+            return (long)(done + got);
+        }
+        sAheadFile = file;
+        sAheadStart = at;
+        sAheadEnd = at + got;
+        if (got == 0) {
+            break;
+        }
+    }
+    return (long)done;
+}
+
 long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offset) {
     unsigned long long start = svcGetSystemTick();
     HostFile* f = (HostFile*)file;
-    long result;
-    if (f->file != NULL) {
-        result = fseek(f->file, (long)offset, SEEK_SET) == 0 ? (long)fread(pDst, 1, size, f->file) : -1;
-    } else {
-        if (offset >= f->size) {
-            size = 0;
-        } else if (size > f->size - offset) {
-            size = f->size - offset;
-        }
-        LightLock_Lock(&sPackLock);
-        result = fseek(sPack, (long)(f->offset + offset), SEEK_SET) == 0 ? (long)fread(pDst, 1, size, sPack) : -1;
-        LightLock_Unlock(&sPackLock);
+    if (offset >= f->size) {
+        size = 0;
+    } else if (size > f->size - offset) {
+        size = f->size - offset;
     }
+    const unsigned long base = f->file != NULL ? 0 : f->offset;
+    const unsigned long end = base + f->size;
+    LightLock_Lock(&sPackLock);
+    if (f->file == NULL && end != sLastFileEnd) {
+        sInOrder = base == sLastFileEnd;
+        sLastFileEnd = end;
+    }
+    long result = readCard(f->file != NULL ? f->file : sPack, (unsigned char*)pDst, size,
+                           base + offset, f->file == NULL && sInOrder ? sPackSize : end);
+    LightLock_Unlock(&sPackLock);
     sReadTicks += svcGetSystemTick() - start;
-    sReadBytes += result > 0 ? (unsigned long)result : 0;
-    sReadCount++;
     return result;
 }
 
 void hostFileClose(void* file) {
     HostFile* f = (HostFile*)file;
     if (f->file != NULL) {
+        LightLock_Lock(&sPackLock);
+        if (sAheadFile == f->file) {
+            sAheadFile = NULL;  // a file opened later may get the same address
+        }
+        LightLock_Unlock(&sPackLock);
         fclose(f->file);
     }
     free(f);
@@ -315,8 +412,11 @@ long hostFileSizeMode(void* file) {
     return fstat(fileno((FILE*)file), &info) == 0 ? (long)info.st_size : -1;
 }
 
-void hostFileCloseMode(void* file) {
-    fclose((FILE*)file);
+int hostFileCloseMode(void* file, int written) {
+    FILE* f = (FILE*)file;
+    // What was written, on the card before the close: a full or missing card fails here.
+    const int onCard = !written || (fflush(f) == 0 && fsync(fileno(f)) == 0);
+    return fclose(f) == 0 && onCard ? 0 : -1;
 }
 
 int hostFileCreate(const char* path) {

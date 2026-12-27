@@ -1,9 +1,11 @@
 #include "Game/NPC/Kinopio.hpp"
 #include "Game/Enemy/AnimScaleController.hpp"
 #include "Game/LiveActor/LodCtrl.hpp"
+#include "Game/LiveActor/ModelManager.hpp"
 #include "Game/LiveActor/Nerve.hpp"
 #include "Game/MapObj/MapObjConnector.hpp"
 #include "Game/NPC/NPCActorItem.hpp"
+#include "Game/NPC/TalkMessageCtrl.hpp"
 #include "Game/NPC/TalkMessageFunc.hpp"
 #include "Game/Util.hpp"
 
@@ -61,7 +63,50 @@ namespace {
 Kinopio::Kinopio(const char* pName)
     : NPCActor(pName), mObjArg0(), mBehavior(-1), mAppearBehavior(-1), mGoodsIndex(-1), _17C(), mTakeOutStar(), mIsSpawnPowerStarMode(), _185() {
     _16C.set(0.0f, 0.0f, 0.0f, 1.0f);
+#ifdef __OLD3DS__
+    static u32 sCount;
+    mRestLoops3DS = 0;
+    mRestPhase3DS = sCount++;
+#endif
 }
+
+#ifdef __OLD3DS__
+// A Toad standing in its place, too far from the player to notice, talk or be touched, with no
+// hit to answer. Its loop would choose again what it already does.
+bool Kinopio::isRestingFar3DS() const {
+    const f32 far = 1500.0f;
+    if (!isNerve(GET_NERVE(Kinopio, KinopioNrvFar)) &&
+        !isNerve(GET_NERVE(Kinopio, KinopioNrvWait))) {
+        return false;
+    }
+    if (_E2 || _E3 || _E4 || _E5 || _E6 || _17C != nullptr || mRailRider != nullptr) {
+        return false;
+    }
+    if (mModelManager == nullptr || mFlag.mIsDead || mFlag.mIsStoppedAnim ||
+        !mVelocity.isZero()) {
+        return false;
+    }
+    // A negative talk distance means "from anywhere", and a speech balloon doubles it.
+    if (mMsgCtrl != nullptr && (mMsgCtrl->mTalkDistance < 0.0f ||
+                                mMsgCtrl->mTalkDistance * 2.0f > far ||
+                                !MR::isTalkNone(mMsgCtrl))) {
+        return false;
+    }
+    return !MR::isNearPlayer(this, far) && !MR::isDemoActive();
+}
+
+// Such a Toad runs its whole update once in 4 loops, after 1 second at rest. Its animation and
+// its sounds advance every loop, so it moves as before on the screen.
+void Kinopio::movement() {
+    mRestLoops3DS = isRestingFar3DS() ? mRestLoops3DS + 1 : 0;
+    if (mRestLoops3DS > 60 && ((mRestLoops3DS + mRestPhase3DS) & 3) != 0) {
+        mModelManager->update();
+        MR::actorSoundMovement(this);
+        return;
+    }
+    NPCActor::movement();
+}
+#endif
 
 void Kinopio::init(const JMapInfoIter& rIter) {
     MR::initDefaultPosAndQuat(this, rIter);

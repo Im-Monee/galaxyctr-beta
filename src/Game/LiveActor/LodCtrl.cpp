@@ -44,9 +44,9 @@ LodCtrl::LodCtrl(LiveActor* pActor, const JMapInfoIter& rIter) {
     _28 = &def;
     MR::getClippingDirector()->entryLodCtrl(this, rIter);
     mActorLightCtrl = mActor->mActorLightCtrl;
-    // 3DS: the model's radius, measured on first use, for the lower detail choice.
-#ifdef __3DS__
-    mRadius3DS = -1.0f;
+#ifdef __OLD3DS__
+    mTurn3DS = reinterpret_cast< uintptr_t >(this) / sizeof(LodCtrl);
+    mViews3DS = 0xFF;
 #endif
 }
 
@@ -100,6 +100,9 @@ void LodCtrl::kill() {
 
 void LodCtrl::validate() {
     appear();
+#ifdef __OLD3DS__
+    mViews3DS = 0xFF;
+#endif
     _18 = 1;
 }
 
@@ -108,8 +111,29 @@ void LodCtrl::invalidate() {
     _18 = 0;
 }
 
+#ifdef __OLD3DS__
+// True 1 loop in 4, and at once when a view group or a demo asks for another model.
+bool LodCtrl::isChosen3DS() {
+    const u8 views = *_1C | *_20 << 1 | *_24 << 2 | *_28 << 3;
+    if (hostLowMemory() && ++mTurn3DS % 4 != 0 && views == mViews3DS) {
+        return false;
+    }
+    mViews3DS = views;
+    return true;
+}
+#endif
+
 void LodCtrl::update() {
     if (!MR::isDead(mActor) && _18) {
+#ifdef __OLD3DS__
+        if (!isChosen3DS()) {
+            if (_8 != nullptr && _8 != mActor) {
+                MR::copyTransRotateScale(mActor, _8);
+            }
+            return;
+        }
+        const LiveActor* const shown = _8;
+#endif
         bool hasLod = _10 || _14;
         if (!hasLod) {
             if (*_28) {
@@ -122,24 +146,6 @@ void LodCtrl::update() {
         }
 
         f32 distance = calcDistanceToCamera();
-#ifdef __3DS__
-        // With the 96 MB of an Old 3DS, while the game runs behind the clock (hostPerfDetail under 1), the simpler models come
-        // in sooner: the distance from the model's surface, divided by the detail level, when it
-        // is the larger one. Near or on a planet it is not, and the Wii distance from its centre
-        // decides as before (CIA 0.12.12 dropped an early LOD for showing the low model there).
-        const f32 detail = hostPerfDetail();
-        if (detail < 1.0f && hostLowMemory()) {
-            if (mRadius3DS < 0.0f) {
-                MR::calcModelBoundingRadius(&mRadius3DS, mActor);
-                const TVec3f& scale = mActor->mScale;
-                mRadius3DS *= MR::max(MR::max(scale.x, scale.y), scale.z);
-            }
-            const f32 fromSurface = (distance - mRadius3DS) / detail;
-            if (fromSurface > distance) {
-                distance = fromSurface;
-            }
-        }
-#endif
         f32 lowDistance = _4;
         f32 middleDistance = _0;
         if (*_28) {
@@ -163,6 +169,12 @@ void LodCtrl::update() {
         if (_8 && _8 != mActor) {
             MR::copyTransRotateScale(mActor, _8);
         }
+#ifdef __OLD3DS__
+        // The model that goes away is hidden by the next choice: at the next loop.
+        if (_8 != shown) {
+            mViews3DS = 0xFF;
+        }
+#endif
 #ifdef __3DS__
         // The model each instance shows, per loop, for the periodic log (native.cpp).
         gRvl3DSLodShown[*_28 ? 3 : _14 != nullptr && _8 == _14 ? 2 : _10 != nullptr && _8 == _10 ? 1 : 0]++;

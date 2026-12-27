@@ -8,6 +8,10 @@
 namespace {
     // hPrintFixReactionLength
     const f32 hOverlapAddValue = 1.2f;
+#ifdef __3DS__
+    // The places for the contacts of a check, made once: nothing reads them before they are written.
+    HitInfo sLocalPlanes[32];
+#endif
 };  // namespace
 
 Binder::Binder(MtxPtr pMtx, const TVec3f* pPosition, const TVec3f* pGravity, f32 radius, f32 offsetY, u32 planeNum)
@@ -122,7 +126,11 @@ const TVec3f Binder::bind(const TVec3f& rVelocity) {
     }
 
     TVec3f startPosition(position);
+#ifdef __3DS__
+    HitInfo* const localPlanes = sLocalPlanes;
+#else
     HitInfo localPlanes[32];
+#endif
     u32 capacity = _24;
     HitInfo* planes;
     if (capacity == 0) {

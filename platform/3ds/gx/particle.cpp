@@ -158,8 +158,15 @@ namespace {
                (timg->mFormat == GX_TF_I4 || timg->mFormat == GX_TF_I8 || timg->mFormat == GX_TF_IA4 || timg->mFormat == GX_TF_IA8);
     }
 
-    // A texel coordinate inside the texture by its wrap mode.
+    // A texel coordinate inside the texture by its wrap mode. Most are inside already or 1 texel
+    // out, which needs none of the ARM11's slow divisions.
     s32 wrapTexel(s32 x, s32 size, u8 mode) {
+        if (x >= 0 && x < size) {
+            return x;
+        }
+        if (mode == GX_REPEAT && x >= -size && x < 2 * size) {
+            return x < 0 ? x + size : x - size;
+        }
         if (mode == GX_REPEAT) {
             return ((x % size) + size) % size;
         }
@@ -197,27 +204,79 @@ namespace {
         }
     }
 
-    // Coordinate 0 moved as GX moves it: the indirect texture read at coordinate 1 (bilinear), its
-    // (S, T, U) as GX_ITF_8 takes them (alpha, blue, green: alpha, intensity, intensity) less 128
-    // (GX_ITB_STU), through the matrix, in texels of texture 0 (JPAResource::setPTev).
-    TVec2f rippled(const TVec2f& uv0, const TVec2f& uv1, const ResTIMG* indirect, f32 width, f32 height) {
+    // The indirect texture read at coordinate 1 (bilinear): its alpha and its intensity.
+    struct Indirect {
+        f32 a, i;
+    };
+    Indirect readIndirect(const TVec2f& uv1, const ResTIMG* indirect) {
         const u8* image = reinterpret_cast< const u8* >(indirect) + indirect->mImageDataOffset;
         const s32 w = indirect->mWidth, h = indirect->mHeight;
         const f32 fx = uv1.x * w - 0.5f, fy = uv1.y * h - 0.5f;
         const f32 x0f = floorf(fx), y0f = floorf(fy);
         const f32 ax = fx - x0f, ay = fy - y0f;
         const s32 x0 = static_cast< s32 >(x0f), y0 = static_cast< s32 >(y0f);
-        f32 a = 0.0f, i = 0.0f;
+        Indirect sum = {0.0f, 0.0f};
         for (u32 k = 0; k < 4; k++) {
             const s32 x = wrapTexel(x0 + static_cast< s32 >(k & 1), w, indirect->mWrapS);
             const s32 y = wrapTexel(y0 + static_cast< s32 >(k >> 1), h, indirect->mWrapT);
             const f32 weight = ((k & 1) != 0 ? ax : 1.0f - ax) * ((k >> 1) != 0 ? ay : 1.0f - ay);
             f32 ta, ti;
             readTexel(indirect, image, x, y, ta, ti);
-            a += weight * ta;
-            i += weight * ti;
+            sum.a += weight * ta;
+            sum.i += weight * ti;
         }
-        const f32 s = a - 128.0f, t = i - 128.0f;
+        return sum;
+    }
+
+    // What a grid reads from its indirect texture, kept: the quads of an effect read the same
+    // points again and again (Honeyhive's water, 1000 points a picture). Only what the last
+    // frames used is trusted, as another scene can have another texture at the same address.
+    struct IndirectGrid {
+        const ResTIMG* texture;
+        u32 cells;
+        TVec2f corners[4];
+        unsigned long frame;
+        Indirect values[kRipplePoints];
+    };
+    const u32 kIndirectGrids = 8;
+    IndirectGrid sIndirectGrids[kIndirectGrids];
+    u32 sNextIndirectGrid;
+
+    const Indirect* findIndirectGrid(const ResTIMG* texture, u32 cells, const TVec2f* corners) {
+        const unsigned long frame = hostGfxFrameId();
+        for (IndirectGrid& grid : sIndirectGrids) {
+            if (grid.texture == texture && grid.cells == cells && frame - grid.frame <= 2 &&
+                memcmp(grid.corners, corners, sizeof(grid.corners)) == 0) {
+                grid.frame = frame;
+                return grid.values;
+            }
+        }
+        IndirectGrid& grid = sIndirectGrids[sNextIndirectGrid++ % kIndirectGrids];
+        grid.texture = texture;
+        grid.cells = cells;
+        memcpy(grid.corners, corners, sizeof(grid.corners));
+        grid.frame = frame;
+        Indirect* out = grid.values;
+        for (u32 row = 0; row <= cells; row++) {
+            const f32 v = static_cast< f32 >(row) / cells;
+            for (u32 col = 0; col <= cells; col++) {
+                const f32 u = static_cast< f32 >(col) / cells;
+                const f32 wa = (1.0f - u) * (1.0f - v), wb = u * (1.0f - v);
+                const f32 wc = u * v, wd = (1.0f - u) * v;
+                const TVec2f* c = corners;
+                const TVec2f at(wa * c[0].x + wb * c[1].x + wc * c[2].x + wd * c[3].x,
+                                wa * c[0].y + wb * c[1].y + wc * c[2].y + wd * c[3].y);
+                *out++ = readIndirect(at, texture);
+            }
+        }
+        return grid.values;
+    }
+
+    // Coordinate 0 moved as GX moves it: the indirect texture's (S, T, U) as GX_ITF_8 takes them
+    // (alpha, blue, green: alpha, intensity, intensity) less 128 (GX_ITB_STU), through the
+    // matrix, in texels of texture 0 (JPAResource::setPTev).
+    TVec2f rippled(const TVec2f& uv0, const Indirect& read, f32 width, f32 height) {
+        const f32 s = read.a - 128.0f, t = read.i - 128.0f;
         const f32 ds = sIndirectMtx[0] * s + (sIndirectMtx[1] + sIndirectMtx[2]) * t;
         const f32 dt = sIndirectMtx[3] * s + (sIndirectMtx[4] + sIndirectMtx[5]) * t;
         return TVec2f(uv0.x + ds / width, uv0.y + dt / height);
@@ -297,6 +356,7 @@ namespace {
                 const TVec2f* c0 = &sBatchUv0[q[0]];
                 const TVec2f* c1 = &sBatchUv1[q[0]];
                 const u32 cells = rippleCells(c);
+                const Indirect* read = findIndirectGrid(indirect, cells, c1);
                 for (u32 row = 0; row <= cells; row++) {
                     const f32 v = static_cast< f32 >(row) / cells;
                     for (u32 col = 0; col <= cells; col++) {
@@ -312,7 +372,7 @@ namespace {
                         const TVec2f uv0(wa * c0[0].x + wb * c0[1].x + wc * c0[2].x + wd * c0[3].x, wa * c0[0].y + wb * c0[1].y + wc * c0[2].y + wd * c0[3].y);
                         const TVec2f uv1(wa * c1[0].x + wb * c1[1].x + wc * c1[2].x + wd * c1[3].x, wa * c1[0].y + wb * c1[1].y + wc * c1[2].y + wd * c1[3].y);
                         sRippleUv1[sRippleCount] = uv1;
-                        sRippleUv0[sRippleCount] = rippled(uv0, uv1, indirect, width, height);
+                        sRippleUv0[sRippleCount] = rippled(uv0, *read++, width, height);
                         sRippleCount++;
                     }
                 }
@@ -336,7 +396,8 @@ namespace {
                     const u16 index = q[k];
                     sRippleVertices[sRippleCount] = sBatchVertices[index];
                     sRippleUv1[sRippleCount] = sBatchUv1[index];
-                    sRippleUv0[sRippleCount] = rippled(sBatchUv0[index], sBatchUv1[index], indirect, width, height);
+                    sRippleUv0[sRippleCount] =
+                        rippled(sBatchUv0[index], readIndirect(sBatchUv1[index], indirect), width, height);
                     sRippleIndices[sRippleIndexCount++] = static_cast< u16 >(sRippleCount++);
                 }
                 i += 3;
@@ -785,6 +846,9 @@ namespace JPA3DS {
         if (id == GX_TEVREG0) {
             sPrm = color;
         } else if (id == GX_TEVREG1) {
+            // No combiner reads its alpha, and children that take their parent's colour have in
+            // it what the memory had before (JPABaseParticle::init_c): that must not end a batch.
+            color.a = 0xFF;
             if (packColor(color) != packColor(sEnv)) {
                 drawBatchFor(FLUSH_ENV);
             }
