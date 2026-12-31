@@ -95,7 +95,7 @@ music is off, the camera's small red "no" sign is on its corner and moves with t
 window and its sky stand still. The main menu then says so, with a button that turns the setting
 back on in Windows. Everything moves again at once.
 
-**Settings.** They have 3 parts: *General*, *Video* and *Save data*. *Video* holds:
+**Settings.** They have 4 parts: *General*, *Video*, *Save data* and *HOME Menu banner*. *Video* holds:
 
 - the frame rate: 60 by default, or 30, 120, 144, 165, 240, the screen's own, or no limit
 - VSync
@@ -139,9 +139,10 @@ files are converted.
 |---|---|---|
 | Update | Checks GitHub for a newer release. If there is one, downloads its source code and port program into `GalaxyCTR-Builder-files`. Without internet, uses the newest copy it already has. | [`launcher.py`](../tools/beta/launcher.py) |
 | Console | Asks at every build whether the game is for a New 3DS or an Old 3DS. The answer decides the CIA files and whether the movies are converted ([details](#new-3ds-or-old-3ds)). | `ask_console`, `CONSOLES` |
+| Logo | Asks at every build which logo the 3D HOME Menu banner shows: GalaxyCTR's or *Super Mario Galaxy*'s. | `ask_logo`, `LOGOS` |
 | Settings | Asks once whether to keep the game files between builds, and saves the answer in `settings.txt`. | `ask_keep_files`, `Settings` |
 | 1. Disc image | Asks for the disc image, in any format [nod-rs](https://github.com/encounter/nod-rs) reads (ISO, WBFS, RVZ and others). Checks that it is *Super Mario Galaxy*, USA, revision 0. An image that cannot be read yet is named as such: one still being copied or unpacked, an incomplete ISO, or one a cloud folder such as OneDrive keeps online. | `choose_disc`, `read_disc_info`, `disc_not_ready` |
-| 2. Extracting | Checks the free space, extracts the disc and checks that `main.dol` is the original (SHA-1). Takes the HOME Menu icon and banner from the game's own save icon. | `extract_disc`, `make_icon_and_banner` |
+| 2. Extracting | Checks the free space, extracts the disc and checks that `main.dol` is the original (SHA-1). Takes the HOME Menu icon and a flat banner from the game's own save icon, then makes the 3D banner (see [The 3D Banner](#the-3d-banner)). | `extract_disc`, `make_icon_and_banner`, `make_3d_banner`, `make_banner_sound` |
 | 3. Converting | First the sounds, into the 3DS sound formats (`smg/files/NW4C`, with [pysar-core](https://github.com/Ogu-99/pysar_backend), about 10 minutes, only the first time with the kept files). Then the game files: byte order, textures, models, music, movies (H.264, with FFmpeg, downloaded if missing, only for a New 3DS), the game data inside `main.dol`, and the SD file cache. The longest step. | `convert_audio`, which runs [`nw4c_audio.py`](../tools/3ds/nw4c_audio.py), and `convert_files`, which runs [`convert_smg_files.py`](../tools/3ds/convert_smg_files.py) |
 | 4. Building the CIA | Makes the icon and banner with bannertool, then the CIA with makerom from the port's program. The New 3DS gets 1 CIA file, the Old 3DS gets 2. | `make_cias`, `console_rsf`, [`cia_showcase.rsf`](../tools/3ds/cia_showcase.rsf) |
 | 5. Copying to the 3DS | Says the build is complete and asks whether to copy now. Then asks how: over Wi-Fi with FTP (the address an FTP app on the 3DS shows, as `ip:port`, and how many files to send at once, 1 to 10, 5 by default) or to the SD card in this computer (its drive letter). Replaces the game files in `smg/` and deletes only the ones the new build no longer uses (on a card in this computer, the files already there unchanged are not copied again), **keeps your saves** (`smg/nand`), copies the CIA files to `cias/` and deletes there the ones of the other console and of older releases, and warns if the sound firmware is missing. If you copy later, it prints the steps to do it by hand and saves them in `install_guide.txt`. | `copy_now`, `copy_over_ftp`, `ftp_parallel`, `choose_sd_card`, `copy_to_sd`, `write_install_guide` |
@@ -152,6 +153,45 @@ column names its functions.
 
 If something goes wrong, the builder says what and why. Everything it printed is also in
 `galaxyctr-builder-log.txt`, in your user folder.
+
+## The 3D Banner
+
+Mario and Luma fly in when you select the game in the HOME Menu, then hover in front of a window
+into space. The logo above them is your choice.
+
+**Changing the logo.** You can switch logos after a build with *Settings > HOME Menu banner > Change the
+logo* (`LogoCard`, `change_logo`). This only builds a new CIA, for the same console as your last build.
+Install it over the game. Your saves and the game files stay as they are. It takes about a minute if you
+kept the game files. If you didn't, the builder needs the disc image and extracts it again first. The game
+files on the 3DS also have to be from the same version of the builder. If they aren't, nothing is copied and
+the builder tells you to run a full build.
+
+**How it is made.** The banner and its sound are made from your disc, which takes about a minute. The files
+in `branding/` only have our own parts (the sky, the trail, the lighting and the GalaxyCTR logo) and a recipe
+for adding everything from the game:
+
+| Part | Source on the disc |
+|---|---|
+| Mario and Luma | the vertices of `Mario.arc`, `MarioFace.arc`, `MarioHandL.arc`, `MarioHandR.arc` and `Tico.arc` |
+| Mario's textures and blinking | the textures of `Mario.arc`, with the banner's own lighting |
+| Mario's flying animation | `SpaceFlyLoop` in `MarioAnime.arc`, blended into the banner's pose |
+| The 4 planets | their models, rendered as small textures |
+| The sparkles | `ParticleData/Effect.arc` |
+| The *Super Mario Galaxy* logo | `LayoutData/TitleLogo.arc` |
+| The voice, *Super Mario Galaxy!* | `opening.bnr` (the Wii Menu banner), 6% faster to fit the 3DS's 3 second limit |
+
+**Why it doesn't spin.** The HOME Menu slowly rotates every banner, and spins it when you blow into the
+microphone. With the `IsModelCoordinate` flag, that rotation is sent to the GPU as a single matrix, and an
+invisible mesh is drawn first to receive it. The banner's lighting tables end with 2 extra GPU commands that
+reset the rotation before anything visible is drawn. The height isn't reset, so the banner still hops when
+you blow.
+
+If the banner can't be made, the builder tells you, uses the flat picture instead and continues the build.
+On an Old 3DS, only the title you open has the 3D banner. The one you must not open keeps its warning sign.
+
+The code is in [`builder_banner.py`](../tools/beta/builder_banner.py) and, for the planets,
+[`builder_banner_planets.py`](../tools/beta/builder_banner_planets.py). The sound is made by
+[`builder_banner_sound.py`](../tools/beta/builder_banner_sound.py).
 
 ## Where Everything Goes
 
@@ -186,7 +226,7 @@ On the computer:
 
 | File | |
 |---|---|
-| `settings.txt` | your answers: `keep_files` (yes or no), `work_folder` (where the kept files are), `disc_image` (the disc image chosen last), `look_disc` (the disc the game's look was made from), `ftp_address`, `ftp_connections` (1 to 10, 5 when missing, the last number chosen in the FTP copy's window), `last_sd_letter`, and `remember_window` (yes or no) with `window_geometry` (where the window was left: its position, its size as you dragged its borders, whether it was maximized, and the screen). The *Video* settings are here too. The console is not, because the builder asks for it every time. Change them in *Settings* (the FTP connections in the copy's window), edit the file, or delete it to be asked again. |
+| `settings.txt` | your answers: `keep_files` (yes or no), `work_folder` (where the kept files are), `disc_image` (the disc image chosen last), `look_disc` (the disc the game's look was made from), `ftp_address`, `ftp_connections` (1 to 10, 5 when missing, the last number chosen in the FTP copy's window), `last_sd_letter`, and `remember_window` (yes or no) with `window_geometry` (where the window was left: its position, its size as you dragged its borders, whether it was maximized, and the screen). The *Video* settings are here too. `console` (new or old) is the one of your last build. Only *Change the logo* uses it: a build asks every time. Change them in *Settings* (the FTP connections in the copy's window), edit the file, or delete it to be asked again. |
 | `install_guide.txt` | the steps to copy the files by hand, when you chose to copy later. It is the only file made next to the builder. |
 
 Everything else the builder keeps is in your user settings folder (`%APPDATA%\GalaxyCTR` on
