@@ -328,8 +328,13 @@ static long readCard(FILE* file, unsigned char* dst, unsigned long size, unsigne
     return (long)done;
 }
 
+// for early reader below: it stays off the card while the game itself is reading.
+static unsigned long sGameReads;           // going on now
+static unsigned long long sLastGameRead;   // when the last one ended
+
 long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offset) {
     unsigned long long start = svcGetSystemTick();
+    __atomic_add_fetch(&sGameReads, 1, __ATOMIC_SEQ_CST);
     HostFile* f = (HostFile*)file;
     if (offset >= f->size) {
         size = 0;
@@ -346,7 +351,9 @@ long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offs
     long result = readCard(f->file != NULL ? f->file : sPack, (unsigned char*)pDst, size,
                            base + offset, f->file == NULL && sInOrder ? sPackSize : end);
     LightLock_Unlock(&sPackLock);
-    sReadTicks += svcGetSystemTick() - start;
+    sLastGameRead = svcGetSystemTick();
+    __atomic_sub_fetch(&sGameReads, 1, __ATOMIC_SEQ_CST);
+    sReadTicks += sLastGameRead - start;
     return result;
 }
 
@@ -361,6 +368,129 @@ void hostFileClose(void* file) {
         fclose(f->file);
     }
     free(f);
+}
+
+// ##############################################################################################
+// # Reading early                                                                              #
+// #                                                                                            #
+// # One file at a time, read on core 2 while the game keeps running (gx/native.cpp decides     #
+// # which). It has its own handle on the pack, so the game never waits for sPackLock because   #
+// # of it. It reads 32 KB at a time and lets the game's own reads go first, but never waits    #
+// # longer than EARLY_WAIT_MS, or a long load would keep it from starting at all.              #
+// # It only reads sPackEntries, which nothing changes after openPack.                          #
+// ##############################################################################################
+#define EARLY_PIECE (32 * 1024)
+#define EARLY_WAIT_MS 20
+#define EARLY_QUIET_MS 2  // after a read of the game: its next one comes right behind
+enum { EARLY_FREE, EARLY_READING, EARLY_READ, EARLY_FAILED };
+static void* sEarlyThread;
+static bool sEarlyRefused;
+static LightEvent sEarlyWake;
+static volatile bool sEarlyQuit;
+static int sEarlyState = EARLY_FREE;
+static char sEarlyPath[384];
+static unsigned char* sEarlyDst;
+static unsigned long sEarlySize;
+static FILE* sEarlyPack;
+
+static void letGameRead(void) {
+    const unsigned long long msTicks = SYSCLOCK_ARM11 / 1000, start = svcGetSystemTick();
+    while (!sEarlyQuit && svcGetSystemTick() - start < EARLY_WAIT_MS * msTicks) {
+        const unsigned long long last = sLastGameRead, now = svcGetSystemTick();
+        if (__atomic_load_n(&sGameReads, __ATOMIC_SEQ_CST) == 0 && (now < last || now - last > EARLY_QUIET_MS * msTicks)) {
+            return;
+        }
+        svcSleepThread(500000);
+    }
+}
+
+static bool readEarly(void) {
+    const PackEntry* e = findPackSlot(sEarlyPath);
+    if (e->path == NULL) {
+        return false;
+    }
+    FILE* file = NULL;
+    unsigned long offset = 0;
+    const bool inPack = e->offset != PACK_UNPACKED;
+    if (inPack) {
+        if (e->size != sEarlySize) {
+            return false;
+        }
+        if (sEarlyPack == NULL) {
+            sEarlyPack = hostFileOpenUnbuffered(PACK_PATH);
+        }
+        file = sEarlyPack;
+        offset = e->offset;
+    } else {
+        file = hostFileOpenUnbuffered(sEarlyPath);
+    }
+    bool ok = file != NULL && fseek(file, (long)offset, SEEK_SET) == 0;
+    for (unsigned long done = 0; ok && done < sEarlySize;) {
+        const unsigned long left = sEarlySize - done;
+        const unsigned long want = left < EARLY_PIECE ? left : EARLY_PIECE;
+        letGameRead();
+        ok = !sEarlyQuit && fread(sEarlyDst + done, 1, want, file) == want;
+        done += want;
+    }
+    if (!inPack && file != NULL) {
+        fclose(file);
+    }
+    return ok;
+}
+
+static void earlyReader(void* arg) {
+    while (!sEarlyQuit) {
+        LightEvent_Wait(&sEarlyWake);
+        if (__atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE) == EARLY_READING) {
+            const bool ok = readEarly();
+            __atomic_store_n(&sEarlyState, ok ? EARLY_READ : EARLY_FAILED, __ATOMIC_RELEASE);
+        }
+    }
+    if (sEarlyPack != NULL) {
+        fclose(sEarlyPack);
+        sEarlyPack = NULL;
+    }
+}
+
+int hostEarlyReadStart(const char* path, void* dst, unsigned long size) {
+    const size_t length = strnlen(path, sizeof(sEarlyPath));
+    if (sEarlyRefused || sPack == NULL || length == sizeof(sEarlyPath) ||
+        __atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE) != EARLY_FREE) {
+        return 0;
+    }
+    if (sEarlyThread == NULL) {
+        LightEvent_Init(&sEarlyWake, RESET_ONESHOT);
+        sEarlyThread = hostEarlyReaderCreate(earlyReader, NULL, 0x4000);
+        if (sEarlyThread == NULL) {
+            sEarlyRefused = true;
+            return 0;
+        }
+    }
+    memcpy(sEarlyPath, path, length + 1);
+    sEarlyDst = dst;
+    sEarlySize = size;
+    __atomic_store_n(&sEarlyState, EARLY_READING, __ATOMIC_RELEASE);
+    LightEvent_Signal(&sEarlyWake);
+    return 1;
+}
+
+int hostEarlyReadState(void) {
+    const int state = __atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE);
+    if (state == EARLY_FREE || state == EARLY_READING) {
+        return state == EARLY_FREE ? 0 : 2;
+    }
+    __atomic_store_n(&sEarlyState, EARLY_FREE, __ATOMIC_RELEASE);
+    return state == EARLY_READ ? 1 : -1;
+}
+
+void hostEarlyReadStop(void) {
+    if (sEarlyThread != NULL) {
+        sEarlyQuit = true;
+        LightEvent_Signal(&sEarlyWake);
+        hostThreadJoin(sEarlyThread);
+        sEarlyThread = NULL;
+        sEarlyRefused = true;
+    }
 }
 
 // ##############################################################################################

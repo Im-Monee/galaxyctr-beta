@@ -433,8 +433,9 @@ namespace {
 // #                                                                                            #
 // # A large persistent group (512 triangles or more) has runs of 128 triangles with their own   #
 // # spheres (native.cpp computeChunks). Drawn by the GPU, the runs wholly outside one screen   #
-// # edge are left out: the rest of the indices go in one transient copy. A dome of the Comet   #
-// # Observatory seen in part sends only the part on screen (owner's idea of cells, 23 Nov).    #
+// # edge are left out. A dome of the Comet Observatory seen in part sends only the part on     #
+// # screen (owner's idea of cells, 23 Nov). The runs kept are drawn from the group's own       #
+// # indices, a draw for those in a row, so nothing is copied.                                  #
 // ##############################################################################################
 bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, const HostGfxTransform& t, u32 version,
                             bool* pSubmitted) {
@@ -463,34 +464,40 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, 
         sRunCullSent += d.indexCount / 3;
         return false;
     }
-    const u32 tail = d.indexCount > d.chunkCount * runIndices ? d.indexCount - d.chunkCount * runIndices : 0;
-    kept += tail;
+    const u32 covered = d.chunkCount * runIndices;
+    kept += d.indexCount > covered ? d.indexCount - covered : 0;
     sRunCullDraws++;
     sRunCullTriangles += dropped / 3;
     if (kept == 0) {
         *pSubmitted = true;
         return true;
     }
-    u16* indices = hostGfxIndexAllocTransient(kept);
-    if (indices == nullptr) {
-        return false;
-    }
-    u32 at = 0;
-    for (u32 c = 0; c < d.chunkCount; c++) {
-        const u32 k0 = c * runIndices;
-        const u32 k1 = k0 + runIndices < d.indexCount ? k0 + runIndices : d.indexCount;
-        if (!sOut[c] && k1 > k0) {
-            memcpy(indices + at, d.indices + k0, (k1 - k0) * sizeof(u16));
-            at += k1 - k0;
+    // this was one of my guesses for the dissapearing roof. it wasnt that lol, but its one less copy
+    // One run left out between two others is drawn with them: cheaper than another draw.
+    bool submitted = true;
+    for (u32 c = 0; c < d.chunkCount;) {
+        if (sOut[c]) {
+            c++;
+            continue;
         }
+        const u32 from = c;
+        u32 to = c + 1;
+        while (to < d.chunkCount && (!sOut[to] || (to + 1 < d.chunkCount && !sOut[to + 1]))) {
+            to++;
+        }
+        const u32 k0 = from * runIndices;
+        const u32 k1 = to == d.chunkCount || to * runIndices > d.indexCount ? d.indexCount : to * runIndices;
+        if (k1 > k0) {
+            submitted = hostGfxDrawNativeIndexed(d.first, d.indices + k0, k1 - k0, pState, &t, version) != 0 && submitted;
+            sRunCullSent += (k1 - k0) / 3;
+        }
+        c = to;
     }
-    if (tail != 0) {
-        memcpy(indices + at, d.indices + d.chunkCount * runIndices, tail * sizeof(u16));
-        at += tail;
+    if (d.indexCount > covered && sOut[d.chunkCount - 1]) {
+        submitted = hostGfxDrawNativeIndexed(d.first, d.indices + covered, d.indexCount - covered, pState, &t, version) != 0 && submitted;
     }
     sRunCullCopyTicks += hostGetTick() - testEnd;
-    sRunCullSent += at / 3;
-    *pSubmitted = hostGfxDrawNativeIndexed(d.first, indices, at, pState, &t, version) != 0;
+    *pSubmitted = submitted;
     return true;
 }
 

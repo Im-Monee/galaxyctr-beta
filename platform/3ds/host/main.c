@@ -168,6 +168,7 @@ static void stopHostThreads(void) {
     hostNw4cShutdown();    // the NW4C loader thread (nw4c_io.c)
     hostAudioShutdown();
     hostGfxStopWorker();
+    hostEarlyReadStop();
     if (sLogThread != NULL) {
         sLogThreadRunning = false;
         threadJoin(sLogThread, U64_MAX);

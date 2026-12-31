@@ -1676,3 +1676,9 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
   - `LodCtrl::update` (and `mRadius3DS`): no simpler models sooner while the game runs behind. `ClippingJudge` is as it was, but `hostDebugFarClip` now gives 0 by default, so that no actor clips past 300 m or nearer than on the Wii. In the port `native_clip.cpp` no longer leaves out draws of a few pixels.
   - **Why:** these limits followed the game's speed. With a planet left out the game was faster, the limit grew, the planet came back and the game was slower: in Good Egg Galaxy planets came and went without end (CIA 0.25.71 log: the detail between 40% and 100%).
   - Wii view: no change.
+
+## Drawing a particle straight into the vertex buffer (Dec 31 2026)
+
+- `src/Game/Util/DirectDraw.cpp` AND `include/Game/Util/DirectDraw.hpp`, both inside `#ifdef __3DS__`: the part of `TDDraw::drawParticleTriangles` that fills in the state is its own function now, `makeParticleState`. The draw itself is the same!
+  - **Why:** the rippled particles (`platform/3ds/gx/particle.cpp`) put their points right where the GPU reads them instead of going through a copy, so they only need the state.
+  - Wii view: no change, both files come out identical with `__3DS__` off. Wii SHA-1 not checked, dont have the tools for it here unfortunately

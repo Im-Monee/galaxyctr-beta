@@ -971,13 +971,9 @@ namespace TDDraw {
         vertex.s0 = vertex.t0 = vertex.s1 = vertex.t1 = vertex.s2 = vertex.t2 = 0.0f;
     }
 
-    void drawParticleTriangles(HostGfxVertex* vertices, const TVec2f* uv0, const TVec2f* uv1, u32 count, const u16* indices, u32 indexCount,
-                               JUTTexture* texture0, JUTTexture* texture1, u32 constant, const HostGfxStage* stages, u32 stageCount,
-                               u8 bufferAlpha) {
-        if (vertices == nullptr || uv0 == nullptr || count < 3 || indexCount < 3 || stageCount == 0 || stageCount > HOST_GFX_STAGES) {
-            return;
-        }
-        HostGfxState state = {};
+    void makeParticleState(HostGfxState& state, JUTTexture* texture0, JUTTexture* texture1, u32 constant, const HostGfxStage* stages,
+                           u32 stageCount, u8 bufferAlpha) {
+        state = HostGfxState();
         state.textures[0] = texture0 != nullptr ? rvl3DSGetJUTTexture(texture0) : nullptr;
         state.textures[1] = texture1 != nullptr ? rvl3DSGetJUTTexture(texture1) : nullptr;
         state.stageCount = static_cast< u8 >(stageCount);
@@ -987,13 +983,23 @@ namespace TDDraw {
                                        ((constant & 0xFF) << 24);
         }
         state.bufferUpdateAlpha = bufferAlpha;
+        applyDirectState(state);
+    }
+
+    void drawParticleTriangles(HostGfxVertex* vertices, const TVec2f* uv0, const TVec2f* uv1, u32 count, const u16* indices, u32 indexCount,
+                               JUTTexture* texture0, JUTTexture* texture1, u32 constant, const HostGfxStage* stages, u32 stageCount,
+                               u8 bufferAlpha) {
+        if (vertices == nullptr || uv0 == nullptr || count < 3 || indexCount < 3 || stageCount == 0 || stageCount > HOST_GFX_STAGES) {
+            return;
+        }
+        HostGfxState state;
+        makeParticleState(state, texture0, texture1, constant, stages, stageCount, bufferAlpha);
         for (u32 i = 0; i < count; i++) {
             rvl3DSMapJUTTextureCoord(texture0, uv0[i].x, uv0[i].y, vertices[i].s0, vertices[i].t0);
             if (uv1 != nullptr) {
                 rvl3DSMapJUTTextureCoord(texture1, uv1[i].x, uv1[i].y, vertices[i].s1, vertices[i].t1);
             }
         }
-        applyDirectState(state);
         hostGfxDraw(vertices, count, indices, indexCount, HOST_GFX_TRIANGLES, &state);
     }
 

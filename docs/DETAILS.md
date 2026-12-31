@@ -103,7 +103,7 @@ on the PICA through Citro3D:
 
 | What | How |
 |---|---|
-| **Models** | Materials and vertices are compiled on the PC (`tools/3ds/native/mat.py`, `n3d.py`) into PICA-ready `.n3d` files. [`native.cpp`](../platform/3ds/gx/native.cpp) loads them. [`native_submit.cpp`](../platform/3ds/gx/native_submit.cpp) draws them with the game's matrices and animated values. |
+| **Models** | Materials and vertices are compiled on the PC (`tools/3ds/native/mat.py`, `n3d.py`) into PICA-ready `.n3d` files. [`native.cpp`](../platform/3ds/gx/native.cpp) loads them. [`native_submit.cpp`](../platform/3ds/gx/native_submit.cpp) draws them with the game's matrices and animated values. On N3DS the models a scene hasn't drawn yet are read in the background ([`fs.c`](../platform/3ds/host/fs.c), "Reading early"), so the first draw doesn't wait for the SD card. |
 | **Hand-written draws** (effects, HUD, water...) | `TDDraw` (`DirectDraw.*`). The game's draw code has 3DS branches that set Citro3D state, through one GX-to-PICA table ([`GXToCitro3D.hpp`](../platform/3ds/include/GXToCitro3D.hpp)). |
 | **Particles** (JPA) | batched by [`particle.cpp`](../platform/3ds/gx/particle.cpp) |
 | **2D layouts** (nw4r) | colour stages compiled by [`tev_compile.cpp`](../platform/3ds/gx/tev_compile.cpp) |

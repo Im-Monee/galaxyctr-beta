@@ -423,6 +423,13 @@ namespace {
         // (skinned, CPU positions, deferred texture matrices): null until first needed.
         u8* raw;
         u32 rawSize;
+        // The .n3d and .far read before their first draw ("Reading models early"), or null.
+        u32 groupCount;
+        u8* early;
+        u8* farEarly;
+        u32 farEarlySize;
+        bool earlyTried, farEarlyTried;
+        bool resident;  // was here before this scene: read after the scene's own models
         // The far model (.far next to the .n3d, tools/3ds/native/far.py): the whole model as one
         // draw, for when an instance is small on screen. None when farVertexCount is 0.
         u16 farDrw, farMaterial;
@@ -478,10 +485,15 @@ namespace {
         }
     }
 
+    void* mallocOverEarly(u32 size);
+
     // The model's .n3d in memory, read on first use; null when it does not fit the budget.
     const u8* rawFile(NativeModel& m) {
         if (m.raw != nullptr) {
             return m.raw;
+        }
+        if (m.early != nullptr) {
+            return nullptr;  // uploadFile has it in memory already
         }
         void* file = hostFileOpen(m.path);
         if (file == nullptr) {
@@ -489,7 +501,7 @@ namespace {
         }
         long size = hostFileSize(file);
         if (size > 0 && sRawBytes + static_cast< u32 >(size) <= kRawBudget) {
-            m.raw = static_cast< u8* >(malloc(size));
+            m.raw = static_cast< u8* >(mallocOverEarly(size));
             if (m.raw != nullptr && hostFileRead(file, m.raw, size, 0) == size) {
                 m.rawSize = static_cast< u32 >(size);
                 sRawBytes += m.rawSize;
@@ -514,6 +526,10 @@ namespace {
     // were read one at a time, 9 ms each (Old 3DS, CIA 0.25.61).
     const u32 kUploadCacheBudget = 1024 * 1024;
     const u32 kUploadFileMax = 512 * 1024;
+    // N3DS has the room, in the normal heap: its linear heap is in pieces, and a file that found no
+    // place there was read group by group (AstroBaseB, 374 KB: 11 reads, 120 ms in one frame).
+    const u32 kUploadCacheBudgetNew = 2 * 1024 * 1024;
+    const u32 kUploadFileMaxNew = 1024 * 1024;
     const u32 kUploadIdleFrames = 120;
     // Left free of the GPU's memory: more than the textures want (jut_texture.cpp
     // kLinearReserve), so none of them goes for a file.
@@ -552,9 +568,16 @@ namespace {
         }
     }
 
+    u32 sEarlyUsed;  // group uploads from a file read early, since the last log
+
     // The model's file from the cache, read whole on a miss; null when it is too large or there is
     // no memory for it.
     const u8* uploadFile(const NativeModel& m, u32& size) {
+        if (m.early != nullptr) {
+            size = m.fileSize;
+            sEarlyUsed++;
+            return m.early;
+        }
         sUploadIdle = 0;
         sUploadCacheClock++;
         for (UploadFile& f : sUploadFiles) {
@@ -571,7 +594,10 @@ namespace {
         // Too large to keep: not even opened. Opening it only to read its size cost 330 ms a
         // group for a model outside the pack (over 2 MB): 9.8 s for the festival planet's 29
         // groups, in the scene's first frame (Old 3DS, CIA 0.25.44).
-        if (m.fileSize > kUploadFileMax) {
+        const bool isLowMemory = hostLowMemory() != 0;
+        const u32 fileMax = isLowMemory ? kUploadFileMax : kUploadFileMaxNew;
+        const u32 cacheBudget = isLowMemory ? kUploadCacheBudget : kUploadCacheBudgetNew;
+        if (m.fileSize > fileMax) {
             return nullptr;
         }
         void* file = hostFileOpen(m.path);
@@ -582,7 +608,7 @@ namespace {
         u8* data = nullptr;
         bool isLinear = false;
         UploadFile* slot = nullptr;
-        if (fileSize > 0 && static_cast< u32 >(fileSize) <= kUploadFileMax) {
+        if (fileSize > 0 && static_cast< u32 >(fileSize) <= fileMax) {
             // The least recently used files leave until the new one fits the budget and a slot.
             for (;;) {
                 UploadFile* lru = nullptr;
@@ -594,13 +620,13 @@ namespace {
                         lru = &f;
                     }
                 }
-                if (slot != nullptr && sUploadCacheBytes + fileSize <= kUploadCacheBudget) {
+                if (slot != nullptr && sUploadCacheBytes + fileSize <= cacheBudget) {
                     break;
                 }
                 releaseUploadFile(*lru);
             }
-            isLinear = hostGfxLinearFree() >= kUploadLinearLeft + fileSize;
-            data = static_cast< u8* >(isLinear ? hostLinearAlloc(fileSize) : malloc(fileSize));
+            isLinear = isLowMemory && hostGfxLinearFree() >= kUploadLinearLeft + fileSize;
+            data = static_cast< u8* >(isLinear ? hostLinearAlloc(fileSize) : mallocOverEarly(fileSize));
             if (data != nullptr && hostFileRead(file, data, fileSize, 0) != fileSize) {
                 freeUploadData(data, isLinear);
                 data = nullptr;
@@ -700,6 +726,67 @@ namespace {
     u32 sLoaded, sMissing;
 
     // ##############################################################################################
+    // # Reading models early (N3DS)                                                                #
+    // #                                                                                            #
+    // # A model's first draw waits for the card: 50 to 136 ms in one frame, a small stutter every  #
+    // # time something new came into view (0.26.0 log on a N3DSXL, the Observatory and Good Egg).  #
+    // # Putting the draw off instead makes models pop in one by one ("First uploads spread over    #
+    // # frames"). But theres about 14 MB of normal heap free on N3DS and a scene's models are      #
+    // # about 7, so the ones that havent been drawn yet are read in the background, starting       #
+    // # while the scene loads (fs.c, "Reading early"), and the first draw finds them in memory.    #
+    // # Nothing else changes: a model that isnt there yet is read when drawn, same as before.      #
+    // ##############################################################################################
+    // Good Egg's own models are 10.7 MB with the far ones, and the ones that are always loaded
+    // (powerups, the Observatory) are about 5 more, so those go last.
+    const u32 kEarlyBudget = 11 * 1024 * 1024;
+    const u32 kEarlyLeftFree = 3 * 1024 * 1024;  // of the normal heap, for everything else
+    const u32 kEarlyFirstFrame = 4;    // drawn frames of a scene before the resident ones start
+    const u32 kEarlyRetryFrames = 30;  // when theres no room, until it looks again
+    // And one free piece of this size: the reads at a draw want a file whole (kUploadFileMaxNew).
+    // With 3 MB free in small pieces, one of 603 KB found no place (Good Egg, N3DSXL).
+    // (so theres 3 MB free and it STILL cant find a spot.. took me a bit to figure that one out)
+    const u32 kEarlyLeftWhole = 1280 * 1024;
+    const u32 kEarlyGiveBack = 2 * 1024 * 1024;  // with less than this free, early files go
+    const u32 kEarlyCheckFrames = 8;
+    const u32 kEarlyGaveBackFrames = 600;  // until it reads again after that
+    u32 sEarlyPause;
+    u32 sEarlyTooLarge;  // this look: a file of this size found no room, smaller ones may
+    u32 sEarlyBytes, sEarlyFiles, sEarlyWaits, sEarlyNoRoom;
+    struct {
+        char path[384];
+        u8* data;  // null since nothing on its way
+        u32 size;
+        bool isFar;
+    } sEarlyJob;
+
+    void releaseEarly(NativeModel& m) {
+        if (m.early != nullptr) {
+            free(m.early);
+            sEarlyBytes -= m.fileSize;
+            m.early = nullptr;
+        }
+        if (m.farEarly != nullptr) {
+            free(m.farEarly);
+            sEarlyBytes -= m.farEarlySize;
+            m.farEarly = nullptr;
+        }
+    }
+
+    bool isUploadedWhole(const NativeModel& m) {
+        for (u32 g = 0; g < m.groupCount; g++) {
+            const Upload* ways = &m.uploads[g * 2 * kUploadWays];
+            bool found = false;
+            for (u32 w = 0; w < kUploadWays; w++) {
+                found = found || ways[w].indices != nullptr;
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ##############################################################################################
     // # Small helpers                                                                              #
     // #                                                                                            #
     // # Reading the file's little-endian fields, finding models and materials, vertex strides.     #
@@ -788,7 +875,7 @@ namespace {
                 room = 256 * 1024;
             }
             if (file != nullptr && room > 16 * 1024) {
-                piece = static_cast< u8* >(malloc(room));
+                piece = static_cast< u8* >(mallocOverEarly(room));
             }
         }
         ~GroupReader() { free(piece); }
@@ -1209,6 +1296,7 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     for (u32 i = 0; i < sModelCount; i++) {
         if (sModels[i].model == pModel || !isLive(sModels[i])) {
             releaseRaw(sModels[i]);
+            releaseEarly(sModels[i]);
         }
     }
     NativeModel* n = nullptr;
@@ -1231,6 +1319,8 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
         n = &sModels[sModelCount++];
         n->raw = nullptr;
         n->rawSize = 0;
+        n->early = nullptr;
+        n->farEarly = nullptr;
     }
     n->model = pModel;
     n->drawTicks = 0;
@@ -1253,6 +1343,10 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     n->materialCount = materialCount;
     n->path = storedPath;
     n->fileSize = fileSize;
+    n->groupCount = groupCount;
+    n->earlyTried = false;
+    n->farEarlyTried = false;
+    n->resident = false;
     n->miniatureGalaxy = isMiniatureGalaxyPath(storedPath);
     n->lensCuts = lensCutsOf(storedPath);
     loadFarHeader(*n, pModel);
@@ -1621,8 +1715,18 @@ void rvlNativeSyncMaterials(const J3DModel* pModel, const J3DModel* pSource) {
 // # in Battlerock with the Daredevil comet its model data was a float, 608.0, and the console   #
 // # stopped (public issue #2, Luma dump: data abort in rvlNativePacket, CIA 0.21.4).            #
 // ##############################################################################################
+extern "C" void rvl3DSForgetMiiIcons();  // rvl/rfl.cpp
+
 void rvlNativeSceneStart() {
+    rvl3DSForgetMiiIcons();
     sFramesSinceScene = 0;
+    for (u32 i = 0; i < sModelCount; i++) {
+        releaseEarly(sModels[i]);  // one on its way is dropped when it arrives (finishEarly)
+        sModels[i].earlyTried = false;
+        sModels[i].farEarlyTried = false;
+        sModels[i].resident = true;
+    }
+    sEarlyPause = 0;
     // The last scene's models are gone: their vertices leave the arena before this scene's come.
     // HeapMemoryWatcher::destroySceneHeap empties it too, but destroyGameHeap (a scene change that
     // also frees the file cache, as from the Comet Observatory into a planetarium) did not: the
@@ -1759,6 +1863,256 @@ bool rvlNativeDrawShape(J3DModel* pModel, u32 shapeIndex, const f32 (*pViewMtx)[
     return submitted;
 }
 
+namespace {
+
+    // Gives the file that has arrived to its model, if it's still there. False: still reading.
+    bool finishEarly() {
+        if (sEarlyJob.data == nullptr) {
+            return true;
+        }
+        const int state = hostEarlyReadState();
+        if (state == 2) {
+            return false;
+        }
+        u8* data = sEarlyJob.data;
+        sEarlyJob.data = nullptr;
+        for (u32 i = 0; state == 1 && i < sModelCount; i++) {
+            NativeModel& m = sModels[i];
+            char farName[384];
+            if (!isLive(m) || (sEarlyJob.isFar ? m.farEarly : m.early) != nullptr ||
+                (sEarlyJob.isFar ? !farPath(m, farName) || strcmp(farName, sEarlyJob.path) != 0
+                                 : m.fileSize != sEarlyJob.size || strcmp(m.path, sEarlyJob.path) != 0)) {
+                continue;
+            }
+            if (sEarlyJob.isFar) {
+                m.farEarly = data;
+                m.farEarlySize = sEarlyJob.size;
+            } else {
+                m.early = data;
+            }
+            sEarlyBytes += sEarlyJob.size;
+            sEarlyFiles++;
+            return true;
+        }
+        free(data);
+        return true;
+    }
+
+    // About to draw a model for the first time: when its file is on its way, the rest of that
+    // read is shorter than starting over.
+    void waitForEarly(const char* path) {
+        if (sEarlyJob.data == nullptr || strcmp(path, sEarlyJob.path) != 0) {
+            return;
+        }
+        sEarlyWaits++;
+        const u64 start = hostGetTick();
+        while (!finishEarly() && hostGetTick() - start < hostGetTickFrequency()) {
+            hostSleepMicroseconds(200);
+        }
+    }
+
+    // The early files of a model that is on the GPU already. False when it had none.
+    bool releaseUploadedEarly(NativeModel& m) {
+        bool freed = false;
+        if (m.early != nullptr && isUploadedWhole(m)) {
+            free(m.early);
+            sEarlyBytes -= m.fileSize;
+            m.early = nullptr;
+            freed = true;
+        }
+        if (m.farEarly != nullptr && m.farUpload.indices != nullptr) {
+            free(m.farEarly);
+            sEarlyBytes -= m.farEarlySize;
+            m.farEarly = nullptr;
+            freed = true;
+        }
+        return freed;
+    }
+
+    bool hasEarlyRoom(u32 size) {
+        return sEarlyBytes + size <= kEarlyBudget && hostGetFreeMemory() >= size + kEarlyLeftFree;
+    }
+
+    u8* takeEarlyMemory(u32 size) {
+        if (!hasEarlyRoom(size)) {
+            return nullptr;
+        }
+        void* data = malloc(size);
+        void* whole = data != nullptr ? malloc(kEarlyLeftWhole) : nullptr;
+        if (whole == nullptr) {
+            free(data);
+            return nullptr;
+        }
+        free(whole);
+        return static_cast< u8* >(data);
+    }
+
+    enum { EARLY_STARTED, EARLY_NO_ROOM, EARLY_SKIPPED };
+
+    u32 startEarly(const char* path, u32 size, bool isFar, bool resident) {
+        const size_t length = strnlen(path, sizeof(sEarlyJob.path));
+        if (size == 0 || length == sizeof(sEarlyJob.path)) {
+            return EARLY_SKIPPED;
+        }
+        u8* data = takeEarlyMemory(size);
+        // Models already on the GPU don't need their copies any more.
+        for (u32 i = 0; i < sModelCount && data == nullptr; i++) {
+            if (releaseUploadedEarly(sModels[i])) {
+                data = takeEarlyMemory(size);
+            }
+        }
+        // And what was here before the scene makes room for the scene's own.
+        for (u32 i = 0; i < sModelCount && !resident && data == nullptr; i++) {
+            NativeModel& m = sModels[i];
+            if (m.resident && (m.early != nullptr || m.farEarly != nullptr)) {
+                releaseEarly(m);
+                data = takeEarlyMemory(size);
+            }
+        }
+        if (data == nullptr) {
+            sEarlyNoRoom++;
+            return EARLY_NO_ROOM;
+        }
+        if (!hostEarlyReadStart(path, data, size)) {
+            free(data);
+            return EARLY_SKIPPED;
+        }
+        memcpy(sEarlyJob.path, path, length + 1);
+        sEarlyJob.data = data;
+        sEarlyJob.size = size;
+        sEarlyJob.isFar = isFar;
+        return EARLY_STARTED;
+    }
+
+    // The game needs the memory more: early files leave until leftFree bytes are free. First what
+    // was here before the scene, then the scene's far models, then its own. A model without its
+    // early file is read at its first draw, as it always was.
+    void giveBackEarly(u32 leftFree) {
+        for (u32 pass = 0; pass < 3; pass++) {
+            for (u32 i = 0; i < sModelCount && sEarlyBytes != 0; i++) {
+                NativeModel& m = sModels[i];
+                if ((m.early == nullptr && m.farEarly == nullptr) || (pass == 0 && !m.resident)) {
+                    continue;
+                }
+                if (hostGetFreeMemory() >= leftFree) {
+                    return;
+                }
+                if (pass != 1) {
+                    releaseEarly(m);
+                } else if (m.farEarly != nullptr) {
+                    free(m.farEarly);
+                    sEarlyBytes -= m.farEarlySize;
+                    m.farEarly = nullptr;
+                }
+            }
+        }
+    }
+
+    // malloc for a read at a draw: when it finds no place, early files go one by one until it does,
+    // the ones already on the GPU first. Only where no early file is in use.
+    void* mallocOverEarly(u32 size) {
+        void* data = malloc(size);
+        if (data != nullptr || sEarlyBytes == 0) {
+            return data;
+        }
+        const u32 before = sEarlyBytes;
+        for (u32 pass = 0; pass < 3; pass++) {
+            for (u32 i = 0; i < sModelCount && data == nullptr; i++) {
+                NativeModel& m = sModels[i];
+                if (m.early == nullptr && m.farEarly == nullptr) {
+                    continue;
+                }
+                if (pass == 0) {
+                    if (!releaseUploadedEarly(m)) {
+                        continue;
+                    }
+                } else if (pass == 2 || m.resident) {
+                    m.earlyTried = m.earlyTried && m.early == nullptr;  // again when theres room
+                    m.farEarlyTried = m.farEarlyTried && m.farEarly == nullptr;
+                    releaseEarly(m);
+                } else {
+                    continue;
+                }
+                data = malloc(size);
+            }
+        }
+        sEarlyPause = kEarlyRetryFrames;
+        hostLog("early: no place for %lu KB, %lu of %lu KB of early files freed\n", size / 1024, (before - sEarlyBytes) / 1024, before / 1024);
+        return data;
+    }
+
+    void watchEarlyMemory() {
+        static u32 sFrames;
+        if (sEarlyBytes == 0 || ++sFrames < kEarlyCheckFrames) {
+            return;
+        }
+        sFrames = 0;
+        const u32 before = hostGetFreeMemory();
+        if (before < kEarlyGiveBack) {
+            giveBackEarly(kEarlyLeftFree);
+            sEarlyPause = kEarlyGaveBackFrames;
+            hostLog("early: gave memory back, %lu KB free before, %lu KB now, %lu KB still held\n", before / 1024, hostGetFreeMemory() / 1024, sEarlyBytes / 1024);
+        }
+    }
+
+    // Starts the next file of this kind nobody has asked for yet. False: go on with the next kind.
+    bool startNextEarly(bool resident, bool isFar) {
+        for (u32 i = 0; i < sModelCount; i++) {
+            NativeModel& m = sModels[i];
+            bool& tried = isFar ? m.farEarlyTried : m.earlyTried;
+            if (tried || m.resident != resident || !isLive(m)) {
+                continue;
+            }
+            char farName[384];
+            const bool wanted = isFar ? m.farEarly == nullptr && m.farVertexCount != 0 && m.farUpload.indices == nullptr && farPath(m, farName)
+                                      : m.early == nullptr && m.raw == nullptr && !isUploadedWhole(m);
+            u32 result = EARLY_SKIPPED;
+            if (wanted) {
+                const u32 size = isFar ? farHeaderSize(m.scenery) + m.farVertexCount * sizeof(FarVertex) + m.farIndexCount * 2 : m.fileSize;
+                result = size >= sEarlyTooLarge ? EARLY_NO_ROOM : startEarly(isFar ? farName : m.path, size, isFar, resident);
+                if (result == EARLY_NO_ROOM) {
+                    sEarlyTooLarge = size < sEarlyTooLarge ? size : sEarlyTooLarge;
+                    continue;  // not marked: it gets another go once theres room
+                }
+            }
+            tried = true;
+            if (result == EARLY_STARTED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Once a frame: the scene's own far models (a level's opening shows most of its planets from
+    // far away), its models, then everything that was already here. The scene's own start while it
+    // is still loading, so its first frames find them; the rest waits for its first frames.
+    void readEarly() {
+        if (hostLowMemory()) {
+            return;
+        }
+        watchEarlyMemory();
+        if (!finishEarly()) {
+            return;
+        }
+        if (sEarlyPause != 0) {
+            sEarlyPause--;
+            return;
+        }
+        sEarlyTooLarge = 0xFFFFFFFF;
+        if (startNextEarly(false, true) || startNextEarly(false, false)) {
+            return;
+        }
+        // The rest only when nothing of this scene is still waiting for room.
+        if (sEarlyTooLarge == 0xFFFFFFFF && sFramesSinceScene >= kEarlyFirstFrame && (startNextEarly(true, false) || startNextEarly(true, true))) {
+            return;
+        }
+        if (sEarlyTooLarge != 0xFFFFFFFF) {
+            sEarlyPause = kEarlyRetryFrames;
+        }
+    }
+
+}  // namespace
+
 // ##############################################################################################
 // # Frame end                                                                                  #
 // #                                                                                            #
@@ -1766,6 +2120,14 @@ bool rvlNativeDrawShape(J3DModel* pModel, u32 shapeIndex, const f32 (*pViewMtx)[
 // # ages the caches.                                                                           #
 // ##############################################################################################
 void rvlNativeEndFrame() {
+    readEarly();
+    static u32 sEarlyLogFrames;
+    if (++sEarlyLogFrames >= 300) {
+        sEarlyLogFrames = 0;
+        hostLog("early: %lu files read, %lu KB held, %lu uploads from them, %lu waited for, %lu with no room, %lu KB heap free\n",
+                sEarlyFiles, sEarlyBytes / 1024, sEarlyUsed, sEarlyWaits, sEarlyNoRoom, hostGetFreeMemory() / 1024);
+        sEarlyFiles = sEarlyUsed = sEarlyWaits = sEarlyNoRoom = 0;
+    }
     rvlNativeSetViewport(nullptr, nullptr, nullptr);  // MR::drawInitFor2DModel's lasts for the frame
     sFrame++;
     sTransientBoundCount = 0;
@@ -2328,7 +2690,8 @@ namespace {
         // the card (an open and reads per draw and frame before CIA 0.11.5).
         // A model's groups upload one after the other: its file stays open between them.
         // Past this frame's card reads, a model not in memory waits for a later frame (above).
-        const bool inMemory = sDeferredTexMtx || cpuVertices ? n.raw != nullptr : uploadFileCached(n);
+        waitForEarly(n.path);
+        const bool inMemory = n.early != nullptr || (sDeferredTexMtx || cpuVertices ? n.raw != nullptr : uploadFileCached(n));
         if (!inMemory && !uploadedBefore && n.miniatureGalaxy && uploadReadBudgetSpent()) {
             sDeferredUploads++;
             return false;
@@ -4950,15 +5313,25 @@ namespace {
         if (!farPath(n, path)) {
             return false;
         }
-        void* file = hostFileOpen(path);
-        if (file == nullptr) {
-            return false;
-        }
+        waitForEarly(path);
+        UploadReadTimer farTimer(n.farEarly == nullptr);
         const u32 vertexBytes = n.farVertexCount * sizeof(FarVertex);
-        u8* data = static_cast< u8* >(malloc(vertexBytes + n.farIndexCount * 2));
-        bool ok = data != nullptr && readAt(file, data, vertexBytes + n.farIndexCount * 2,
-                                            farHeaderSize(n.scenery));
-        hostFileClose(file);
+        const u32 dataBytes = vertexBytes + n.farIndexCount * 2;
+        u8* readData = nullptr;  // from the card just for this
+        const u8* data = nullptr;
+        bool ok = true;
+        if (n.farEarly != nullptr && farHeaderSize(n.scenery) + dataBytes <= n.farEarlySize) {
+            data = n.farEarly + farHeaderSize(n.scenery);
+        } else {
+            void* file = hostFileOpen(path);
+            if (file == nullptr) {
+                return false;
+            }
+            readData = static_cast< u8* >(mallocOverEarly(dataBytes));
+            ok = readData != nullptr && readAt(file, readData, dataBytes, farHeaderSize(n.scenery));
+            hostFileClose(file);
+            data = readData;
+        }
         // No unit takes an input (0, 0, 1 in each): compact vertices (gfx.c).
         u8* out = nullptr;
         u16* indices = nullptr;
@@ -4996,7 +5369,7 @@ namespace {
             ok = k < n.farVertexCount;
             indices[i] = static_cast< u16 >(base + k);
         }
-        free(data);
+        free(readData);
         if (!ok) {
             n.farVertexCount = 0;  // no far model for it any more
             return false;

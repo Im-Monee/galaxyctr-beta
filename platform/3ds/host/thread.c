@@ -147,6 +147,12 @@ void* hostWorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize
                            : core2Thread(entry, arg, stackSize, WORKER_PRIORITY, false);
 }
 
+// fs.c's early reader for N3DS only: under the render worker and the sound on core 2, so it only
+// gets the time they leave.
+void* hostEarlyReaderCreate(HostThreadEntry entry, void* arg, unsigned long stackSize) {
+    return core2Thread(entry, arg, stackSize, WORKER_PRIORITY + 7, false);
+}
+
 void hostThreadJoin(void* thread) {
     threadJoin((Thread)thread, U64_MAX);
     threadFree((Thread)thread);

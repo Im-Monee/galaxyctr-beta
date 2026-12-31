@@ -151,6 +151,7 @@ static unsigned long sGpuKicks;
 static unsigned long long sLastFrameEndTick;
 static float sFrameMs = 16.7f;  // hostGfxFrameMs
 static float sLoopMs = 16.7f;   // the last loop, at most 100 ms
+static float sWorkMs = 16.7f;   // the same without its wait for the retrace (planNextFrame)
 static unsigned long sGpuBusyFrames;      // frames skipped because the previous Citro3D queue is still running
 static bool sFrameLost;                   // this one is, for the worker
 static unsigned long sArenaEpoch;  // times the arena was emptied whole
@@ -905,8 +906,8 @@ void hostGfxTextureDestroyNow(void* texture) {
 // #                                                                                            #
 // # Whether the next loop draws, and the detail level (hostPerfDetail) the rest of the port    #
 // # lowers its work by while the game runs behind: fewer particles and ribbon points. With a   #
-// # drawn and an undrawn loop together over 41 ms, one loop in three is drawn, until they are  #
-// # under 37 ms again (DETAILS.md, section 7). With 96 MB: HOST_GFX_THIRD_ENTER_LOW_MS below.  #
+// # drawn and an undrawn loop together over 37 ms, one loop in three is drawn, until they are  #
+// # under 34 ms again (DETAILS.md, section 7). With 96 MB: HOST_GFX_THIRD_ENTER_LOW_MS below.  #
 // ##############################################################################################
 static void beginFrame(void);
 
@@ -948,10 +949,17 @@ float hostPerfDetail(void) {
 static unsigned long sPacingLoops, sPacingDrawn, sPacingLate;
 static unsigned long sPacingVBlank = ~0ul;
 // The game's speed before its smoothness: with a drawn loop and an undrawn one together over about
-// 41 ms (under 80% of its speed; the observatory: 67 ms, at 42-61%), one loop in three is drawn,
-// until the two are under 37 ms. They are measured whichever is in use.
-#define HOST_GFX_THIRD_ENTER_MS 41.0f
-#define HOST_GFX_THIRD_LEAVE_MS 37.0f
+// 37ms, one loop in three is drawn, until the two are under 34 ms. They are measured whichever is in use.
+// N3DS: the loops count without their wait for the retrace, like on O3DS. With the wait in, 3
+// loops at full speed always add up to 50 ms, so after one busy moment it stayed at 20/15 fps
+// even with half the time free (0.26.0 log on a N3DSXL, Observatory: the stuck parts needed 20ms
+// for a drawn and an undrawn loop, the 30fps parts 23). 2 retraces are 33.4 ms, 3 are 50.1.
+#define HOST_GFX_THIRD_ENTER_MS 37.0f
+// Back to 1 in 2 as soon as the pair about fits its 2 retraces. The Comet Observatory and
+// Honeyhive take 31-34 ms, with short peaks. At 35 and 29ms, then 35 and 32, a peak left them
+// at 20-25fps with time to spare: 39 of the 44 slow stretches of the Observatory needed 33ms
+// or less. One in two at 32-34ms gave 28 to 29fps at 98-99% speed (N3DSXL logs).
+#define HOST_GFX_THIRD_LEAVE_MS 34.0f
 // With 96 MB (light mode) one loop in two is drawn while a drawn and an undrawn one fit 2
 // retraces, else one in three, always at that beat. Until CIA 0.25.45 a loop drew when it began
 // within HOST_GFX_LATE_MS of a retrace, or 8 retraces after the last picture. A game that is
@@ -972,8 +980,8 @@ static bool sDrawOneInThree;
 // 0.24.15 the limits were 71 and 64 ms, which the Comet Observatory never reached after the
 // render worker (CIA 0.24.14 log: about 45 ms drawn and 11 undrawn, so 67 ms for three loops,
 // the game at 81-85%); one in four should bring it to about 90%.
-#define HOST_GFX_FOURTH_ENTER_MS 58.0f
-#define HOST_GFX_FOURTH_LEAVE_MS 52.0f
+#define HOST_GFX_FOURTH_ENTER_MS 53.0f
+#define HOST_GFX_FOURTH_LEAVE_MS 47.0f
 // With 96 MB only when far behind (the 3 loops over 71 ms, under 70% of the game's speed), as a
 // picture takes longer there. The Comet Observatory: 67 ms drawn and 15 undrawn, the game at 57%
 // with 11.3 pictures a second (CIA 0.25.62 log). One in four should bring it to 67% with 10.1.
@@ -984,7 +992,7 @@ static bool sDrawOneInFour;
 void hostGfxLogPacing(void) {
     const unsigned long vblank = hostVBlankCount();
     const unsigned long vblanks = sPacingVBlank == ~0ul ? 0 : vblank - sPacingVBlank;
-    hostLog("pacing: %lu loops in %lu retraces (game at %lu%% speed), %lu drawn, %lu late, detail %lu%%, one in three %d (%lu + %lu ms), one in four %d\n",
+    hostLog("pacing: %lu loops in %lu retraces (game at %lu%% speed), %lu drawn, %lu late, detail %lu%%, one in three %d (work %lu + %lu ms), one in four %d\n",
             sPacingLoops, vblanks, vblanks != 0 ? sPacingLoops * 100 / vblanks : 0, sPacingDrawn, sPacingLate,
             (unsigned long)(sPerfDetail * 100.0f + 0.5f), sDrawOneInThree, (unsigned long)sDrawnLoopMs, (unsigned long)sUndrawnLoopMs,
             sDrawOneInFour);
@@ -1001,17 +1009,11 @@ static void planNextFrame(void) {
     sPacingDrawn += !sSkipFrame;
     sPacingLate += sLoopLate;
 
-    const unsigned long next = hostVBlankCount() + (sLoopLate ? 0 : 1);
-    const unsigned long since =
-        sLastBeginVBlank == ~0ul ? HOST_GFX_LATE_FRAME_VBLANKS : next - sLastBeginVBlank;
-    sNextFrameDrawn = since >= HOST_GFX_LATE_FRAME_VBLANKS ||
-                      (since >= HOST_GFX_FRAME_VBLANKS && !sLoopLate);
-
     if (sSkipFrame) {
-        sUndrawnLoopMs += (sLoopMs - sUndrawnLoopMs) * 0.125f;
+        sUndrawnLoopMs += (sWorkMs - sUndrawnLoopMs) * 0.125f;
         sUndrawnLoops++;
     } else {
-        sDrawnLoopMs += (sLoopMs - sDrawnLoopMs) * 0.125f;
+        sDrawnLoopMs += (sWorkMs - sDrawnLoopMs) * 0.125f;
         sUndrawnLoops = 0;
     }
     const float twoLoopsMs = sDrawnLoopMs + sUndrawnLoopMs;
@@ -1026,7 +1028,9 @@ static void planNextFrame(void) {
                      (sDrawOneInFour ? threeLoopsMs >= fourthLeaveMs : threeLoopsMs > fourthEnterMs);
     if (sDrawOneInThree) {
         sNextFrameDrawn = sUndrawnLoops >= (sDrawOneInFour ? 3u : 2u);
-    } else if (low) {
+    } else {
+        // Always one in two: a drawn loop that runs over its retrace makes the next one start
+        // late, but the two still fit 2 retraces.
         sNextFrameDrawn = sUndrawnLoops >= 1;
     }
     if (sDrawNextFrame) {
@@ -3242,6 +3246,14 @@ void hostGfxSetProfile(int on) {
     sProfileTicks = on != 0;
 }
 
+// The next draw sends its whole state again, the shader's entry point and values too, as after a
+// kick (native_submit.cpp runJob). On the worker, in a native job.
+void hostGfxSendWholeState(void) {
+    flushPendingDraw();
+    forgetStateAfterSplit();
+    sVariant = -1;
+}
+
 static void runCached(unsigned long first, const unsigned short* pIndices, unsigned long count,
                       const HostGfxState* pState, const HostGfxTransform* pTransform,
                       unsigned long version, int native) {
@@ -3890,10 +3902,8 @@ void hostGfxEndFrame(unsigned long clearColor) {
         sLoopMs = ms < 100.0f ? ms : 100.0f;
         sFrameMs += (sLoopMs - sFrameMs) * 0.125f;
         const float idleMs = (float)hostInterruptTakeIdleTicks() * (1000.0f / SYSCLOCK_ARM11);
-        if (OLD3DS_LIGHT_MODE()) {  // planNextFrame there wants the loop's work alone
-            ms -= idleMs;
-            sLoopMs = ms < 0.0f ? 0.0f : ms < 100.0f ? ms : 100.0f;
-        }
+        ms -= idleMs;  // planNextFrame wants the loop's work alone
+        sWorkMs = ms < 0.0f ? 0.0f : ms < 100.0f ? ms : 100.0f;
     }
     sLastFrameEndTick = frameEndTick;
     beginFrame();

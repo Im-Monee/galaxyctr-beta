@@ -347,6 +347,8 @@ int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackS
 // gfx.c's render worker, at a lower priority than the sound's threads: on the third core, or on
 // the second with the 96 MB of an Old 3DS. Returns the thread for hostThreadJoin, or NULL.
 void* hostWorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
+// fs.c's early reader on the third core (New 3DS only), under the render worker. Joinable too
+void* hostEarlyReaderCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
 // Waits until a thread from hostWorkerCreate has returned from its entry, then frees it.
 void hostThreadJoin(void* thread);
 void* hostSemaphoreCreate(void);
@@ -424,6 +426,12 @@ void hostFileStats(unsigned long* pOpens, unsigned long long* pOpenTicks, unsign
 // Logs where the time since start went (file opens and reads, log writes).
 void hostLogLoadProfile(void);
 void hostFileClose(void* file);
+// reads a whole game file on another core while the game goes on (fs.c, "reading early"), one at a time
+// Start is returns 0 when it can't (busy, or no thread). dst belongs to the reader until State
+// is 0 (free) or, once, 1 (read) or -1 (failed); 2 is still reading. only the game's thread calls these
+int hostEarlyReadStart(const char* path, void* dst, unsigned long size);
+int hostEarlyReadState(void);
+void hostEarlyReadStop(void);  // at quit
 
 // ##############################################################################################
 // # Plain files on the SD card                                                                 #
@@ -543,6 +551,8 @@ void hostGfxTextureDestroyNow(void* texture);
 // finished. A texture last used in a frame up to the finished one can be destroyed at once.
 unsigned long hostGfxFrameId(void);
 unsigned long hostGfxCompletedFrameId(void);
+// The next native draw sends its whole state again (native_submit.cpp runJob).
+void hostGfxSendWholeState(void);
 // Free linear memory (textures, vertex and command buffers), in bytes.
 unsigned long hostGfxLinearFree(void);
 // The same of the video memory. It never looks short where textures do not go there (gfx.c,

@@ -349,6 +349,77 @@ namespace {
         return address != 0 && hostIsValidRange(address, bytes);
     }
 
+    // a tile wholly inside the image decoded straight to its place (out, rows of stride texels)
+    //the same texels as decodeImage's own loops, which place and test each one
+    void decodeTile(const u8* src, u32 format, const u8* palette, u32 paletteFormat, u32* out, u32 stride) {
+        switch (format) {
+        case TF_CMPR:
+            decodeCMPR(src, out, stride);
+            decodeCMPR(src + 8, out + 4, stride);
+            decodeCMPR(src + 16, out + 4 * stride, stride);
+            decodeCMPR(src + 24, out + 4 * stride + 4, stride);
+            return;
+        case TF_RGBA8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 4; x++, src += 2) {
+                    out[x] = rgba(src[1], src[32], src[33], src[0]);
+                }
+            }
+            return;
+        case TF_I4:
+            for (u32 y = 0; y < 8; y++, out += stride) {
+                for (u32 x = 0; x < 8; x += 2) {
+                    const u32 v = *src++;
+                    out[x] = (v >> 4) * 0x11111111u;
+                    out[x + 1] = (v & 0xF) * 0x11111111u;
+                }
+            }
+            return;
+        case TF_I8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    out[x] = *src++ * 0x01010101u;
+                }
+            }
+            return;
+        case TF_IA4:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    const u32 v = *src++;
+                    out[x] = (v & 0xF) * 0x11111100u + (v >> 4) * 0x11u;
+                }
+            }
+            return;
+        case TF_C4:
+            for (u32 y = 0; y < 8; y++, out += stride) {
+                for (u32 x = 0; x < 8; x += 2) {
+                    const u32 v = *src++;
+                    out[x] = decodePalette(readBE16(palette + (v >> 4) * 2), paletteFormat);
+                    out[x + 1] = decodePalette(readBE16(palette + (v & 0xF) * 2), paletteFormat);
+                }
+            }
+            return;
+        case TF_C8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    out[x] = decodePalette(readBE16(palette + *src++ * 2), paletteFormat);
+                }
+            }
+            return;
+        default:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 4; x++, src += 2) {
+                    const u16 v = readBE16(src);
+                    out[x] = format == TF_IA8      ? decodeIA8(v)
+                             : format == TF_RGB565 ? decodeRGB565(v)
+                             : format == TF_RGB5A3 ? decodeRGB5A3(v)
+                             : format == TF_C14X2  ? decodePalette(readBE16(palette + (v & 0x3FFF) * 2), paletteFormat)
+                                                   : rgba(255, 0, 255, 255);
+                }
+            }
+        }
+    }
+
     void decodeImage(const u8* src, u32 width, u32 height, u32 format, const u8* palette, u32 paletteFormat, u32* dst, u32 shift = 0) {
         // Texel (x, y) of the image, kept when both are multiples of 2^shift.
         const u32 mask = (1u << shift) - 1, outWidth = (width + mask) >> shift;
@@ -359,6 +430,11 @@ namespace {
         blockSize(format, blockW, blockH);
         for (u32 by = 0; by < height; by += blockH) {
             for (u32 bx = 0; bx < width; bx += blockW) {
+                if (shift == 0 && bx + blockW <= width && by + blockH <= height) {
+                    decodeTile(src, format, palette, paletteFormat, dst + by * width + bx, width);
+                    src += format == TF_RGBA8 ? 64 : 32;
+                    continue;
+                }
                 if (format == TF_CMPR) {
                     for (u32 sub = 0; sub < 4; sub++) {
                         u32 sx = bx + (sub & 1) * 4, sy = by + (sub >> 1) * 4, block[16];
@@ -455,10 +531,20 @@ namespace {
             width = newWidth; height = newHeight; potWidth >>= 1; potHeight >>= 1;
         }
         if (width == potWidth && height == potHeight) return;
+        // the new sizes are powers of 2: shifts, as the ARM11 has no division and one a texel took most of a 400x320 picture's 65 ms
+        // a row stretched from the same one as the row below it is a copy of that row too
+        const u32 shiftX = __builtin_ctz(potWidth), shiftY = __builtin_ctz(potHeight);
+        u32 rowBelow = ~0u;
         for (u32 y = potHeight; y-- > 0;) {
-            const u32* src = pixels + (y * height / potHeight) * width;
+            const u32 row = y * height >> shiftY;
             u32* dst = pixels + y * potWidth;
-            for (u32 x = potWidth; x-- > 0;) dst[x] = src[x * width / potWidth];
+            if (row == rowBelow) {
+                std::memcpy(dst, dst + potWidth, potWidth * sizeof(u32));
+                continue;
+            }
+            rowBelow = row;
+            const u32* src = pixels + row * width;
+            for (u32 x = potWidth; x-- > 0;) dst[x] = src[x * width >> shiftX];
         }
         width = potWidth; height = potHeight;
     }

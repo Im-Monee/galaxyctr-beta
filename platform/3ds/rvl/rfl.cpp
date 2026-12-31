@@ -19,6 +19,7 @@
 #include <RVLFaceLib.h>
 #include <JSystem/JUtility/JUTTexture.hpp>
 #include <revolution.h>
+#include <stdlib.h>
 #include <string.h>
 
 // The light the game loaded last (LightFunction::loadActorLightInfo), platform/3ds/gx/native.cpp.
@@ -302,8 +303,27 @@ const u8* cflItem(u32 section, u32 item) {
     return sCfl + offset;
 }
 
+// whether an item has no data it starts where the next one does
+// a flat nose is its noseline alone, and its empty shape read as 
+// the next nose's: the default one showed instead which is bad
+bool isCflItemEmpty(u32 section, u32 item) {
+    if (cflItem(section, item) == nullptr) {
+        return true;
+    }
+    const u8* header = sCfl + cfl32(sCfl + 4 + section * 4);
+    const u8* entry = header + 4 + item * 4;
+    return item + 1 < cfl16(header) && ((cfl32(entry) ^ cfl32(entry + 4)) & 0x003fffff) == 0;
+}
+
+// The 256 values once: a division each, thousands of times an icon.
 f32 colorChannel(u32 color, u32 channel) {
-    return static_cast< f32 >((color >> (24 - channel * 8)) & 255) / 255.0f;
+    static f32 sValues[256];
+    if (sValues[255] == 0.0f) {
+        for (u32 i = 0; i < 256; i++) {
+            sValues[i] = static_cast< f32 >(i) / 255.0f;
+        }
+    }
+    return sValues[(color >> (24 - channel * 8)) & 255];
 }
 
 u32 packColor(f32 r, f32 g, f32 b, f32 a) {
@@ -448,8 +468,19 @@ void drawMaskPart(u32 section, u32 item, u32 mode, const u32* colors, f32 x, f32
     const f32 cosine = cosf(radians);
     const f32 sine = sinf(radians);
     const f32 unit = kMaskSize / 64.0f;
-    for (u32 py = 0; py < kMaskSize; py++) {
-        for (u32 px = 0; px < kMaskSize; px++) {
+    // ONLY the pixels its turned quad can reach (a pixel more on each side)
+    //  an eye covers a small part of the canvas and all of it was worked out for each part
+    const f32 reachX = origin == kOriginCenter ? 0.5f : 1.0f;
+    const f32 boxX = (fabsf(cosine * scaleX) * reachX + fabsf(sine * scaleY) * 0.5f) * 0.88961464f;
+    const f32 boxY = (fabsf(sine * scaleX) * reachX + fabsf(cosine * scaleY) * 0.5f) * 0.9276675f;
+    const auto pixel = [&](f32 at) {
+        const f32 p = at * unit;
+        return p < 0.0f ? 0u : p > kMaskSize ? kMaskSize : static_cast< u32 >(p);
+    };
+    const u32 fromX = pixel(x - boxX - 1.0f), toX = pixel(x + boxX + 1.5f);
+    const u32 fromY = pixel(y - boxY - 1.0f), toY = pixel(y + boxY + 1.5f);
+    for (u32 py = fromY; py < toY; py++) {
+        for (u32 px = fromX; px < toX; px++) {
             const f32 dx = ((px + 0.5f) / unit - x) / 0.88961464f;
             const f32 dy = ((py + 0.5f) / unit - y) / 0.9276675f;
             const f32 localX = (dx * cosine + dy * sine) / scaleX;
@@ -793,7 +824,7 @@ void buildHead(CflHead& head, const u8* mii, bool gpu) {
     }
     const f32 noseScale = noseScaleValue * 0.175f + 0.4f;
     const f32 nosePlaceY = places[4] + (static_cast< f32 >(noseY) - 8.0f) * -1.5f;
-    appendCflShape(kPartNose, cflItem(kCflNose, noseType), 0, noseScale, places[3], nosePlaceY, places[5], false, skin,
+    appendCflShape(kPartNose, isCflItemEmpty(kCflNose, noseType) ? nullptr : cflItem(kCflNose, noseType), 0, noseScale, places[3], nosePlaceY, places[5], false, skin,
                    nullptr, true);
 
     buildMaskCanvas();
@@ -928,6 +959,10 @@ void drawHead(const MiiModelState& rState) {
     const f32 lightX = 0.2611f;
     const f32 lightY = 0.4352f;
     const f32 lightZ = 0.8616f;
+    // Each part sends its whole state, like a layout's draws (gfx.c, "No kicks inside a layout"):
+    // the forehead, beard and nose have no texture and go as one draw right after the face, and
+    // that draw was missing every few seconds on a N3DSXL. same kind of thing as the pause star
+    hostGfxHoldKicks(1);
     for (u32 partIndex = 0; partIndex < kPartCount; partIndex++) {
         const CflPart& part = sHead->parts[partIndex];
         if (part.count == 0) {
@@ -1024,6 +1059,7 @@ void drawHead(const MiiModelState& rState) {
         }
     }
     TDDraw::closeDirect();
+    hostGfxHoldKicks(0);
 }
 
 // ##############################################################################################
@@ -1225,6 +1261,66 @@ void makeIcon(const u8* mii, u8* image, u32 width, u32 height, u32 background) {
 }
 
 // ##############################################################################################
+// # Icons kept                                                                                 #
+// #                                                                                            #
+// # The icon menu has 8 icons, made again at each change of page, one a picture: 65 to 130 ms  #
+// # of the game's core each (N3DS XL, 39 Miis, Dec 2026). The finished ones stay until the     #
+// # next scene (rvl3DSForgetMiiIcons) Not on an Old 3DS they take 32KB each.                   #
+// ##############################################################################################
+namespace {
+struct KeptIcon {
+    u8 mii[kMiiSize];
+    u32 background;
+    u16 width, height;
+    u8* image;
+};
+const u32 kKeptIcons = 100;
+KeptIcon* sKeptIcons;
+u32 sKeptIconCount;
+
+bool copyKeptIcon(const u8* mii, u32 background, u16 width, u16 height, u8* image, u32 bytes) {
+    for (u32 i = 0; i < sKeptIconCount; i++) {
+        const KeptIcon& icon = sKeptIcons[i];
+        if (icon.background == background && icon.width == width && icon.height == height && memcmp(icon.mii, mii, kMiiSize) == 0) {
+            memcpy(image, icon.image, bytes);
+            return true;
+        }
+    }
+    return false;
+}
+
+void keepIcon(const u8* mii, u32 background, u16 width, u16 height, const u8* image, u32 bytes) {
+    if (OLD3DS_LIGHT_MODE() || sKeptIconCount == kKeptIcons) {
+        return;
+    }
+    if (sKeptIcons == nullptr) {
+        sKeptIcons = static_cast< KeptIcon* >(malloc(kKeptIcons * sizeof(KeptIcon)));
+    }
+    u8* copy = sKeptIcons != nullptr ? static_cast< u8* >(malloc(bytes)) : nullptr;
+    if (copy == nullptr) {
+        return;
+    }
+    KeptIcon& icon = sKeptIcons[sKeptIconCount++];
+    memcpy(icon.mii, mii, kMiiSize);
+    icon.background = background;
+    icon.width = width;
+    icon.height = height;
+    icon.image = copy;
+    memcpy(copy, image, bytes);
+}
+}  // namespace
+
+// native.cpp: a scene starts.
+extern "C" void rvl3DSForgetMiiIcons() {
+    for (u32 i = 0; i < sKeptIconCount; i++) {
+        free(sKeptIcons[i].image);
+    }
+    free(sKeptIcons);
+    sKeptIcons = nullptr;
+    sKeptIconCount = 0;
+}
+
+// ##############################################################################################
 // # The RFL functions                                                                          #
 // #                                                                                            #
 // # The entry points the game calls: initialisation (always successful), the database's Miis,  #
@@ -1338,7 +1434,11 @@ RFLErrcode RFLMakeIcon(void* buffer, RFLDataSource source, RFLMiddleDB*, u16 ind
                      (static_cast< u32 >(setting->bgColor.b) << 8);
     }
     u8* image = static_cast< u8* >(buffer) + sizeof(ResTIMG);
-    makeIcon(record, image, setting->width, setting->height, background);
+    const u32 bytes = ((setting->width + 3u) & ~3u) * ((setting->height + 3u) & ~3u) * 2;
+    if (!copyKeptIcon(record, background, setting->width, setting->height, image, bytes)) {
+        makeIcon(record, image, setting->width, setting->height, background);
+        keepIcon(record, background, setting->width, setting->height, image, bytes);
+    }
     rvl3DSInvalidateTextureImage(image);
     return RFLErrcode_Success;
 }

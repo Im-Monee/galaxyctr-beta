@@ -682,6 +682,15 @@ namespace {
             sBuildTicks += start - buildStart;
             sCompareTicks += start - matrixEnd;
         }
+        // Groups of 64 triangles or more: the roof of Good Eggs house, a dome and a ring of the
+        // Observatory were gone for a picture now and then on a N3DSXL, with their draws in the
+        // list. the first pause star did the same until its whole state was sent again (gfx.c beginDraw), 
+        // and with that the roof stayed too (over 70 times past the edge of the screen, before it was 
+        // gone 4 times in one short walk). the ring is too rare to be sure though :(
+        // idk why sending everything again fixes it, but it does so its staying
+        if (d.indexCount >= 64 * 3 && !OLD3DS_LIGHT_MODE()) {
+            hostGfxSendWholeState();
+        }
         bool submitted = false;
         int path = PATH_WHOLE;
         if (clip == NATIVE_CLIP_CPU) {
