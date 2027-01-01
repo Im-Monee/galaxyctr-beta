@@ -5,7 +5,6 @@ audio in this file, only the settings for it (start, volume, speed and encoder t
 
 Uses only the standard library.
 """
-import cmath
 import math
 import struct
 
@@ -138,7 +137,8 @@ HOP = SIZE // 8
 def twiddles(size):
     table = {}
     while size > 1:
-        table[size] = [cmath.exp(-2j * math.pi * k / size) for k in range(size // 2)]
+        angles = [-2 * math.pi * k / size for k in range(size // 2)]
+        table[size] = [complex(math.cos(a), math.sin(a)) for a in angles]
         size //= 2
     return table
 
