@@ -1,6 +1,9 @@
 // 3DS: with the 96 MB of an Old 3DS the shadow capture runs one frame in three.
 #ifdef __3DS__
 extern "C" int hostLowMemory(void);
+#include <revolution/mtx.h>
+// platform/3ds/gx/native.cpp
+bool rvlNativeCrystalCovers(const Mtx view, const Vec& rPoint, f32 radius);
 #endif
 #include "Game/LiveActor/HitSensor.hpp"
 #include "Game/Map/HitInfo.hpp"
@@ -614,18 +617,22 @@ void MarioActor::drawSilhouette() const {
 
 #ifdef __OLD3DS__
     // 3DS: the silhouette redraws Mario every frame, about 4 ms a drawn frame on an Old 3DS (CIA
-    // 0.25.42). It is drawn only while the map lies between the camera and Mario's body or upper
-    // body, where it shows him through the wall. Rays to his feet would stop on the floor.
-    // An Old 3DS makes 1 of the 2 rays a picture, in turn.
-    static bool sIsBehind[2];
-    static u8 sTurn;
+    // 0.25.42). It is drawn only while the map lies between the camera and one of 4 points: his
+    // body, his upper body, and his 2 sides at a quarter of his height, when only part of
+    // him is covered. Rays to his feet stop on the floor. A crystal's small pieces have no
+    // collision: the renderer knows whether 1 is in front of him.
+    // An Old 3DS makes 2 of the 4 rays a picture, in turn.
+    static bool sIsBehind[4];
+    static u32 sTurn;
     sTurn ^= 1;
-    const TVec3f body = (mPosition + _2AC) * 0.5f;
-    sIsBehind[sTurn] = MR::isExistMapCollision(mCamPos, (sTurn == 0 ? body : _2AC) - mCamPos);
-    if (!sIsBehind[sTurn] && !hostLowMemory()) {
-        sIsBehind[sTurn ^ 1] = MR::isExistMapCollision(mCamPos, (sTurn == 0 ? _2AC : body) - mCamPos);
+    const TVec3f low = mPosition * 0.75f + _2AC * 0.25f;
+    const TVec3f side = mCamDirX * 40.0f;
+    const TVec3f points[4] = {(mPosition + _2AC) * 0.5f, low + side, _2AC, low - side};
+    for (u32 i = hostLowMemory() ? sTurn : 0; i < 4; i += hostLowMemory() ? 2 : 1) {
+        sIsBehind[i] = MR::isExistMapCollision(mCamPos, points[i] - mCamPos);
     }
-    if (!sIsBehind[0] && !sIsBehind[1]) {
+    if (!sIsBehind[0] && !sIsBehind[1] && !sIsBehind[2] && !sIsBehind[3] &&
+        !rvlNativeCrystalCovers(MR::getCameraViewMtx(), points[0], 60.0f)) {
         return;
     }
 #endif

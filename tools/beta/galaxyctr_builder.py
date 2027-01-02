@@ -467,6 +467,7 @@ def good_geometry(value):
 
 SETTING_RULES = {
     "keep_files": lambda v: v in ("yes", "no"),
+    "console": lambda v: v in CONSOLES,
     "work_folder": good_path,
     "disc_image": good_path,
     "ftp_address": lambda v: ":" in v and parse_ftp_address(v) is not None,
@@ -993,7 +994,67 @@ def write_png(path, rows):
                      + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
-def make_icon_and_banner(disc, work):
+# The logos for the 3D banner: name in the builder, and recipe file in branding/ (builder_banner.py).
+LOGOS = {
+    "galaxyctr": ("GalaxyCTR", "banner_galaxyctr.bin"),
+    "galaxy": ("Super Mario Galaxy", "banner_supermariogalaxy.bin"),
+}
+
+
+def make_3d_banner(disc, meta, logo):
+    """Creates meta/banner.cgfx (see builder_banner.py). If this fails, the file is left out and
+    make_cias uses the flat banner."""
+    target, made_from = meta / "banner.cgfx", meta / "banner.cgfx.sha1"
+    beta = Path(__file__).resolve().parent
+    try:
+        recipe = (REPO / "branding" / LOGOS[logo][1]).read_bytes()
+        # Reuse the banner of the last build if the recipe and the code have not changed.
+        code = b"".join((beta / name).read_bytes() for name in ("builder_banner.py", "builder_banner_planets.py"))
+        key = hashlib.sha1(recipe + code).hexdigest()
+        if target.is_file() and made_from.is_file() and made_from.read_text(encoding="ascii") == key:
+            say("  The 3D banner is still there from the last build.")
+            return
+        for path in (target, made_from):
+            path.unlink(missing_ok=True)
+        import builder_banner
+
+        say(f"  Making the 3D HOME Menu banner with the {LOGOS[logo][0]} logo (less than a minute)...")
+        target.write_bytes(builder_banner.make_banner(recipe, disc / "files"))
+        made_from.write_text(key, encoding="ascii")
+        say("  3D HOME Menu banner made from the disc.")
+    except Exception:  # the banner is optional, so the build continues
+        log(traceback.format_exc())
+        for path in (target, made_from):
+            path.unlink(missing_ok=True)
+        say("  The 3D banner could not be made. The game gets the flat one, everything else is the same.")
+
+
+def make_banner_sound(disc, meta):
+    """Creates meta/banner.bcwav (see builder_banner_sound.py). If this fails, the file is left out
+    and make_cias uses the silent sound."""
+    target, made_from = meta / "banner.bcwav", meta / "banner.bcwav.sha1"
+    try:
+        opening = (disc / "files" / "opening.bnr").read_bytes()
+        code = (Path(__file__).resolve().parent / "builder_banner_sound.py").read_bytes()
+        key = hashlib.sha1(opening + code).hexdigest()
+        if target.is_file() and made_from.is_file() and made_from.read_text(encoding="ascii") == key:
+            return
+        for path in (target, made_from):
+            path.unlink(missing_ok=True)
+        import builder_banner_sound
+
+        say("  Making the banner's sound (less than a minute)...")
+        target.write_bytes(builder_banner_sound.make_sound(opening))
+        made_from.write_text(key, encoding="ascii")
+        say("  The banner's sound was made from the disc.")
+    except Exception:  # the sound is optional, so the build continues
+        log(traceback.format_exc())
+        for path in (target, made_from):
+            path.unlink(missing_ok=True)
+        say("  The banner's sound could not be made. The banner stays quiet, everything else is the same.")
+
+
+def make_icon_and_banner(disc, work, logo):
     """Right after extraction: the converter rewrites SaveIconBanner.arc for the 3DS later."""
     import yaz0
 
@@ -1010,13 +1071,16 @@ def make_icon_and_banner(disc, work):
     meta.mkdir(exist_ok=True)
     write_png(meta / "icon.png", icon)
     write_png(meta / "banner.png", scale_into(banner, 256, 128))
-    # The banner's sound, one silent second. HOME Menu makes a short noise when it is mono (3dbrew,
-    # CBMD), which the owner wants for the icons to open. The Old 3DS's game gets the stereo one.
+    # Fallback for the banner's sound (see make_banner_sound): one silent second.
+    # HOME Menu makes a short noise when it is mono (3dbrew, CBMD), which the owner wants for the
+    # icons to open. The Old 3DS's game gets the stereo one.
     for name, channels in (("banner.wav", 1), ("silent.wav", 2)):
         with wave.open(str(meta / name), "wb") as sound:
             sound.setnchannels(channels); sound.setsampwidth(2); sound.setframerate(22050)
             sound.writeframes(bytes(44100 * channels))
     say("  HOME Menu icon and banner taken from the disc.")
+    make_3d_banner(disc, meta, logo)
+    make_banner_sound(disc, meta)
 
 
 def console_rsf(text, unique_id, memory):
@@ -1052,8 +1116,18 @@ def make_cias(work, console):
             title_rsf.write_text(console_rsf(rsf.read_text(encoding="utf-8"), unique_id, memory), encoding="utf-8")
         # The Old 3DS's game is not to be opened: a warning sign instead of the disc's pictures.
         pictures = REPO / "branding" / "old3ds_game_" if memory == "96MB" else f"{meta}{os.sep}"
-        run_tool("bannertool", "makebanner", "-i", f"{pictures}banner.png", "-a", meta / ("silent.wav" if memory == "96MB" else "banner.wav"),
-                 "-o", meta / "banner.bnr")
+        voice = meta / "banner.bcwav"
+        sound = ("-a", meta / "silent.wav") if memory == "96MB" else \
+            ("-ca", voice) if voice.is_file() else ("-a", meta / "banner.wav")
+        flat = ("-i", f"{pictures}banner.png")
+        animated = ("-ci", meta / "banner.cgfx") if memory != "96MB" and (meta / "banner.cgfx").is_file() else None
+        try:
+            run_tool("bannertool", "makebanner", *(animated or flat), *sound, "-o", meta / "banner.bnr")
+        except BuildError:
+            if animated is None:
+                raise
+            say("  The 3D banner could not be packed. The game gets the flat one.")
+            run_tool("bannertool", "makebanner", *flat, *sound, "-o", meta / "banner.bnr")
         run_tool("bannertool", "makesmdh", "-s", title, "-l", description, "-p", "GalaxyCTR",
                  "-i", f"{pictures}icon.png", "-o", meta / "icon.smdh")
         run_tool("makerom", "-f", "cia", "-o", cia, "-rsf", title_rsf, "-target", "t", "-elf", ELF,
@@ -1851,6 +1925,20 @@ def ask_console():
         problem("  Type 1 or 2.")
 
 
+def ask_logo():
+    """Asks which logo the 3D banner shows. Returns a key of LOGOS."""
+    say()
+    for number, (name, _) in enumerate(LOGOS.values(), 1):
+        say(f"  {number}  {name}")
+    while True:
+        answer = ask("Which logo do you want on the HOME Menu banner? (1 or 2) ", "logo")
+        if answer in ("1", "2"):
+            logo = list(LOGOS)[int(answer) - 1]
+            say(f"  The banner gets the {LOGOS[logo][0]} logo.")
+            return logo
+        problem("  Type 1 or 2.")
+
+
 def ask_keep_files(settings):
     """Asked once, right after the update check: the answer is kept in settings.txt."""
     value = settings.get("keep_files")
@@ -1925,6 +2013,155 @@ def copy_now(disc, cias, settings):
 
 
 # ############################################################################
+# # Changing the logo (Settings > HOME Menu banner)                          #
+# #                                                                          #
+# # The banner is part of the CIA, so a new logo needs a new CIA. The game   #
+# # files and saves on the 3DS are not changed. The disc's files come from   #
+# # the kept folder, or are extracted again. The new CIA needs game files of #
+# # the same version (files_version.txt). If the 3DS has another version,    #
+# # nothing is copied and the user is asked to run a full build.             #
+# ############################################################################
+
+LOGO_FOLDER = "GalaxyCTR-new-logo"  # created next to the builder if the CIA is not copied
+
+
+class OldGameFiles(BuildError):
+    """The game files on the 3DS do not match this release, so the new CIA must not be installed."""
+
+
+def check_files_version(there):
+    """Raises OldGameFiles unless the 3DS has this release's game files.
+
+    there is the content of files_version.txt on the 3DS, or None if it is missing."""
+    import convert_smg_files as converter
+
+    if there is None or there.strip() != str(converter.FILES_VERSION):
+        raise OldGameFiles("The game files on the 3DS are not from this release of the builder. "
+                           "Start a whole build instead: it asks for the logo too.")
+
+
+def copy_logo(cias, settings):
+    """Copies only the CIA files, to the SD card or over FTP."""
+    if not ask_yes("Copy over Wi-Fi with FTP? Answer n to copy to the SD card in this computer."):
+        card = choose_sd_card(settings)
+        try:
+            there = (card / "smg" / "files_version.txt").read_text(encoding="ascii")
+        except (OSError, ValueError):
+            there = None
+        check_files_version(there)
+        (card / "cias").mkdir(exist_ok=True)
+        for name in ALL_CIA_NAMES:
+            (card / "cias" / name).unlink(missing_ok=True)
+        for cia in cias:
+            shutil.copyfile(cia, card / "cias" / cia.name)
+        say(f"  In {card / 'cias'}: {' and '.join(cia.name for cia in cias)}.")
+        return
+    import ftplib
+    import io
+
+    address, _ = choose_ftp_address(settings)
+    try:
+        ftp = ftp_connect(ftplib, address)
+        try:
+            there = io.BytesIO()
+            try:
+                ftp.retrbinary("RETR /smg/files_version.txt", there.write)
+                there = there.getvalue().decode("ascii", "replace")
+            except ftplib.error_perm:
+                there = None
+            check_files_version(there)
+            ftp_make_folder(ftp, ftplib, "/cias")
+            for name in ALL_CIA_NAMES:
+                try:
+                    ftp.delete(f"/cias/{name}")
+                except ftplib.error_perm:
+                    pass  # not there
+            for cia in cias:
+                with cia.open("rb") as source:
+                    ftp.storbinary(f"STOR /cias/{cia.name}", source)
+        finally:
+            ftp_close(ftp)
+    except (OSError, EOFError, ftplib.Error) as error:
+        raise BuildError(f"The copy over FTP stopped ({error}). Check that the FTP app is still open, then try again.")
+    say(f"  On the 3DS, in cias: {' and '.join(cia.name for cia in cias)}.")
+
+
+def change_logo(logo):
+    """Builds the CIA again with another logo, for the console of the last build.
+
+    It reports the same steps as a full build. The window shows only some of them (LogoCard)."""
+    RESULT.clear()
+    settings = Settings()
+    console = settings.get("console")
+    if console is None:  # not saved by older versions of the builder
+        console = ask_console()
+        settings.set("console", console)
+    say(f"  For {CONSOLES[console][0]}, with the {LOGOS[logo][0]} logo.")
+    total = 6
+    step(1, total, "Disc image")
+    work = kept_folder(settings)
+    image, temporary = None, None
+    if work:
+        say(f"  Using the game files kept in {work}. The disc image is not needed.")
+    else:
+        image = choose_disc(None, settings.get("disc_image"))
+        settings.set("disc_image", image)
+        parent = image.parent if os.access(image.parent, os.W_OK) else None
+        work = temporary = Path(tempfile.mkdtemp(prefix="galaxyctr-", dir=parent))
+    RESULT.update(work=work, keep=temporary is None, console=console)
+    copied = False
+    try:
+        if image is None:
+            step(2, total, "Extracting the disc (already done in an earlier build)")
+            originals = work / "original"
+        else:
+            step(2, total, "Extracting the disc (about a minute)")
+            originals = extract_disc(image, work)
+        make_icon_and_banner(originals, work, logo)
+        if not (work / "cia" / "banner.cgfx").is_file():
+            raise BuildError("The banner could not be made, so nothing was changed.")
+        step(3, total, "Converting the game files (not needed for a logo)")
+        step(4, total, "Building the CIA")
+        cias = make_cias(work, console)
+        step(5, total, "Copying to the 3DS")
+        if ask_yes("Copy the files to your 3DS now?"):
+            try:
+                copy_logo(cias, settings)
+                copied = True
+            except OldGameFiles:
+                raise
+            except BuildError as error:
+                say(f"  ERROR: {error}")
+        if not copied:
+            folder = builder_home() / LOGO_FOLDER
+            folder.mkdir(exist_ok=True)
+            for name in ALL_CIA_NAMES:
+                (folder / name).unlink(missing_ok=True)
+            for cia in cias:
+                shutil.copyfile(cia, folder / cia.name)
+            lines = ["How to put the new logo on your 3DS", "",
+                     f"1. Copy {' and '.join(cia.name for cia in cias)} from {folder} into the folder cias on the SD card.",
+                     "2. " + " ".join(install_lines(console)),
+                     "", "This only works with the game files of this release. If you updated the builder since, "
+                     "start a whole build instead.", "Your saves and the game files stay as they are."]
+            guide = builder_home() / GUIDE_NAME
+            guide.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            RESULT.update(guide=guide, work=folder)
+            for line in lines:
+                say(line)
+    finally:
+        # sound=True skips the warning about the sound firmware, which only a full copy checks for.
+        RESULT.update(copied=copied, sound=True)
+        step(6, total, "Cleaning up")
+        if temporary is not None:
+            shutil.rmtree(temporary, ignore_errors=True)
+    if copied:
+        say()
+        for line in install_lines(console):
+            say(line)
+
+
+# ############################################################################
 # # The Save File Converter (Settings > Save data)                          #
 # #                                                                         #
 # # A Wii save of the game (GameData.bin, from Dolphin or a save manager)   #
@@ -1991,6 +2228,8 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
     say("Everything is made from your own copy of the game. Only the USA release (RMGE01) is supported.")
     settings = Settings()
     console = ask_console()
+    settings.set("console", console)  # used by change_logo
+    logo = ask_logo()
     keep = ask_keep_files(settings)
 
     total = 6
@@ -2028,7 +2267,7 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
                 step(2, total, "Extracting the disc (about a minute)")
                 originals = extract_disc(image, work, "original", check_space=False)  # checked for the whole folder
             disc = work / "game"
-            make_icon_and_banner(originals, work)
+            make_icon_and_banner(originals, work, logo)
             make_window_graphics(originals / "files")
             make_loading_screen(originals / "files", disc)
             refresh_look_disc(originals / "files", image)
@@ -2039,7 +2278,7 @@ def build(disc_arg=None, sd_arg=None, work_arg=None):
         else:
             step(2, total, "Extracting the disc (about a minute)")
             disc = extract_disc(image, work)
-            make_icon_and_banner(disc, work)
+            make_icon_and_banner(disc, work, logo)
             make_window_graphics(disc / "files")
             make_loading_screen(disc / "files", disc)
             refresh_look_disc(disc / "files", image)
@@ -2401,11 +2640,11 @@ def run_setup():
     return code
 
 
-def run_build(disc_arg=None, sd_arg=None, work_arg=None):
-    """One whole build; returns 0 when it went well."""
+def run_build(disc_arg=None, sd_arg=None, work_arg=None, job=None):
+    """Runs a full build, or job if given. Returns 0 on success."""
     code = 0
     try:
-        build(disc_arg, sd_arg, work_arg)
+        job() if job else build(disc_arg, sd_arg, work_arg)
     except BuildError as error:
         end_progress()
         say()
@@ -2496,14 +2735,14 @@ def lower_priority():
 
 
 def worker(conn, job):
-    """The worker process: the setup ("setup") or a build, then ("finished", code, RESULT)."""
+    """The worker process: runs the setup ("setup"), a logo change ("logo:<key>") or a build, then sends ("finished", code, RESULT)."""
     global LOG, UI
     LOG = LOG_PATH.open("a", encoding="utf-8")  # the window's process writes to it too, also appending
     UI = PipeUI(conn)
     lower_priority()
     code = 1
     try:
-        code = run_setup() if job == "setup" else run_build(*options())
+        code = run_setup() if job == "setup" else run_build(job=lambda: change_logo(job[5:])) if job.startswith("logo:") else run_build(*options())
     finally:
         LOG.flush()
         conn.send(("finished", code, dict(RESULT)))

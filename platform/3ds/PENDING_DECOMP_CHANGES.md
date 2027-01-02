@@ -1569,6 +1569,7 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
   - **Why:** the Old 3DS draws no 3D particles in the game scene (`GameScene::draw`), yet computing them took about 80 ms every 100 loops in the festival (CIA 0.25.42).
   - New 3DS and Wii view: no change.
 - Mario's silhouette only behind the map, asked by the owner (21 Dec 2026), inside `#ifdef __3DS__` behind `hostLowMemory()`: `MarioActor::drawSilhouette` (`src/Game/Player/MarioActorShadow.cpp`) returns early unless `MR::isExistMapCollision` finds the map between the camera and Mario's waist (halfway from his feet to the cap, `_2AC`) or his cap. Mario hidden by the map still shows through it. Mario hidden only by an object with no map collision, or hidden only at the feet, shows no silhouette.
+  - 31 Dec 2026, asked by the owner: the silhouette also appears when only a part of Mario is covered. `MarioActor::drawSilhouette` looks at 2 more points, his sides at a quarter of his height (an Old 3DS makes 2 of the 4 rays a picture, in turn), and asks `rvlNativeCrystalCovers` (`platform/3ds/gx/native.cpp`) whether a crystal is in front of him, as the small pieces beside a crystal have no collision.
   - **Why:** the silhouette redraws Mario's simple model every frame, about 4 ms a drawn frame on the Old 3DS in the festival (CIA 0.25.42), where he is almost never behind a wall.
   - New 3DS and Wii view: no change.
 - Mario physics timers, asked by the owner (21 Dec 2026), inside `#ifdef __3DS__`: `MarioActor::movement` (`src/Game/Player/MarioActor.cpp`) is timed in phases 35-39, phase 59 of `Mario::update` (`src/Game/Player/Mario.cpp`) is split into 81-83 (`SysTimer3DS`, no effect when profiling is off). The log line "Mario physics ms/calls" gives their time and calls. The collision searches' timers (76-80, `KCollision.cpp`) were taken out after the CIA 0.25.44 log: the searches showed no change worth making with identical results, and their timers added 2 clock reads to up to 8000 calls every 100 loops.
@@ -1648,6 +1649,7 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
   - The triangles, their order and their values are the same (`tools/3ds/tests/world`), plus 222 a pass that the spheres of radius above 1000 were missing: the old buffer had room for 2888 of their 3192 vertices, which left a hole near 2 opposite points.
   - Wii view: no change.
 - The Old 3DS's reductions on every model, asked by the owner (25 Dec 2026): these blocks no longer ask `hostLowMemory()`. `LodCtrl::update` (simpler models sooner while behind), `Flag::movement` (flags still after 2 seconds), `MarioActor::drawSilhouette` in `MarioActorShadow.cpp` (only behind the map), `Kinopio::movement` (far Toads at rest once in 4 loops), `JPADynamicsBlock.cpp` (half the particles of steady emitters). In the port: actors clip past 300 m (`hostDebugFarClip`), draws of a few pixels are left out while behind (`native_clip.cpp`), textures decoded on the console stop at 64 pixels a side (`jut_texture.cpp`).
+  - 31 Dec 2026, asked by the owner: in `JPADynamicsBlock::create` an emitter that lasts 60 frames or less (`mMaxFrame`) keeps all its particles, at any detail level.
   - **Why:** the owner wants the New 3DS to do less work too. What is off on the Old 3DS (bloom, object shadows, echo, movies, 3D particles) stays on.
   - Old 3DS and Wii view: no change.
 - The Observatory's work, group 1: the same results for less, asked by the owner (26 Dec 2026), inside `#ifdef __3DS__`:
@@ -1676,3 +1678,93 @@ The console's game logic costs 12-18 ms of the 16.7 ms retrace, and the game run
   - `LodCtrl::update` (and `mRadius3DS`): no simpler models sooner while the game runs behind. `ClippingJudge` is as it was, but `hostDebugFarClip` now gives 0 by default, so that no actor clips past 300 m or nearer than on the Wii. In the port `native_clip.cpp` no longer leaves out draws of a few pixels.
   - **Why:** these limits followed the game's speed. With a planet left out the game was faster, the limit grew, the planet came back and the game was slower: in Good Egg Galaxy planets came and went without end (CIA 0.25.71 log: the detail between 40% and 100%).
   - Wii view: no change.
+- Reports on 0.26.0, both approved by the owner (31 Dec 2026), inside `#ifdef __3DS__`:
+  - `src/Game/MapObj/ElectricRailMoving.cpp`, `draw`: the alpha `_CC` of TEV register C1 goes to the constant of the rail material's last stage (2). Without it the walls had no visible gap (Bubble Blast Galaxy and 4 other zones). The collision always had the gap.
+  - `src/Game/Ride/TamakoroTutorial.cpp`, `control`: the remote is always upright, as no 3DS control can hold it so. Without it the lesson of Rolling Green Galaxy never ended.
+
+## Drawing a particle straight into the vertex buffer (Dec 31 2026)
+
+- `src/Game/Util/DirectDraw.cpp` AND `include/Game/Util/DirectDraw.hpp`, both inside `#ifdef __3DS__`: the part of `TDDraw::drawParticleTriangles` that fills in the state is its own function now, `makeParticleState`. The draw itself is the same.
+  - **Why:** the rippled particles (`platform/3ds/gx/particle.cpp`) put their points right where the GPU reads them instead of going through a copy, so they only need the state.
+  - Wii view: no change, both files come out identical with `__3DS__` off. Wii SHA-1 checked (31 Dec 2026).
+
+## Bigmouth's seaweed in few draws, special draws with their own ambient (Jan 1 2027)
+
+Approved by the owner with the 9 differences between actors on the Wii and on the 3DS.
+
+- `src/Game/Map/WaterPlant.cpp`, `WaterPlant::drawDirect`, inside its `__3DS__` branch: 32 plants go to
+  the GPU in 1 draw, and plants wholly outside the screen are left out.
+  - **Why:** Bigmouth's planet has 2728 plants, a draw each. They took 21824 of a frame's 24576 vertices,
+    and the draws after them, the star, coin and life counters, found no room.
+- `src/Game/Player/J3DModelX.cpp`, `J3DModelX::drawIn`, inside its `__3DS__` branch: `rvlNativePacket`
+  gets a third argument, true: the material keeps its own ambient colour.
+  - **Why:** the Wii loads the lights first and calls the material's display list after them, the other
+    way round from `DrawBufferShapeDrawer`. Deep Dark's grass planet was too bright.
+- Wii view: no change, both files are the same with `__3DS__` off.
+
+## Child particles' colour, and effects with few particles (Jan 1 2027)
+
+Approved by the owner with the comparison of the particle effects on the Wii and on the 3DS.
+
+- `src/JSystem/JParticle/JPAChildShape.cpp`, `JPARegistChildPrmEnv`: the 3DS runs the Wii's calculation
+  too and gives the 2 colours to `JPA3DS::setTevColor`. It was an empty function.
+  - **Why:** child particles with a colour of their own took the one their parent left. In 49 effects
+    small bright pieces did not show or had the wrong colour: fire bubbles, the launch star's light,
+    enemy launchers, Ice Mario's sparkles.
+- `src/JSystem/JParticle/JPADynamicsBlock.cpp`, `JPADynamicsBlock::create`, inside its `__3DS__` branch:
+  the lowered emission rate of steady emitters leaves at least 32 particles alive at a time (rate times
+  life), or all of them when there are fewer.
+  - **Why:** the 3DS halves the particles of steady emitters for speed. Half of a few shows: Ice Mario
+    had no halo.
+- Wii view: no change. `JPADynamicsBlock.cpp` does not match yet, so the SHA-1 does not cover it: its Wii object
+  was compared before and after, and only the debug line numbers differ.
+
+## Space Junk's first missions start, Kingfin's eyes shine (Jan 1 2027)
+
+Approved by the owner with the comparison of the bosses on the Wii and on the 3DS.
+
+- `src/Game/MapObj/SpiderCoin.cpp`, `SpiderCoin::exeWait`, new `__3DS__` branch: a coin with no web in
+  the scene is removed.
+  - **Why:** the coins of Tarantox's web are in every mission of Space Junk, the web only in mission 3.
+    Missions 1 and 2 stopped at the entrance. The Wii reads the same missing web from low memory and
+    sends the coins far away.
+- `src/Game/Boss/SkeletalFishBoss.cpp`, constructor of `SkeletalFishBossHead`, new `__3DS__` branch:
+  `_114` starts as true.
+  - **Why:** the game only ever clears it. On the Wii the lights of the eyes show because the memory is
+    not empty there. On the 3DS they never showed.
+- Wii view: no change. Neither file is linked yet, so the SHA-1 does not cover them: their Wii objects were
+  compared before and after, and only the debug line numbers differ.
+
+- `src/Game/LiveActor/VolumeModelDrawer.cpp`, `VolumeModelDrawer::draw`, inside the `__3DS__` branch: the
+  colour added in the light's volume is multiplied by the alpha squared.
+  - **Why:** the Wii writes alpha times alpha in the frame buffer (`GX_BL_SRCALPHA`) and multiplies the
+    added colour by it (`GX_BL_DSTALPHA`). The 3DS added the whole colour, so the lights of Bowser's
+    third tower were white discs.
+- Wii view: no change.
+
+## The sun's flare behind an edge, the waves of the surf track's rim (Jan 1 2027)
+
+- `src/Game/Screen/LensFlare.cpp` (`setDrawSyncToken`, `__3DS__` branch), `include/Game/MapObj/BrightObj.hpp`
+  (`BRIGHT_PICTURES`, 3 on the 3DS and 2 on the Wii) and `src/Game/MapObj/BrightObj.cpp` (1 loop takes it):
+  the camera and the sun of 3 pictures are kept, and the sun is looked for with those of the picture the
+  depth is of (`hostGfxDepthAge`). A picture that is not drawn is not checked.
+  - **Why:** the depth is 1 or 2 pictures old, as the GPU's time goes, but the camera used was always that
+    of the last one. With the camera moving, the sun was looked for beside its place and the flare
+    flickered behind an edge.
+- `src/Game/Map/OceanRingPipeOutside.cpp`, `OceanRingPipeOutside::draw`, inside the `__3DS__` branch: the
+  highlight is read twice, moved backwards and forwards, and mixed by the indirect texture's value.
+  - **Why:** the Wii moves the highlight at each pixel by that texture. The PICA cannot, and the blue rim
+    under Loopdeeloop's track had no waves.
+- Wii view: no change. The Wii SHA-1 is the same, and the Wii objects of the 2 files it does not cover
+  (`BrightObj.cpp`, `OceanRingPipeOutside.cpp`) differ in the debug line numbers only.
+
+## Dino Piranha on the Old 3DS (Jan 2 2027)
+
+- `src/Game/Boss/DinoPackun.cpp`, `DinoPackun::control`, inside `__OLD3DS__` and only with little memory
+  (`hostLowMemory`): the first calculation of the skeleton runs 1 loop in 2.
+  - **Why:** it only tells the tail where its root is, and the skeleton is calculated again for the
+    drawing. It was 1/40 of the work of a loop.
+- `src/Game/Boss/DinoPackunTailPart.cpp`, `DinoPackunTailPart::control`, in the same way: a piece of the
+  tail in the air looks for the ground 1 loop in 2.
+- Wii view: no change. Neither file is linked yet, and their Wii objects differ in the debug line
+  numbers only.

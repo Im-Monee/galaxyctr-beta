@@ -22,8 +22,8 @@ Last updated: 27 December 2026.
 
 ## Project Status
 
-GalaxyCTR 0.26.0 is the Second Open Beta, for the New 3DS and the Old 3DS. The whole game is there
-on both. The game's logic runs at 60 steps a second, and the port draws at most 30 frames a second.
+GalaxyCTR 0.27.0 is an update of the Second Open Beta, for the New 3DS and the Old 3DS. The whole
+game is there on both. The game's logic runs at 60 steps a second, and the port draws at most 30 frames a second.
 The busiest areas, such as the Comet Observatory and Honeyhive Galaxy, run below full speed.
 
 | | New 3DS | Old 3DS |
@@ -54,12 +54,11 @@ The game needs testing across every galaxy and mission. Work in this area:
 
 ## Graphics and Rendering
 
-The 3DS version still differs from the Wii game in places. The work is to find each difference
-and fix it where the hardware allows.
+For 0.27.0 the skies, planets, characters, bosses, effects, cutscenes and menus were drawn side by
+side with the Wii game, and the differences found were fixed where the hardware allows. What stays
+different is in [HARDWARE_LIMITS.md](../platform/3ds/HARDWARE_LIMITS.md).
 
-- Fix the open problems:
-  - The lens flare after the first Grand Star can still flicker.
-- Investigate the other rendering errors reported by testers.
+- Investigate the rendering errors reported by testers.
 - Improve lighting, shadows, transparency and effects.
 - Effects that use indirect textures (water, heat haze) are approximated, since the 3DS GPU has
   no indirect stage. Better approximations are welcome.

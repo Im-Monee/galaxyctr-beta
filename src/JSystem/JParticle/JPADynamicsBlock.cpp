@@ -194,11 +194,21 @@ void JPADynamicsBlock::create(JPAEmitterWorkData* work) {
             // Not an emitter that emits every few frames (rate step): its few particles
             // are layers of one effect, and with half of them Mario's bubble vortex
             // (MarioGCaptureLight) was thin and pale.
+            // Not an emitter of 1 second or less either, such as a crystal that breaks: it costs
+            // little and with half of its pieces the burst looked poor (owner, 31 Dec 2026).
             const u32 shapeType = work->mpRes->getBsp()->getType();
-            if (shapeType != 5 && shapeType != 6 && emtr->mRateStep == 0) {
+            const bool isBurst = emtr->mMaxFrame > 0 && emtr->mMaxFrame <= 60;
+            if (shapeType != 5 && shapeType != 6 && emtr->mRateStep == 0 && !isBurst) {
                 // Half again: particles cost about 33 ms a frame in the Peach's Castle festival
                 // on an Old 3DS, at 9% speed (CIA 0.25.26).
-                newPtclCount *= 0.5f * hostPerfDetail();
+                // At least 32 stay alive at a time: fewer of a few is seen, such as Ice Mario's
+                // halo, and they cost little (compared with the Wii, 1 Jan 2027).
+                const f32 alive = emtr->mRate * emtr->mLifeTime;
+                f32 kept = 0.5f * hostPerfDetail();
+                if (kept * alive < 32.0f) {
+                    kept = alive > 32.0f ? 32.0f / alive : 1.0f;
+                }
+                newPtclCount *= kept;
             }
 #endif
             f32 newEmitCount = emtr->mEmitCount + newPtclCount;

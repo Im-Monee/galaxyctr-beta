@@ -18,6 +18,8 @@
 #include <math.h>
 #include <string.h>
 
+void rvl3DSMapJUTTextureCoord(const JUTTexture* texture, f32 s, f32 t, f32& u, f32& v);  // rvl/jut_texture.cpp
+
 // ##############################################################################################
 // # State handed over by the JPA code                                                          #
 // #                                                                                            #
@@ -228,6 +230,65 @@ namespace {
         return sum;
     }
 
+    // An indirect texture's texels out of their tiles, alpha and intensity: a grid reads 4 for each
+    // of up to 289 points, and finding their place in the tiles cost more than the texel. Trusted
+    // as long as the grids below.
+    const u32 kTexelMost = 64 * 64;
+    struct IndirectTexels {
+        const ResTIMG* texture;
+        unsigned long frame;
+        u8 values[kTexelMost][2];
+    };
+    IndirectTexels sIndirectTexels[4];
+    u32 sNextIndirectTexels;
+
+    // Null for a texture too large for a place.
+    const u8 (*indirectTexels(const ResTIMG* texture))[2] {
+        const u32 w = texture->mWidth, h = texture->mHeight;
+        if (w * h > kTexelMost) {
+            return nullptr;
+        }
+        const unsigned long frame = hostGfxFrameId();
+        for (IndirectTexels& t : sIndirectTexels) {
+            if (t.texture == texture && frame - t.frame <= 2) {
+                t.frame = frame;
+                return t.values;
+            }
+        }
+        IndirectTexels& t = sIndirectTexels[sNextIndirectTexels++ % 4];
+        t.texture = texture;
+        t.frame = frame;
+        const u8* image = reinterpret_cast< const u8* >(texture) + texture->mImageDataOffset;
+        for (u32 y = 0; y < h; y++) {
+            for (u32 x = 0; x < w; x++) {
+                f32 a, i;
+                readTexel(texture, image, x, y, a, i);
+                t.values[y * w + x][0] = static_cast< u8 >(a);
+                t.values[y * w + x][1] = static_cast< u8 >(i);
+            }
+        }
+        return t.values;
+    }
+
+    // readIndirect from those texels.
+    Indirect readTexels(f32 s, f32 t, const ResTIMG* indirect, const u8 (*texels)[2]) {
+        const s32 w = indirect->mWidth, h = indirect->mHeight;
+        const f32 fx = s * w - 0.5f, fy = t * h - 0.5f;
+        s32 x0 = static_cast< s32 >(fx), y0 = static_cast< s32 >(fy);
+        f32 ax = fx - x0, ay = fy - y0;
+        if (ax < 0.0f) {
+            ax += 1.0f, x0--;
+        }
+        if (ay < 0.0f) {
+            ay += 1.0f, y0--;
+        }
+        const s32 xa = wrapTexel(x0, w, indirect->mWrapS), xb = wrapTexel(x0 + 1, w, indirect->mWrapS);
+        const s32 ya = wrapTexel(y0, h, indirect->mWrapT) * w, yb = wrapTexel(y0 + 1, h, indirect->mWrapT) * w;
+        const u8 *p = texels[ya + xa], *q = texels[ya + xb], *r = texels[yb + xa], *o = texels[yb + xb];
+        const f32 wq = ax * (1.0f - ay), wr = (1.0f - ax) * ay, wo = ax * ay, wp = 1.0f - ax - ay + wo;
+        return {wp * p[0] + wq * q[0] + wr * r[0] + wo * o[0], wp * p[1] + wq * q[1] + wr * r[1] + wo * o[1]};
+    }
+
     // What a grid reads from its indirect texture, kept: the quads of an effect read the same
     // points again and again (Honeyhive's water, 1000 points a picture). Only what the last
     // frames used is trusted, as another scene can have another texture at the same address.
@@ -257,6 +318,21 @@ namespace {
         memcpy(grid.corners, corners, sizeof(grid.corners));
         grid.frame = frame;
         Indirect* out = grid.values;
+        const u8(*texels)[2] = indirectTexels(texture);
+        if (texels != nullptr) {
+            const f32 step = 1.0f / cells;
+            const TVec2f* c = corners;
+            for (u32 row = 0; row <= cells; row++) {
+                const f32 v = row * step;
+                const f32 s0 = c[0].x + (c[3].x - c[0].x) * v, t0 = c[0].y + (c[3].y - c[0].y) * v;
+                const f32 ds = c[1].x + (c[2].x - c[1].x) * v - s0, dt = c[1].y + (c[2].y - c[1].y) * v - t0;
+                for (u32 col = 0; col <= cells; col++) {
+                    const f32 u = col * step;
+                    *out++ = readTexels(s0 + ds * u, t0 + dt * u, texture, texels);
+                }
+            }
+            return grid.values;
+        }
         for (u32 row = 0; row <= cells; row++) {
             const f32 v = static_cast< f32 >(row) / cells;
             for (u32 col = 0; col <= cells; col++) {
@@ -334,12 +410,111 @@ namespace {
         return true;
     }
 
+    // The indices of a grid of cells x cells, kept for each size.
+    const u16* gridIndices(u32 cells) {
+        static u16 sGrids[8976];  // 4 to 16 cells: the sum of 6 n n
+        static bool sMade[kRippleCells + 1];
+        u32 at = 0;
+        for (u32 n = kRippleMinCells; n < cells; n++) {
+            at += 6 * n * n;
+        }
+        u16* const grid = sGrids + at;
+        if (!sMade[cells]) {
+            sMade[cells] = true;
+            u16* out = grid;
+            for (u32 row = 0; row < cells; row++) {
+                for (u32 col = 0; col < cells; col++) {
+                    const u16 p = static_cast< u16 >(row * (cells + 1) + col);
+                    const u16 below = static_cast< u16 >(p + cells + 1);
+                    *out++ = p, *out++ = p + 1, *out++ = below + 1;
+                    *out++ = p, *out++ = below + 1, *out++ = below;
+                }
+            }
+        }
+        return grid;
+    }
+
+    // A texture's coordinate mapping (rvl3DSMapJUTTextureCoord: straight, or a screen capture's on
+    // its side) as (at, ds, dt) for u and for v: asked once a batch, not for every point.
+    struct CoordMap {
+        f32 u[3], v[3];
+        explicit CoordMap(const JUTTexture* texture) {
+            f32 us, vs, ut, vt;
+            rvl3DSMapJUTTextureCoord(texture, 0.0f, 0.0f, u[0], v[0]);
+            rvl3DSMapJUTTextureCoord(texture, 1.0f, 0.0f, us, vs);
+            rvl3DSMapJUTTextureCoord(texture, 0.0f, 1.0f, ut, vt);
+            u[1] = us - u[0], v[1] = vs - v[0];
+            u[2] = ut - u[0], v[2] = vt - v[0];
+        }
+        void put(f32 s, f32 t, f32* out) const {
+            out[0] = u[0] + u[1] * s + u[2] * t;
+            out[1] = v[0] + v[1] * s + v[2] * t;
+        }
+    };
+
+    // A quad's grid straight into the frame's vertices: every value goes evenly from side to side,
+    // so each row steps between its 2 ends. False when a corner needs the CPU's clip test. A grid
+    // inside its 4 corners is on screen where they are, so its points need no test of their own.
+    bool drawRippleQuad(const HostGfxVertex* c, const TVec2f* c0, const TVec2f* c1, const ResTIMG* indirect, f32 width, f32 height,
+                        const CoordMap& first, const CoordMap* second, const HostGfxState& state) {
+        for (u32 k = 0; k < 4; k++) {
+            if (hostClipOutcode(&c[k].x) != 0) {
+                return false;
+            }
+        }
+        const u32 cells = rippleCells(c);
+        const Indirect* read = findIndirectGrid(indirect, cells, c1);
+        HostGfxModelVertex* o;
+        const unsigned long at = hostGfxArenaAlloc((cells + 1) * (cells + 1), HOST_GFX_ARENA_FRAME, &o);
+        if (at != HOST_GFX_NO_ARENA) {
+            const f32 ds[2] = {sIndirectMtx[0] / width, (sIndirectMtx[1] + sIndirectMtx[2]) / width};
+            const f32 dt[2] = {sIndirectMtx[3] / height, (sIndirectMtx[4] + sIndirectMtx[5]) / height};
+            // x, y, z, w, then coordinates 0 and 1, of each corner
+            f32 p[4][8];
+            for (u32 k = 0; k < 4; k++) {
+                p[k][0] = c[k].y, p[k][1] = -c[k].x, p[k][2] = c[k].z, p[k][3] = c[k].w;  // turned (putPretransformed)
+                p[k][4] = c0[k].x, p[k][5] = c0[k].y, p[k][6] = c1[k].x, p[k][7] = c1[k].y;
+            }
+            const f32 step = 1.0f / cells;
+            for (u32 row = 0; row <= cells; row++) {
+                const f32 v = row * step;
+                f32 from[8], by[8];
+                for (u32 e = 0; e < 8; e++) {
+                    from[e] = p[0][e] + (p[3][e] - p[0][e]) * v;
+                    by[e] = p[1][e] + (p[2][e] - p[1][e]) * v - from[e];
+                }
+                for (u32 col = 0; col <= cells; col++, o++, read++) {
+                    const f32 u = col * step;
+                    o->x = from[0] + by[0] * u;
+                    o->y = from[1] + by[1] * u;
+                    o->z = from[2] + by[2] * u;
+                    o->nx = from[3] + by[3] * u;
+                    memcpy(o->rgba, c[0].rgba, 4);
+                    const f32 s = read->a - 128.0f, t = read->i - 128.0f;
+                    first.put(from[4] + by[4] * u + ds[0] * s + ds[1] * t, from[5] + by[5] * u + dt[0] * s + dt[1] * t, o->tex[0]);
+                    o->tex[0][2] = c[0].q0;
+                    if (second != nullptr) {
+                        second->put(from[6] + by[6] * u, from[7] + by[7] * u, o->tex[1]);
+                    } else {
+                        o->tex[1][0] = o->tex[1][1] = 0.0f;
+                    }
+                    o->tex[2][0] = o->tex[2][1] = 0.0f;
+                }
+            }
+        }
+        hostGfxDrawFilled(at, gridIndices(cells), cells * cells * 6, HOST_GFX_TRIANGLES, &state);
+        return true;
+    }
+
     // The batch drawn with coordinate 0 moved per grid point: each quad (two triangles a, b, c
     // and a, c, d: quad()) as a grid, any other triangle by its corners.
     void drawRippledBatch(u32 indexCount, const ResTIMG* indirect, JUTTexture* texture, JUTTexture* second, u32 constant, const HostGfxStage* stages,
                           u32 stageCount, u8 bufferAlpha) {
         const f32 width = static_cast< f32 >(texture->getWidth()), height = static_cast< f32 >(texture->getHeight());
         sRippleCount = sRippleIndexCount = 0;
+        HostGfxState state;
+        TDDraw::makeParticleState(state, texture, second, constant, stages, stageCount, bufferAlpha);
+        const CoordMap firstMap(texture), secondMap(second);
         const auto flush = [&]() {
             if (sRippleIndexCount != 0) {
                 markHandoff();
@@ -355,6 +530,11 @@ namespace {
                 const HostGfxVertex* c = &sBatchVertices[q[0]];
                 const TVec2f* c0 = &sBatchUv0[q[0]];
                 const TVec2f* c1 = &sBatchUv1[q[0]];
+                markHandoff();
+                if (drawRippleQuad(c, c0, c1, indirect, width, height, firstMap, second != nullptr ? &secondMap : nullptr, state)) {
+                    i += 6;
+                    continue;
+                }
                 const u32 cells = rippleCells(c);
                 const Indirect* read = findIndirectGrid(indirect, cells, c1);
                 for (u32 row = 0; row <= cells; row++) {
@@ -424,7 +604,11 @@ namespace {
         JUTTexture* texture = sBatchTextures[sTextureMap & 1];
         JUTTexture* second = sSecond ? sBatchTextures[3] : nullptr;
         const u32 mode = sColorMode < 6 ? sColorMode : 1;
-        const ParticleStage3DS* table[2] = {&kParticleColorStages[mode][sAlphaMode & 1], &kParticleSecondStage};
+        // The screen capture is RGB565 on the Wii, so its alpha is 1. Here it is a copy of the frame
+        // buffer, alpha 0 under most of the scene, and the alpha test dropped the whole effect (the
+        // shock waves of AstroCore and ShockWaveGenerator): its alpha is not read (alpha mode 1).
+        const bool capture = texture != nullptr && texture->getTexInfo() == MR::getScreenResTIMG();
+        const ParticleStage3DS* table[2] = {&kParticleColorStages[mode][capture ? 1 : sAlphaMode & 1], &kParticleSecondStage};
         u32 stageCount = second != nullptr ? 2 : 1;
         if (texture == nullptr && readsSource(*table[0], 0x03)) {
             return;  // GX would sample a texture loaded for something else
@@ -446,8 +630,6 @@ namespace {
         JUTTexture* distortion = sIndirect && texture != nullptr && texture->getWidth() != 0 && texture->getHeight() != 0 ? sBatchTextures[2] : nullptr;
         // The grid of moved coordinates when the indirect texture can be read here and the frame
         // has grid vertices left (drawRippledBatch); else the blend or the mean below.
-        const ResTIMG* screen = MR::getScreenResTIMG();
-        const bool capture = texture != nullptr && texture->getTexInfo() == screen;
         const ResTIMG* rippleTexture = distortion != nullptr && isRippleFormat(distortion->getTexInfo()) && readsSource(*table[0], 0x03) &&
                                                takeRippleBudget(indexCount, capture)
                                            ? distortion->getTexInfo()

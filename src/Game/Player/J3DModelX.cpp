@@ -24,7 +24,7 @@
 #endif
 #ifdef __3DS__
 bool rvlNativeBegin(J3DMaterial*, J3DShapePacket*, bool);
-bool rvlNativePacket(J3DShapePacket*, const ActorLightInfo*);
+bool rvlNativePacket(J3DShapePacket*, const ActorLightInfo*, bool materialAmbient);
 const ActorLightInfo* rvlNativeLoadedLight();
 
 namespace {
@@ -370,7 +370,9 @@ void J3DModelX::drawIn(J3DMaterial* material, bool fog, MtxPtr base, J3DModel* m
         // lends the face model Mario's own "Face" material that way.
         J3DMaterial* drawn = matPacket->mpMaterial != nullptr ? matPacket->mpMaterial : material;
         if (rvlNativeBegin(drawn, packet, false)) {
-            rvlNativePacket(packet, rvlNativeLoadedLight());
+            // The material's own ambient: its display list comes after the lights are loaded, not
+            // before as in DrawBufferShapeDrawer (Deep Dark's grass planet was too bright).
+            rvlNativePacket(packet, rvlNativeLoadedLight(), true);
         }
         rvlNativeSetDelta(nullptr);
     }

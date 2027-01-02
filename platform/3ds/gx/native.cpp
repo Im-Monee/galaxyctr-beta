@@ -423,6 +423,13 @@ namespace {
         // (skinned, CPU positions, deferred texture matrices): null until first needed.
         u8* raw;
         u32 rawSize;
+        // The .n3d and .far read before their first draw ("Reading models early"), or null.
+        u32 groupCount;
+        u8* early;
+        u8* farEarly;
+        u32 farEarlySize;
+        bool earlyTried, farEarlyTried;
+        bool resident;  // was here before this scene: read after the scene's own models
         // The far model (.far next to the .n3d, tools/3ds/native/far.py): the whole model as one
         // draw, for when an instance is small on screen. None when farVertexCount is 0.
         u16 farDrw, farMaterial;
@@ -478,10 +485,15 @@ namespace {
         }
     }
 
+    void* mallocOverEarly(u32 size);
+
     // The model's .n3d in memory, read on first use; null when it does not fit the budget.
     const u8* rawFile(NativeModel& m) {
         if (m.raw != nullptr) {
             return m.raw;
+        }
+        if (m.early != nullptr) {
+            return nullptr;  // uploadFile has it in memory already
         }
         void* file = hostFileOpen(m.path);
         if (file == nullptr) {
@@ -489,7 +501,7 @@ namespace {
         }
         long size = hostFileSize(file);
         if (size > 0 && sRawBytes + static_cast< u32 >(size) <= kRawBudget) {
-            m.raw = static_cast< u8* >(malloc(size));
+            m.raw = static_cast< u8* >(mallocOverEarly(size));
             if (m.raw != nullptr && hostFileRead(file, m.raw, size, 0) == size) {
                 m.rawSize = static_cast< u32 >(size);
                 sRawBytes += m.rawSize;
@@ -514,6 +526,10 @@ namespace {
     // were read one at a time, 9 ms each (Old 3DS, CIA 0.25.61).
     const u32 kUploadCacheBudget = 1024 * 1024;
     const u32 kUploadFileMax = 512 * 1024;
+    // N3DS has the room, in the normal heap: its linear heap is in pieces, and a file that found no
+    // place there was read group by group (AstroBaseB, 374 KB: 11 reads, 120 ms in one frame).
+    const u32 kUploadCacheBudgetNew = 2 * 1024 * 1024;
+    const u32 kUploadFileMaxNew = 1024 * 1024;
     const u32 kUploadIdleFrames = 120;
     // Left free of the GPU's memory: more than the textures want (jut_texture.cpp
     // kLinearReserve), so none of them goes for a file.
@@ -552,9 +568,16 @@ namespace {
         }
     }
 
+    u32 sEarlyUsed;  // group uploads from a file read early, since the last log
+
     // The model's file from the cache, read whole on a miss; null when it is too large or there is
     // no memory for it.
     const u8* uploadFile(const NativeModel& m, u32& size) {
+        if (m.early != nullptr) {
+            size = m.fileSize;
+            sEarlyUsed++;
+            return m.early;
+        }
         sUploadIdle = 0;
         sUploadCacheClock++;
         for (UploadFile& f : sUploadFiles) {
@@ -571,7 +594,10 @@ namespace {
         // Too large to keep: not even opened. Opening it only to read its size cost 330 ms a
         // group for a model outside the pack (over 2 MB): 9.8 s for the festival planet's 29
         // groups, in the scene's first frame (Old 3DS, CIA 0.25.44).
-        if (m.fileSize > kUploadFileMax) {
+        const bool isLowMemory = hostLowMemory() != 0;
+        const u32 fileMax = isLowMemory ? kUploadFileMax : kUploadFileMaxNew;
+        const u32 cacheBudget = isLowMemory ? kUploadCacheBudget : kUploadCacheBudgetNew;
+        if (m.fileSize > fileMax) {
             return nullptr;
         }
         void* file = hostFileOpen(m.path);
@@ -582,7 +608,7 @@ namespace {
         u8* data = nullptr;
         bool isLinear = false;
         UploadFile* slot = nullptr;
-        if (fileSize > 0 && static_cast< u32 >(fileSize) <= kUploadFileMax) {
+        if (fileSize > 0 && static_cast< u32 >(fileSize) <= fileMax) {
             // The least recently used files leave until the new one fits the budget and a slot.
             for (;;) {
                 UploadFile* lru = nullptr;
@@ -594,13 +620,13 @@ namespace {
                         lru = &f;
                     }
                 }
-                if (slot != nullptr && sUploadCacheBytes + fileSize <= kUploadCacheBudget) {
+                if (slot != nullptr && sUploadCacheBytes + fileSize <= cacheBudget) {
                     break;
                 }
                 releaseUploadFile(*lru);
             }
-            isLinear = hostGfxLinearFree() >= kUploadLinearLeft + fileSize;
-            data = static_cast< u8* >(isLinear ? hostLinearAlloc(fileSize) : malloc(fileSize));
+            isLinear = isLowMemory && hostGfxLinearFree() >= kUploadLinearLeft + fileSize;
+            data = static_cast< u8* >(isLinear ? hostLinearAlloc(fileSize) : mallocOverEarly(fileSize));
             if (data != nullptr && hostFileRead(file, data, fileSize, 0) != fileSize) {
                 freeUploadData(data, isLinear);
                 data = nullptr;
@@ -700,6 +726,66 @@ namespace {
     u32 sLoaded, sMissing;
 
     // ##############################################################################################
+    // # Reading models early (N3DS)                                                                #
+    // #                                                                                            #
+    // # A model's first draw waits for the card: 50 to 136 ms in one frame, a small stutter every  #
+    // # time something new came into view (0.26.0 log on a N3DSXL, the Observatory and Good Egg).  #
+    // # Putting the draw off instead makes models pop in one by one ("First uploads spread over    #
+    // # frames"). A New 3DS has about 14 MB of normal heap free and a scene's models are about 7,  #
+    // # so the ones that have not been drawn yet are read in the background, starting              #
+    // # while the scene loads (fs.c, "Reading early"), and the first draw finds them in memory.    #
+    // # Nothing else changes: a model that is not there yet is read when drawn, as before.         #
+    // ##############################################################################################
+    // Good Egg's own models are 10.7 MB with the far ones, and the ones that are always loaded
+    // (powerups, the Observatory) are about 5 more, so those go last.
+    const u32 kEarlyBudget = 11 * 1024 * 1024;
+    const u32 kEarlyLeftFree = 3 * 1024 * 1024;  // of the normal heap, for everything else
+    const u32 kEarlyFirstFrame = 4;    // drawn frames of a scene before the resident ones start
+    const u32 kEarlyRetryFrames = 30;  // when there is no room, until it looks again
+    // And one free piece of this size: the reads at a draw want a file whole (kUploadFileMaxNew).
+    // With 3 MB free in small pieces, one of 603 KB found no place (Good Egg, N3DSXL).
+    const u32 kEarlyLeftWhole = 1280 * 1024;
+    const u32 kEarlyGiveBack = 2 * 1024 * 1024;  // with less than this free, early files go
+    const u32 kEarlyCheckFrames = 8;
+    const u32 kEarlyGaveBackFrames = 600;  // until it reads again after that
+    u32 sEarlyPause;
+    u32 sEarlyTooLarge;  // this look: a file of this size found no room, smaller ones may
+    u32 sEarlyBytes, sEarlyFiles, sEarlyWaits, sEarlyNoRoom;
+    struct {
+        char path[384];
+        u8* data;  // null: nothing on its way
+        u32 size;
+        bool isFar;
+    } sEarlyJob;
+
+    void releaseEarly(NativeModel& m) {
+        if (m.early != nullptr) {
+            free(m.early);
+            sEarlyBytes -= m.fileSize;
+            m.early = nullptr;
+        }
+        if (m.farEarly != nullptr) {
+            free(m.farEarly);
+            sEarlyBytes -= m.farEarlySize;
+            m.farEarly = nullptr;
+        }
+    }
+
+    bool isUploadedWhole(const NativeModel& m) {
+        for (u32 g = 0; g < m.groupCount; g++) {
+            const Upload* ways = &m.uploads[g * 2 * kUploadWays];
+            bool found = false;
+            for (u32 w = 0; w < kUploadWays; w++) {
+                found = found || ways[w].indices != nullptr;
+            }
+            if (!found) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    // ##############################################################################################
     // # Small helpers                                                                              #
     // #                                                                                            #
     // # Reading the file's little-endian fields, finding models and materials, vertex strides.     #
@@ -788,7 +874,7 @@ namespace {
                 room = 256 * 1024;
             }
             if (file != nullptr && room > 16 * 1024) {
-                piece = static_cast< u8* >(malloc(room));
+                piece = static_cast< u8* >(mallocOverEarly(room));
             }
         }
         ~GroupReader() { free(piece); }
@@ -1090,10 +1176,19 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
         return;
     }
 
-    // Shape table first, to size the block.
-    N3DShape shapes[64];
-    if (shapeCount > 64 || !readAt(file, shapes, shapeCount * sizeof(N3DShape), shapeOffset)) {
-        hostLog("native: %s: %lu shapes, unsupported\n", path, shapeCount);
+    // Shape table first, to size the block. 3 of the game's models have more than 64 shapes
+    // (a room of Battlerock Galaxy has 92): theirs is read to the heap, not to the stack.
+    struct ShapeTable {
+        N3DShape few[64];
+        N3DShape* many;
+        ~ShapeTable() { free(many); }
+    } table;
+    const bool isLong = shapeCount > 64;
+    const u32 longSize = isLong ? shapeCount * sizeof(N3DShape) : 0;
+    table.many = isLong ? static_cast< N3DShape* >(malloc(longSize)) : nullptr;
+    N3DShape* const shapes = isLong ? table.many : table.few;
+    if (shapes == nullptr || !readAt(file, shapes, shapeCount * sizeof(N3DShape), shapeOffset)) {
+        hostLog("native: %s: the table of %lu shapes could not be read\n", path, shapeCount);
         hostFileClose(file);
         return;
     }
@@ -1209,6 +1304,7 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     for (u32 i = 0; i < sModelCount; i++) {
         if (sModels[i].model == pModel || !isLive(sModels[i])) {
             releaseRaw(sModels[i]);
+            releaseEarly(sModels[i]);
         }
     }
     NativeModel* n = nullptr;
@@ -1231,6 +1327,8 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
         n = &sModels[sModelCount++];
         n->raw = nullptr;
         n->rawSize = 0;
+        n->early = nullptr;
+        n->farEarly = nullptr;
     }
     n->model = pModel;
     n->drawTicks = 0;
@@ -1253,6 +1351,10 @@ void rvlNativeRegister(J3DModelData* pModel, s32 entry, const char* pName) {
     n->materialCount = materialCount;
     n->path = storedPath;
     n->fileSize = fileSize;
+    n->groupCount = groupCount;
+    n->earlyTried = false;
+    n->farEarlyTried = false;
+    n->resident = false;
     n->miniatureGalaxy = isMiniatureGalaxyPath(storedPath);
     n->lensCuts = lensCutsOf(storedPath);
     loadFarHeader(*n, pModel);
@@ -1621,8 +1723,18 @@ void rvlNativeSyncMaterials(const J3DModel* pModel, const J3DModel* pSource) {
 // # in Battlerock with the Daredevil comet its model data was a float, 608.0, and the console   #
 // # stopped (public issue #2, Luma dump: data abort in rvlNativePacket, CIA 0.21.4).            #
 // ##############################################################################################
+extern "C" void rvl3DSForgetMiiIcons();  // rvl/rfl.cpp
+
 void rvlNativeSceneStart() {
+    rvl3DSForgetMiiIcons();
     sFramesSinceScene = 0;
+    for (u32 i = 0; i < sModelCount; i++) {
+        releaseEarly(sModels[i]);  // one on its way is dropped when it arrives (finishEarly)
+        sModels[i].earlyTried = false;
+        sModels[i].farEarlyTried = false;
+        sModels[i].resident = true;
+    }
+    sEarlyPause = 0;
     // The last scene's models are gone: their vertices leave the arena before this scene's come.
     // HeapMemoryWatcher::destroySceneHeap empties it too, but destroyGameHeap (a scene change that
     // also frees the file cache, as from the Comet Observatory into a planetarium) did not: the
@@ -1759,6 +1871,309 @@ bool rvlNativeDrawShape(J3DModel* pModel, u32 shapeIndex, const f32 (*pViewMtx)[
     return submitted;
 }
 
+namespace {
+
+    // Gives the file that has arrived to its model, if it's still there. False: still reading.
+    bool finishEarly() {
+        if (sEarlyJob.data == nullptr) {
+            return true;
+        }
+        const int state = hostEarlyReadState();
+        if (state == 2) {
+            return false;
+        }
+        u8* data = sEarlyJob.data;
+        sEarlyJob.data = nullptr;
+        for (u32 i = 0; state == 1 && i < sModelCount; i++) {
+            NativeModel& m = sModels[i];
+            char farName[384];
+            if (!isLive(m) || (sEarlyJob.isFar ? m.farEarly : m.early) != nullptr ||
+                (sEarlyJob.isFar ? !farPath(m, farName) || strcmp(farName, sEarlyJob.path) != 0
+                                 : m.fileSize != sEarlyJob.size || strcmp(m.path, sEarlyJob.path) != 0)) {
+                continue;
+            }
+            if (sEarlyJob.isFar) {
+                m.farEarly = data;
+                m.farEarlySize = sEarlyJob.size;
+            } else {
+                m.early = data;
+            }
+            sEarlyBytes += sEarlyJob.size;
+            sEarlyFiles++;
+            return true;
+        }
+        free(data);
+        return true;
+    }
+
+    // About to draw a model for the first time: when its file is on its way, the rest of that
+    // read is shorter than starting over.
+    void waitForEarly(const char* path) {
+        if (sEarlyJob.data == nullptr || strcmp(path, sEarlyJob.path) != 0) {
+            return;
+        }
+        sEarlyWaits++;
+        const u64 start = hostGetTick();
+        while (!finishEarly() && hostGetTick() - start < hostGetTickFrequency()) {
+            hostSleepMicroseconds(200);
+        }
+    }
+
+    // The early files of a model that is on the GPU already. False when it had none.
+    bool releaseUploadedEarly(NativeModel& m) {
+        bool freed = false;
+        if (m.early != nullptr && isUploadedWhole(m)) {
+            free(m.early);
+            sEarlyBytes -= m.fileSize;
+            m.early = nullptr;
+            freed = true;
+        }
+        if (m.farEarly != nullptr && m.farUpload.indices != nullptr) {
+            free(m.farEarly);
+            sEarlyBytes -= m.farEarlySize;
+            m.farEarly = nullptr;
+            freed = true;
+        }
+        return freed;
+    }
+
+    bool hasEarlyRoom(u32 size) {
+        return sEarlyBytes + size <= kEarlyBudget && hostGetFreeMemory() >= size + kEarlyLeftFree;
+    }
+
+    u8* takeEarlyMemory(u32 size) {
+        if (!hasEarlyRoom(size)) {
+            return nullptr;
+        }
+        void* data = malloc(size);
+        void* whole = data != nullptr ? malloc(kEarlyLeftWhole) : nullptr;
+        if (whole == nullptr) {
+            free(data);
+            return nullptr;
+        }
+        free(whole);
+        return static_cast< u8* >(data);
+    }
+
+    enum { EARLY_STARTED, EARLY_NO_ROOM, EARLY_SKIPPED };
+
+    u32 startEarly(const char* path, u32 size, bool isFar, bool resident) {
+        const size_t length = strnlen(path, sizeof(sEarlyJob.path));
+        if (size == 0 || length == sizeof(sEarlyJob.path)) {
+            return EARLY_SKIPPED;
+        }
+        u8* data = takeEarlyMemory(size);
+        // Models already on the GPU don't need their copies any more.
+        for (u32 i = 0; i < sModelCount && data == nullptr; i++) {
+            if (releaseUploadedEarly(sModels[i])) {
+                data = takeEarlyMemory(size);
+            }
+        }
+        // And what was here before the scene makes room for the scene's own.
+        for (u32 i = 0; i < sModelCount && !resident && data == nullptr; i++) {
+            NativeModel& m = sModels[i];
+            if (m.resident && (m.early != nullptr || m.farEarly != nullptr)) {
+                releaseEarly(m);
+                data = takeEarlyMemory(size);
+            }
+        }
+        if (data == nullptr) {
+            sEarlyNoRoom++;
+            return EARLY_NO_ROOM;
+        }
+        if (!hostEarlyReadStart(path, data, size)) {
+            free(data);
+            return EARLY_SKIPPED;
+        }
+        memcpy(sEarlyJob.path, path, length + 1);
+        sEarlyJob.data = data;
+        sEarlyJob.size = size;
+        sEarlyJob.isFar = isFar;
+        return EARLY_STARTED;
+    }
+
+    // The game needs the memory more: early files leave until leftFree bytes are free. First what
+    // was here before the scene, then the scene's far models, then its own. A model without its
+    // early file is read at its first draw, as it always was.
+    void giveBackEarly(u32 leftFree) {
+        for (u32 pass = 0; pass < 3; pass++) {
+            for (u32 i = 0; i < sModelCount && sEarlyBytes != 0; i++) {
+                NativeModel& m = sModels[i];
+                if ((m.early == nullptr && m.farEarly == nullptr) || (pass == 0 && !m.resident)) {
+                    continue;
+                }
+                if (hostGetFreeMemory() >= leftFree) {
+                    return;
+                }
+                if (pass != 1) {
+                    releaseEarly(m);
+                } else if (m.farEarly != nullptr) {
+                    free(m.farEarly);
+                    sEarlyBytes -= m.farEarlySize;
+                    m.farEarly = nullptr;
+                }
+            }
+        }
+    }
+
+    // malloc for a read at a draw: when it finds no place, early files go one by one until it does,
+    // the ones already on the GPU first. Only where no early file is in use.
+    void* mallocOverEarly(u32 size) {
+        void* data = malloc(size);
+        if (data != nullptr || sEarlyBytes == 0) {
+            return data;
+        }
+        const u32 before = sEarlyBytes;
+        for (u32 pass = 0; pass < 3; pass++) {
+            for (u32 i = 0; i < sModelCount && data == nullptr; i++) {
+                NativeModel& m = sModels[i];
+                if (m.early == nullptr && m.farEarly == nullptr) {
+                    continue;
+                }
+                if (pass == 0) {
+                    if (!releaseUploadedEarly(m)) {
+                        continue;
+                    }
+                } else if (pass == 2 || m.resident) {
+                    m.earlyTried = m.earlyTried && m.early == nullptr;  // again when there is room
+                    m.farEarlyTried = m.farEarlyTried && m.farEarly == nullptr;
+                    releaseEarly(m);
+                } else {
+                    continue;
+                }
+                data = malloc(size);
+            }
+        }
+        sEarlyPause = kEarlyRetryFrames;
+        hostLog("early: no place for %lu KB, %lu of %lu KB of early files freed\n", size / 1024, (before - sEarlyBytes) / 1024, before / 1024);
+        return data;
+    }
+
+    void watchEarlyMemory() {
+        static u32 sFrames;
+        if (sEarlyBytes == 0 || ++sFrames < kEarlyCheckFrames) {
+            return;
+        }
+        sFrames = 0;
+        const u32 before = hostGetFreeMemory();
+        if (before < kEarlyGiveBack) {
+            giveBackEarly(kEarlyLeftFree);
+            sEarlyPause = kEarlyGaveBackFrames;
+            hostLog("early: gave memory back, %lu KB free before, %lu KB now, %lu KB still held\n", before / 1024, hostGetFreeMemory() / 1024, sEarlyBytes / 1024);
+        }
+    }
+
+    // Starts the next file of this kind nobody has asked for yet. False: go on with the next kind.
+    bool startNextEarly(bool resident, bool isFar) {
+        for (u32 i = 0; i < sModelCount; i++) {
+            NativeModel& m = sModels[i];
+            bool& tried = isFar ? m.farEarlyTried : m.earlyTried;
+            if (tried || m.resident != resident || !isLive(m)) {
+                continue;
+            }
+            char farName[384];
+            const bool wanted = isFar ? m.farEarly == nullptr && m.farVertexCount != 0 && m.farUpload.indices == nullptr && farPath(m, farName)
+                                      : m.early == nullptr && m.raw == nullptr && !isUploadedWhole(m);
+            u32 result = EARLY_SKIPPED;
+            if (wanted) {
+                const u32 size = isFar ? farHeaderSize(m.scenery) + m.farVertexCount * sizeof(FarVertex) + m.farIndexCount * 2 : m.fileSize;
+                result = size >= sEarlyTooLarge ? EARLY_NO_ROOM : startEarly(isFar ? farName : m.path, size, isFar, resident);
+                if (result == EARLY_NO_ROOM) {
+                    sEarlyTooLarge = size < sEarlyTooLarge ? size : sEarlyTooLarge;
+                    continue;  // not marked: it gets another go once there is room
+                }
+            }
+            tried = true;
+            if (result == EARLY_STARTED) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Once a frame: the scene's own far models (a level's opening shows most of its planets from
+    // far away), its models, then everything that was already here. The scene's own start while it
+    // is still loading, so its first frames find them; the rest waits for its first frames.
+    void readEarly() {
+        if (hostLowMemory()) {
+            return;
+        }
+        watchEarlyMemory();
+        if (!finishEarly()) {
+            return;
+        }
+        if (sEarlyPause != 0) {
+            sEarlyPause--;
+            return;
+        }
+        sEarlyTooLarge = 0xFFFFFFFF;
+        if (startNextEarly(false, true) || startNextEarly(false, false)) {
+            return;
+        }
+        // The rest only when nothing of this scene is still waiting for room.
+        if (sEarlyTooLarge == 0xFFFFFFFF && sFramesSinceScene >= kEarlyFirstFrame && (startNextEarly(true, false) || startNextEarly(true, true))) {
+            return;
+        }
+        if (sEarlyTooLarge != 0xFFFFFFFF) {
+            sEarlyPause = kEarlyRetryFrames;
+        }
+    }
+
+}  // namespace
+
+// ##############################################################################################
+// # Crystals in front of Mario                                                                 #
+// #                                                                                            #
+// # The small pieces beside a crystal have no collision, so the rays of MarioActor::           #
+// # drawSilhouette miss them. The facets' draws (sLens) leave their sphere here in camera      #
+// # space, and Mario asks whether 1 of the present or last picture covers a point of his.      #
+// ##############################################################################################
+namespace {
+    struct CrystalSphere {
+        f32 centre[3], radius;
+        u32 frame;
+    };
+    CrystalSphere sCrystals[8];
+    u32 sCrystalNext;
+
+    void noteCrystal(const RvlNativeDraw& d) {
+        if (d.spheres == nullptr || (d.slotMask & 1) == 0) {
+            return;
+        }
+        const f32* s = d.spheres[0];
+        const f32(*m)[4] = d.matrices[0];
+        CrystalSphere& c = sCrystals[sCrystalNext++ % 8];
+        for (u32 r = 0; r < 3; r++) {
+            c.centre[r] = m[r][0] * s[0] + m[r][1] * s[1] + m[r][2] * s[2] + m[r][3];
+        }
+        c.radius = s[3] * sqrtf(m[0][0] * m[0][0] + m[1][0] * m[1][0] + m[2][0] * m[2][0]);
+        c.frame = sFrame;
+    }
+}  // namespace
+
+bool rvlNativeCrystalCovers(const Mtx view, const Vec& rPoint, f32 radius) {
+    Vec p;
+    PSMTXMultVec(view, &rPoint, &p);
+    const f32 length = p.x * p.x + p.y * p.y + p.z * p.z;
+    for (const CrystalSphere& c : sCrystals) {
+        if (c.radius == 0.0f || sFrame - c.frame > 1 || length == 0.0f) {
+            continue;
+        }
+        // Where the line from the camera to the point passes nearest to the crystal's centre.
+        // Past the point by more than half a radius, the crystal is behind Mario.
+        const f32 along = (c.centre[0] * p.x + c.centre[1] * p.y + c.centre[2] * p.z) / length;
+        const f32 x = c.centre[0] - p.x * along;
+        const f32 y = c.centre[1] - p.y * along;
+        const f32 z = c.centre[2] - p.z * along;
+        const f32 reach = c.radius + radius;
+        const bool behind = (along - 1.0f) * sqrtf(length) > c.radius * 0.5f;
+        if (along > 0.0f && !behind && x * x + y * y + z * z < reach * reach) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // ##############################################################################################
 // # Frame end                                                                                  #
 // #                                                                                            #
@@ -1766,6 +2181,14 @@ bool rvlNativeDrawShape(J3DModel* pModel, u32 shapeIndex, const f32 (*pViewMtx)[
 // # ages the caches.                                                                           #
 // ##############################################################################################
 void rvlNativeEndFrame() {
+    readEarly();
+    static u32 sEarlyLogFrames;
+    if (++sEarlyLogFrames >= 300) {
+        sEarlyLogFrames = 0;
+        hostLog("early: %lu files read, %lu KB held, %lu uploads from them, %lu waited for, %lu with no room, %lu KB heap free\n",
+                sEarlyFiles, sEarlyBytes / 1024, sEarlyUsed, sEarlyWaits, sEarlyNoRoom, hostGetFreeMemory() / 1024);
+        sEarlyFiles = sEarlyUsed = sEarlyWaits = sEarlyNoRoom = 0;
+    }
     rvlNativeSetViewport(nullptr, nullptr, nullptr);  // MR::drawInitFor2DModel's lasts for the frame
     sFrame++;
     sTransientBoundCount = 0;
@@ -2160,7 +2583,7 @@ namespace {
             if (row == 0) {
                 o.tex[u][0] = o.x, o.tex[u][1] = o.y, o.tex[u][2] = o.z;
             } else if (row == 1) {
-                o.tex[u][0] = nrm[0], o.tex[u][1] = nrm[1], o.tex[u][2] = nrm[2];
+                o.tex[u][0] = o.nx, o.tex[u][1] = o.ny, o.tex[u][2] = o.nz;  // skinned, if they are
             } else if (row >= 5 && row < 13) {
                 o.tex[u][0] = tex[row - 5][0], o.tex[u][1] = tex[row - 5][1], o.tex[u][2] = 1.0f;
             } else {
@@ -2328,7 +2751,8 @@ namespace {
         // the card (an open and reads per draw and frame before CIA 0.11.5).
         // A model's groups upload one after the other: its file stays open between them.
         // Past this frame's card reads, a model not in memory waits for a later frame (above).
-        const bool inMemory = sDeferredTexMtx || cpuVertices ? n.raw != nullptr : uploadFileCached(n);
+        waitForEarly(n.path);
+        const bool inMemory = n.early != nullptr || (sDeferredTexMtx || cpuVertices ? n.raw != nullptr : uploadFileCached(n));
         if (!inMemory && !uploadedBefore && n.miniatureGalaxy && uploadReadBudgetSpent()) {
             sDeferredUploads++;
             return false;
@@ -2579,16 +3003,63 @@ namespace {
                (isInput(h, 0, 0) || (isProduct && isInput(h, 1, 0)));
     }
 
+    Mtx sViewTexMtx[3];  // of the units with a view (viewTexGen)
+
     // The texture matrices of the units setupUnits set up, from a set of values.
     void unitMatrices(const MatValues& v) {
         RvlNativeDraw& d = sDraw;
         for (u32 u = 0; u < d.unitCount; u++) {
             s8 t = sGenTexMtx[u];
+            if (d.gen[u].view != RvlNativeTexGen::VIEW_NONE) {
+                d.gen[u].matrix = &sViewTexMtx[u][0][0];
+                continue;
+            }
             d.gen[u].matrix = t >= 0 && (v.texMtxValid & (1 << t)) ? &v.texMtx[t][0][0] : &kIdentity[0][0];
             if (sTexMtxOverride != nullptr) {
                 d.gen[u].matrix = &sTexMtxOverride[0][0];
             }
         }
+    }
+
+    // The Wii's captures are RGB565, their alpha 1; ours keep the render target's, mostly 0. A stage
+    // that multiplies by it takes the other factor alone (the visor of Ghostly's racing Boo).
+    void opaqueCapture(HostGfxState& st, u32 unit) {
+        for (u32 s = 0; s < st.stageCount; s++) {
+            HostGfxStage& stage = st.stages[s];
+            for (u32 k = 0; k < 2 && stage.alphaFunc == 1; k++) {  // GPU_MODULATE
+                if (stage.alphaSrc[k] == 3 + unit && stage.alphaOp[k] == 0) {  // GPU_TEXTURE0, its alpha
+                    stage.alphaSrc[0] = stage.alphaSrc[1 - k];
+                    stage.alphaOp[0] = stage.alphaOp[1 - k];
+                    stage.alphaFunc = 0;  // GPU_REPLACE
+                }
+            }
+        }
+    }
+
+    // ##############################################################################################
+    // # Crystals that see themselves                                                               #
+    // #                                                                                            #
+    // # A crystal shows the last picture of the screen, and so itself, plus a faint highlight. The #
+    // # Wii's copy is RGB565: it drops what a picture adds when that is under 8 of 255, and the    #
+    // # crystal stays turquoise. Our copy is RGBA8 and kept every bit: red grew picture after      #
+    // # picture, and the festival's crystals turned pink. A last stage takes off as much red as    #
+    // # the Wii's copy can drop. Only red: these materials (CrystalCage*) mix a constant without   #
+    // # red with the copy, and keep all of its red but 1/9 of its green and blue.                  #
+    // ##############################################################################################
+    u32 sCopyLossStage;  // of the begun material, 0 for none
+
+    void addCopyLoss(HostGfxState& st) {
+        if (st.stageCount >= HOST_GFX_STAGES || st.stages[0].colorFunc != 4) {  // GPU_INTERPOLATE
+            return;
+        }
+        sCopyLossStage = st.stageCount;
+        HostGfxStage& stage = st.stages[st.stageCount++];
+        std::memset(&stage, 0, sizeof(stage));  // operands: the colour, the alpha
+        for (u32 k = 0; k < 3; k++) {
+            stage.colorSrc[k] = stage.alphaSrc[k] = 0x0F;  // GPU_PREVIOUS
+        }
+        stage.colorSrc[1] = 0x0E;  // GPU_CONSTANT: applyValues
+        stage.colorFunc = 5;       // GPU_SUBTRACT
     }
 
     // Textures, combiner constants, channel colours and texture matrices from a set of values.
@@ -2612,6 +3083,7 @@ namespace {
             st.textures[u] = rvl3DSGetNativeTIMGCapture(timg, d.captureMap[u]);
             if (st.textures[u] != nullptr) {
                 d.captureMask |= 1u << u;  // a screen capture the image was replaced with
+                opaqueCapture(st, u);
             } else {
                 st.textures[u] = rvl3DSGetNativeTIMGTexture(timg);
             }
@@ -2634,6 +3106,9 @@ namespace {
         }
         if (hostDebugNative() < 2 && !sDeltaStages) {
             loadConstants(*constants, m, st);
+        }
+        if (sCopyLossStage != 0) {
+            st.stages[sCopyLossStage].constant = (d.captureMask & 1) != 0 ? 7u : 0;  // red
         }
         if (sDeltaAlpha >= 0 && st.stageCount != 0) {
             HostGfxStage& h = st.stages[st.stageCount - 1];
@@ -2779,12 +3254,48 @@ void rvlNativeSetDelta(const RvlGXDelta* pDelta) {
 // # over the translated state: blending, tests, channels and stage 0.                          #
 // ##############################################################################################
 namespace {
+    // ##########################################################################################
+    // # Reflections of shapes with a matrix for each vertex                                    #
+    // #                                                                                        #
+    // # The normal of such a vertex is in its joint's space. The Wii brings it to view space   #
+    // # with the vertex's matrix and then applies the coordinate's (ShapePacketUserData.cpp,   #
+    // # MR::initEnvelopeAndEnvMapOrProjMapModelData), the same for projections from the        #
+    // # position. With only the coordinate's matrix the big Lumas had a jagged band around     #
+    // # the mouth, whose joint is another one (126 models: Rosalina, Bowser, Penguru...).      #
+    // ##########################################################################################
+    // Whether the begun material's shape is one of them.
+    bool hasViewTexGens() {
+        J3DMaterial* mat = const_cast< J3DMaterial* >(sBegunMaterial);
+        return mat->getShape() != nullptr && mat->getShape()->mHasPNMTXIdx && sTexMtxOverride == nullptr &&
+               (MR::isUseTexMtxEnvMap(mat) || MR::isUseTexMtxProjMap(mat));
+    }
+
+    // Unit u's matrix for a vertex in view space, from coordinate coord's data as they are now.
+    void viewTexGen(u32 u, u32 coord) {
+        RvlNativeTexGen& g = sDraw.gen[u];
+        J3DTexMtx* const live = const_cast< J3DMaterial* >(sBegunMaterial)->getTexMtx(coord);
+        if (live == nullptr) {
+            return;
+        }
+        J3DTexMtx copy(*live);  // the model's own calculation keeps its matrix
+        copy.calcPostTexMtx(MR::getCameraInvViewMtx());
+        PSMTXCopy(copy.getMtx(), sViewTexMtx[u]);
+        if (!g.stq) {  // GX_TG_MTX2x4 gives (s, t, 1) to the second matrix
+            for (u32 r = 0; r < 2; r++) {
+                sViewTexMtx[u][r][3] += sViewTexMtx[u][r][2];
+                sViewTexMtx[u][r][2] = 0.0f;
+            }
+        }
+        g.view = g.row == 0 ? RvlNativeTexGen::VIEW_POSITION : RvlNativeTexGen::VIEW_NORMAL;
+    }
+
     // Texture coordinate generation of units 0..count-1 from the material record's texgen of each
     // unit's coordinate (coords), and the upload key their vertex inputs make.
     bool setupUnits(const u8* m, u32 count, const u8* coords) {
         RvlNativeDraw& d = sDraw;
         sUploadKey = d.rasChannel;
         sUploadKeyExact = false;
+        const bool inView = hasViewTexGens();
         for (u32 u = 0; u < 3; u++) {
             RvlNativeTexGen& g = d.gen[u];
             g = RvlNativeTexGen();
@@ -2816,12 +3327,20 @@ namespace {
             sUnitStq[u] = g.stq;
             sUnitAbc1[u] = g.abc1;
             g.matrix = &kIdentity[0][0];
+            // A btk gives its matrix to a coordinate that has none in the file (writeTexMtx in
+            // ModelManager.cpp): Toy Time's wind-up keys, moved to their colour of the texture.
+            if (J3DTexCoord* live = const_cast< J3DMaterial* >(sBegunMaterial)->getTexCoord(coord)) {
+                mtx = live->getTexGenMtx();
+            }
             if (mtx >= 30 && mtx <= 57) {
                 u32 t = (mtx - 30) / 3;
                 if (t >= 8) {
                     return false;
                 }
                 sGenTexMtx[u] = static_cast< s8 >(t);
+            }
+            if (inView && g.generated && g.row <= 1 && sGenTexMtx[u] >= 0) {
+                viewTexGen(u, coord);
             }
             sUnitRow[u] = g.generated ? g.row : 0xFF;
             sUploadKey |= static_cast< u32 >(sUnitRow[u]) << (8 + u * 8);
@@ -3016,18 +3535,46 @@ namespace {
     // # The approximation of indirect texturing (gx_state.h, RvlDistortion): which units take the  #
     // # samples, and rvlDistortionPlan, where they sit.                                            #
     // ##############################################################################################
+    const u8 kFormatETC1 = 0x20;  // rvl/jut_texture.cpp, kNativeFormatFirst
     RvlLens sLens;  // the begun material's, for its packets (rvlNativePacket)
+
+    // The values of the 4 quarters of the crystals' texture (native_clip.cpp, "Facets that move
+    // the picture"). False for every other texture of the game: its quarters are not flat.
+    bool facetValues(const ResTIMG* image, s32 (&values)[4]) {
+        if (image->mFormat != GX_TF_I4 || image->mWidth != 32 || image->mHeight != 32) {
+            return false;
+        }
+        // Blocks of 8 by 8 texels, 32 bytes each, 4 in a row.
+        const u8* const texels = reinterpret_cast< const u8* >(image) + image->mImageDataOffset;
+        const u8 quarter[4] = {texels[0], texels[2 * 32], texels[8 * 32], texels[10 * 32]};
+        for (u32 i = 0; i < 16 * 32; i++) {
+            if (texels[i] != quarter[(i / 64 & 1) + (i / 256) * 2]) {
+                return false;
+            }
+        }
+        const bool stretched = (image->_19 & 0xC0) == 0xC0;  // texreduce._stretched
+        const s32 low = image->mPaletteDataOffset & 0xFF;
+        const s32 range = (image->mPaletteDataOffset >> 8 & 0xFF) - low;
+        for (u32 q = 0; q < 4; q++) {
+            values[q] = (quarter[q] & 15) * 17;
+            if (stretched) {  // to one of the 16 values it had
+                values[q] = (low + values[q] * range / 255 + 8) / 17 * 17;
+            }
+        }
+        return values[0] != values[3];
+    }
 
     // A material whose stages displace its textures by an indirect texture (the game's 975 indirect
     // materials: water, crystals, ice, metal, lava), for native_submit.cpp: the indirect textures are
-    // intensities, so the three inputs are one value. Two samples where they fit, else the
-    // displacement of the middle of the values alone.
+    // intensities, so the three inputs are one value (but see alphaS). Two samples where they fit,
+    // else the displacement of the middle of the values alone.
     void setupDistortion(J3DMaterial* pMat, u8* coords, u32 lensCuts) {
         RvlNativeDraw& d = sDraw;
         d.distort = RVL_DISTORT_NONE;
         d.distortDraw = 0;
         d.lens = 0.0f;
         sLens.image = nullptr;
+        sCopyLossStage = 0;
         J3DIndBlock* ind = pMat->getIndBlock();
         J3DTevBlock* tev = pMat->getTevBlock();
         const HostGfxState& st = sState;
@@ -3072,12 +3619,22 @@ namespace {
             return;
         }
         const f32 exponent = ldexpf(1.0f, static_cast< s8 >(mtx->field_0x18));
-        const f32 rowS = (mtx->field_0x0[0][0] + mtx->field_0x0[0][1] + mtx->field_0x0[0][2]) * exponent;
-        const f32 rowT = (mtx->field_0x0[1][0] + mtx->field_0x0[1][1] + mtx->field_0x0[1][2]) * exponent;
+        f32 rowS = (mtx->field_0x0[0][0] + mtx->field_0x0[0][1] + mtx->field_0x0[0][2]) * exponent;
+        f32 rowT = (mtx->field_0x0[1][0] + mtx->field_0x0[1][1] + mtx->field_0x0[1][2]) * exponent;
         if (rowS == 0.0f && rowT == 0.0f) {
             return;
         }
         const ResTIMG* indirect = sTextures->getResTIMG(indNo);
+        // The GPU of the Wii reads the first input in the texture's alpha. Without one it is always
+        // 255 (127 once centred): the same move everywhere, and the values only make the rest.
+        f32 allS = 0.0f, allT = 0.0f;
+        if (indirect->mFormat == GX_TF_CMPR || indirect->mFormat == GX_TF_RGB565 || indirect->mFormat == kFormatETC1) {
+            const f32 alphaS = mtx->field_0x0[0][0] * exponent, alphaT = mtx->field_0x0[1][0] * exponent;
+            rowS -= alphaS;
+            rowT -= alphaT;
+            allS = 127.0f * alphaS;
+            allT = 127.0f * alphaT;
+        }
         const bool meanOnly = sPassCount != 0 || sAlphaSplit || d.unitCount > 2 || scale->mScaleS != 0 || scale->mScaleT != 0;
         // A draw for each sample: the next ones blend over the first, so the material must replace
         // what is behind it and write its depth. Two samples when the game is falling behind.
@@ -3104,9 +3661,14 @@ namespace {
             if (timg->mWidth == 0 || timg->mHeight == 0) {
                 return;
             }
-            rvlDistortionPlan(indirect, rowS, rowT, timg->mWidth, timg->mHeight, timg->_19 & 7, draws && !hostGfxFallingBehind() ? 4 : 2, plan.samples, plan);
-            d.distortMean[u][0] = plan.mean[0];
-            d.distortMean[u][1] = plan.mean[1];
+            // A reflection is a soft picture seen from the normals: far samples do not read as a double
+            // image, and they make the scratches of Battlerock's metal walls. Always 3 or 4 of them,
+            // as 2 are too few for that. 1 or 2% of a loop on the Old 3DS there.
+            const bool reflects = pMat->getTexCoord(coords[u])->getTexGenSrc() == GX_TG_NRM;
+            rvlDistortionPlan(indirect, rowS, rowT, timg->mWidth, timg->mHeight, timg->_19 & 7,
+                              draws && (reflects || !hostGfxFallingBehind()) ? 4 : 2, plan.samples, plan, reflects ? 64.0f : 4.0f);
+            d.distortMean[u][0] = plan.mean[0] + allS / static_cast< f32 >(timg->mWidth << (timg->_19 & 7));
+            d.distortMean[u][1] = plan.mean[1] + allT / static_cast< f32 >(timg->mHeight << (timg->_19 & 7));
             d.distortStep[u][0] = plan.step[0];
             d.distortStep[u][1] = plan.step[1];
             sLens.move = 255.0f * rowS / static_cast< f32 >(timg->mWidth << (timg->_19 & 7));
@@ -3123,12 +3685,37 @@ namespace {
             sLens.matrix = matrix == GX_IDENTITY ? -1 : (matrix - GX_TEXMTX0) / 3 & 7;
             return;
         }
+        const J3DTexCoord* place = pMat->getTexCoord(order->mCoord);
+        s32 values[4];
+        if (displaced == 1 && d.unitCount <= 2 && !meanOnly &&
+            place->getTexGenSrc() == GX_TG_TEX0 && place->getTexGenMtx() == GX_IDENTITY &&
+            facetValues(indirect, values)) {
+            const ResTIMG* timg = sTextures->getResTIMG(live.texNo[sUnitMap[0]]);
+            const f32 perS = rowS / static_cast< f32 >(timg->mWidth << (timg->_19 & 7));
+            const f32 perT = rowT / static_cast< f32 >(timg->mHeight << (timg->_19 & 7));
+            for (u32 q = 0; q < 4; q++) {
+                sLens.facets[q][0] = static_cast< f32 >(values[q] - 128) * perS;
+                sLens.facets[q][1] = static_cast< f32 >(values[q] - 128) * perT;
+            }
+            sLens.image = indirect;
+            sLens.cuts = 0;
+            sLens.matrix = -1;
+            const u32 unit = d.unitCount++;  // only for the facets' place in the vertices
+            sLens.facetUnit = unit;
+            sUnitMap[unit] = order->mMap;
+            coords[unit] = order->mCoord;
+            addCopyLoss(sState);
+            return;
+        }
         if (meanOnly) {
             return;
         }
-        const u32 kTexture0 = 3, kBuffer = 0x0D, kPrevious = 0x0F;
-        if (d.unitCount == 1 && (plan.samples == 2 || !draws)) {
-            if (st.stageCount + 2 > HOST_GFX_STAGES) {
+        const u32 kTexture0 = 3, kBuffer = 0x0D, kPrevious = 0x0F, kSourceAlpha = 6;
+        const bool binary = (indirect->_19 & 0xC0) == 0xC0 && plan.samples == 2 &&
+                            (indirect->mPaletteDataOffset & 0xFFFF) == 0xFF00 && st.blendSrc == kSourceAlpha;
+        const bool room = st.stageCount + 2 <= HOST_GFX_STAGES;
+        if (d.unitCount == 1 && (!draws || (plan.samples == 2 && room))) {
+            if (!room) {
                 return;
             }
             // The blend goes through PREVIOUS when only stage 0 reads the texture, else the buffer.
@@ -3149,7 +3736,12 @@ namespace {
             }
             d.distort = RVL_DISTORT_ONE_DRAW;
         } else if (!draws) {
-            return;
+            // Glass with chequers of two values (bake.py): each sample's draw shows the pixels
+            // of its value alone.
+            if (!binary || st.stageCount >= HOST_GFX_STAGES) {
+                return;
+            }
+            d.distort = RVL_DISTORT_MASKED_DRAWS;
         } else {
             d.distort = RVL_DISTORT_TWO_DRAWS;
         }
@@ -3163,10 +3755,11 @@ namespace {
     }
 }  // namespace
 
-void rvlDistortionPlan(const ResTIMG* indirect, f32 rowS, f32 rowT, u32 width, u32 height, u32 halvings, u32 maxSamples, u32 samples, RvlDistortion& plan) {
+void rvlDistortionPlan(const ResTIMG* indirect, f32 rowS, f32 rowT, u32 width, u32 height, u32 halvings, u32 maxSamples, u32 samples, RvlDistortion& plan,
+                       f32 maxApart) {
     // Texels of the 3DS texture between two samples at most: near enough that the blend reads as a
     // shift (measured on the game's materials with a development audit, not published).
-    const f32 kMaxApart = 3.0f, kMaxApartOfMany = 4.0f;
+    const f32 kMaxApart = 3.0f;
     u32 low = 0, high = 255;
     if ((indirect->_19 & 0x80) != 0) {
         low = indirect->mPaletteDataOffset & 0xFF;
@@ -3219,7 +3812,7 @@ void rvlDistortionPlan(const ResTIMG* indirect, f32 rowS, f32 rowT, u32 width, u
     plan.mean[1] = perT * middle;
     plan.step[0] = perS * band;
     plan.step[1] = perT * band;
-    const f32 apart = texels * band, limit = samples == 2 ? kMaxApart : kMaxApartOfMany;
+    const f32 apart = texels * band, limit = samples == 2 && maxApart < 16.0f ? kMaxApart : maxApart;  // 16 and over: a reflection
     if (apart > limit) {
         plan.step[0] *= limit / apart;
         plan.step[1] *= limit / apart;
@@ -4062,6 +4655,9 @@ namespace {
         int units = 0;
         for (u32 u = 0; u < sDraw.unitCount; u++) {
             const s8 t = sGenTexMtx[u];
+            if (sDraw.gen[u].view != RvlNativeTexGen::VIEW_NONE) {
+                continue;  // the same matrix for all of them
+            }
             if (sDraw.gen[u].stq) {
                 return -1;
             }
@@ -4586,7 +5182,10 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
         }
         d.chunks = bounds != nullptr && bounds->chunkCount != 0 ? &sChunks[bounds->chunkFirst] : nullptr;
         d.chunkCount = bounds != nullptr ? bounds->chunkCount : 0;
-        if (sLens.image != nullptr && d.distort == RVL_DISTORT_MEAN) {
+        if (sLens.image != nullptr && d.distort == RVL_DISTORT_MEAN && sLens.cuts == 0) {
+            d.distortUnits = rvlNativeMoveFacets(sLens, d) ? 0 : 1;  // else the mean move
+            noteCrystal(d);
+        } else if (sLens.image != nullptr && d.distort == RVL_DISTORT_MEAN) {
             sLens.fromNormal = sLens.matrix >= 0 ? values->texMtx[sLens.matrix] : nullptr;
             d.lens = rvlNativeBend(sLens, d, grp.vertexCount) ? sLens.move : 0.0f;
         }
@@ -4602,7 +5201,7 @@ bool rvlNativePacket(J3DShapePacket* pPacket, const ActorLightInfo* pActorLight,
             d.state = &sAlphaSplitState;
             drawn = rvlNativeDrawSubmit(d);
         }
-        if (d.distort == RVL_DISTORT_TWO_DRAWS) {
+        if (d.distort == RVL_DISTORT_TWO_DRAWS || d.distort == RVL_DISTORT_MASKED_DRAWS) {
             for (d.distortDraw = 1; drawn && d.distortDraw < d.distortSamples; d.distortDraw++) {
                 drawn = rvlNativeDrawSubmit(d);
             }
@@ -4722,8 +5321,10 @@ bool rvlNativeDrawFurLayer(J3DModel* pLayer, u32 shapeIndex, const RvlNativeFurM
 // ##############################################################################################
 bool rvlNativeMaterialState(J3DMaterial* pMaterial, J3DShapePacket* pPacket, HostGfxState& rState, f32 (*pTexMtx)[3][4],
                             u32& rRasterColor) {
+    // The values of the packet's own model: the red and the yellow rails share one material, and
+    // its live values are those of the last one animated (Battlerock's yellow rails drew red).
     if (pMaterial == nullptr || pPacket == nullptr || !rvlNativeBegin(pMaterial, pPacket, false) ||
-        !applyValues(liveValues())) {
+        !applyValues(pPacket->mpModel != nullptr ? valuesOf(valueSource(pPacket->mpModel)) : liveValues())) {
         return false;
     }
     rState = sState;
@@ -4950,15 +5551,25 @@ namespace {
         if (!farPath(n, path)) {
             return false;
         }
-        void* file = hostFileOpen(path);
-        if (file == nullptr) {
-            return false;
-        }
+        waitForEarly(path);
+        UploadReadTimer farTimer(n.farEarly == nullptr);
         const u32 vertexBytes = n.farVertexCount * sizeof(FarVertex);
-        u8* data = static_cast< u8* >(malloc(vertexBytes + n.farIndexCount * 2));
-        bool ok = data != nullptr && readAt(file, data, vertexBytes + n.farIndexCount * 2,
-                                            farHeaderSize(n.scenery));
-        hostFileClose(file);
+        const u32 dataBytes = vertexBytes + n.farIndexCount * 2;
+        u8* readData = nullptr;  // from the card just for this
+        const u8* data = nullptr;
+        bool ok = true;
+        if (n.farEarly != nullptr && farHeaderSize(n.scenery) + dataBytes <= n.farEarlySize) {
+            data = n.farEarly + farHeaderSize(n.scenery);
+        } else {
+            void* file = hostFileOpen(path);
+            if (file == nullptr) {
+                return false;
+            }
+            readData = static_cast< u8* >(mallocOverEarly(dataBytes));
+            ok = readData != nullptr && readAt(file, readData, dataBytes, farHeaderSize(n.scenery));
+            hostFileClose(file);
+            data = readData;
+        }
         // No unit takes an input (0, 0, 1 in each): compact vertices (gfx.c).
         u8* out = nullptr;
         u16* indices = nullptr;
@@ -4996,7 +5607,7 @@ namespace {
             ok = k < n.farVertexCount;
             indices[i] = static_cast< u16 >(base + k);
         }
-        free(data);
+        free(readData);
         if (!ok) {
             n.farVertexCount = 0;  // no far model for it any more
             return false;

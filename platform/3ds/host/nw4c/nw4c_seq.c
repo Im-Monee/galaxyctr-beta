@@ -279,9 +279,11 @@ static void envelopeUpdate(Voice* v, float ms) {
 // # on their own first, then released notes (the oldest, whatever their sound), then the       #
 // # lowest priority, then the oldest. A note never takes an audible voice of higher priority.  #
 // #                                                                                            #
-// # A sound effect never takes an audible voice of the music (a JAISeq's sequence) either:    #
+// # A sound effect never takes a sounding note of the music (a JAISeq's sequence) either:     #
 // # with 64 voices the Wii's music keeps all its notes however busy the scene, and with 15 a  #
 // # busy scene took the music's notes and the music went thin and quiet (owner, CIA 0.25.11). #
+// # It may take the tail of a released one: a star's fanfare fills every voice, mostly with   #
+// # tails, and Mario's voice found none and was missing (tests/audio/voice_test.c).           #
 // # The music takes voices by the rules above, from the effects as from itself. The counts    #
 // # of notes that took a busy voice and of notes that found none, for music and effects, go   #
 // # to the log (nw4cVoiceStats, host/nw4c_io.c).                                              #
@@ -293,7 +295,8 @@ static void envelopeUpdate(Voice* v, float ms) {
 // ##############################################################################################
 #define VOICE_SILENT 0.001f  // -60 dB of full scale, below the 16-bit output's hearing
 
-static int voiceRank(const Voice* v) {
+// For a new note of the music (music != 0) or of an effect.
+static int voiceRank(const Voice* v, int music) {
     if (v->heard < VOICE_SILENT && (v->released || v->length >= 0)) {
         return v->priority - 0x20000;
     }
@@ -301,7 +304,11 @@ static int voiceRank(const Voice* v) {
     // gives the DSP channel the track's release priority (0 unless a sequence sets it) and
     // JASDSPChannel::getLowestChannel takes the oldest: a quiet sound's fresh tails no longer go
     // before a loud one's old tails (SE_SY_ITEM_APPEAR broke up in the galaxies).
-    return v->released ? -0x10000 : v->priority;
+    // For an effect, the music's tails go after the effects' own and before any sounding note.
+    if (v->released) {
+        return !music && v->music ? -0x8000 : -0x10000;
+    }
+    return v->priority;
 }
 
 static void voiceFree(int i) {
@@ -341,8 +348,8 @@ static int voiceAlloc(int priority, int music) {
             return i;
         }
         Voice* v = &sVoices[i];
-        int p = voiceRank(v);
-        if (!music && v->music && p > v->priority - 0x20000) {
+        int p = voiceRank(v, music);
+        if (!music && v->music && !v->released && p > v->priority - 0x20000) {
             continue;  // an effect leaves the music's audible notes alone
         }
         if (best < 0) {
@@ -350,14 +357,14 @@ static int voiceAlloc(int priority, int music) {
             continue;
         }
         Voice* b = &sVoices[best];
-        int pb = voiceRank(b);
+        int pb = voiceRank(b, music);
         if (p < pb || (p == pb && v->serial < b->serial)) {
             best = i;
         }
     }
     if (best >= 0) {
         voiceFullLocked();
-        int pb = voiceRank(&sVoices[best]);
+        int pb = voiceRank(&sVoices[best], music);
         if (pb <= priority) {
             sStolen[sVoices[best].music]++;
             voiceFree(best);

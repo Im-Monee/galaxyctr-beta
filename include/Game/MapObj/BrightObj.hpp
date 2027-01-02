@@ -5,6 +5,14 @@
 
 class Sun;
 
+// The pictures whose cameras and bright objects are kept until their visibility is checked. 3DS:
+// the check reads a depth up to 2 pictures old (hostGfxDepthAge, host.h), so 1 more is kept.
+#ifdef __3DS__
+#define BRIGHT_PICTURES 3
+#else
+#define BRIGHT_PICTURES 2
+#endif
+
 class BrightInfo {
 public:
     /// @brief Creates a new `BrightInfo`.
@@ -35,8 +43,8 @@ public:
 
     void write(u16, const TVec3f&, f32);
 
-    /* 0x00 */ TVec3f mPosition[2];
-    /* 0x18 */ f32 mRadius[2];
+    /* 0x00 */ TVec3f mPosition[BRIGHT_PICTURES];
+    /* 0x18 */ f32 mRadius[BRIGHT_PICTURES];
 };
 
 class BrightCamInfo {
@@ -46,10 +54,10 @@ public:
 
     void write(u16, const TPos3f&, const TProj3f&, const TVec3f&, const TVec3f&);
 
-    /* 0x00 */ TPos3f mViewMtx[2];
-    /* 0x60 */ TProj3f mProjectionMtx[2];
-    /* 0xE0 */ TVec3f mCameraDir[2];
-    /* 0xF8 */ TVec3f mCameraPos[2];
+    /* 0x00 */ TPos3f mViewMtx[BRIGHT_PICTURES];
+    /* 0x60 */ TProj3f mProjectionMtx[BRIGHT_PICTURES];
+    /* 0xE0 */ TVec3f mCameraDir[BRIGHT_PICTURES];
+    /* 0xF8 */ TVec3f mCameraPos[BRIGHT_PICTURES];
 };
 
 class BrightObjBase {

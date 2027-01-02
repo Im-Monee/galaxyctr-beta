@@ -3,6 +3,9 @@
 #include "Game/LiveActor/PartsModel.hpp"
 #include "Game/MapObj/SpiderThread.hpp"
 #include "Game/Scene/SceneFunction.hpp"
+#ifdef __3DS__
+#include "Game/Scene/SceneObjHolder.hpp"
+#endif
 #include "Game/Util.hpp"
 #include "Game/Util/DemoUtil.hpp"
 #include "Game/Util/LiveActorUtil.hpp"
@@ -74,6 +77,14 @@ void SpiderCoin::kill() {
 
 void SpiderCoin::exeWait() {
     if (MR::isFirstStep(this)) {
+#ifdef __3DS__
+        // The coins are in every mission of Space Junk, the web only in Tarantox's. Without it the
+        // Wii reads low memory and the coin goes far away, the 3DS stops.
+        if (!MR::isExistSceneObj(SceneObj_SpiderThread)) {
+            makeActorDead();
+            return;
+        }
+#endif
         if (mPointPos == nullptr) {
             MR::startActorBindToSpiderThread(this, &mPointPos, &mNeutralPos, &mUp, mPosition, TVec3f(0.0f, 0.0f, 0.0f));
         }

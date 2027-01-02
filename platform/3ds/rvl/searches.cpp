@@ -841,12 +841,13 @@ struct Reach {
 // ##############################################################################################
 static Reach sGravityReach[128];
 static volatile s32 sGravityCount = -1;  // the spheres are of the first ones of this many
-// Around a place that asked: the gravities that reach within 300 units of it, 2 cache lines.
+// Around a place that asked: the gravities that reach within 300 units of it. 32 places: in the
+// fight with Dino Piranha its tail, Mario and 29 Star Pieces ask from different ones in a loop.
 static struct GravityPlace {
     TVec3f center;
-    u8 count;  // 0: no place, TOO_MANY: the whole list has to be read
-    u8 numbers[51];
-} sGravityPlaces[8] __attribute__((aligned(32)));
+    u32 count;  // 0: no place, TOO_MANY: the whole list has to be read
+} sGravityPlaces[32] __attribute__((aligned(32)));
+static u8 sGravityNumbers[ARRAY_SIZE(sGravityPlaces)][48] __attribute__((aligned(32)));
 static u32 sNextGravityPlace;
 static volatile bool sGravityPlacesBusy;  // another thread may ask while a scene loads
 static const PlanetGravity* sMovingGravities[128];
@@ -930,36 +931,41 @@ bool __wrap__ZN2MR28addBaseMatrixFollowerGravityEP16GlobalGravityObjRK12JMapInfo
 
 static const u32 TOO_MANY = 255;
 
-static const GravityPlace* findGravityPlace(const TVec3f& rPos, s32 count) {
+// The numbers of the gravities around a place, or null when there are too many.
+static const u8* findGravityPlace(const TVec3f& rPos, s32 count, u32* pFound) {
     const f32 WIDE = 300.0f;
     for (const GravityPlace& place : sGravityPlaces) {
         const f32 x = rPos.x - place.center.x, y = rPos.y - place.center.y,
                   z = rPos.z - place.center.z;
         if (place.count != 0 && x * x + y * y + z * z < WIDE * WIDE) {
-            return place.count != TOO_MANY ? &place : nullptr;
+            *pFound = place.count;
+            return place.count != TOO_MANY ? sGravityNumbers[&place - sGravityPlaces] : nullptr;
         }
     }
     if (sGravityPlacesBusy) {
         return nullptr;
     }
     sGravityPlacesBusy = true;
-    GravityPlace& place = sGravityPlaces[sNextGravityPlace++ % ARRAY_SIZE(sGravityPlaces)];
+    const u32 next = sNextGravityPlace++ % ARRAY_SIZE(sGravityPlaces);
+    GravityPlace& place = sGravityPlaces[next];
+    u8(&numbers)[48] = sGravityNumbers[next];
     place.count = 0;
     u32 found = 0;
-    for (s32 i = 0; i < count && found <= ARRAY_SIZE(place.numbers); i++) {
+    for (s32 i = 0; i < count && found <= ARRAY_SIZE(numbers); i++) {
         if (sGravityReach[i].square != FLOAT_MAX &&
             sGravityReach[i].distance(rPos) > WIDE) {
             continue;
         }
-        if (found < ARRAY_SIZE(place.numbers)) {
-            place.numbers[found] = i;
+        if (found < ARRAY_SIZE(numbers)) {
+            numbers[found] = i;
         }
         found++;
     }
     place.center = rPos;
-    place.count = found == 0 || found > ARRAY_SIZE(place.numbers) ? TOO_MANY : found;
+    place.count = found == 0 || found > ARRAY_SIZE(numbers) ? TOO_MANY : found;
+    *pFound = place.count;
     sGravityPlacesBusy = false;
-    return place.count != TOO_MANY ? &place : nullptr;
+    return place.count != TOO_MANY ? numbers : nullptr;
 }
 
 #define JOIN(PREFIX, CLASS, REST) PREFIX##CLASS##REST
@@ -982,9 +988,10 @@ bool TOTAL_GRAVITY(__wrap_)(const PlanetGravityManager* self, TVec3f* pGravity,
     alignas(PlanetGravityManager) u8 bytes[sizeof(PlanetGravityManager)];
     PlanetGravityManager* near = reinterpret_cast< PlanetGravityManager* >(bytes);
     s32 nearCount = 0;
-    if (const GravityPlace* place = findGravityPlace(rPos, count)) {
-        for (u32 i = 0; i < place->count; i++) {
-            const u32 number = place->numbers[i];
+    u32 found = 0;
+    if (const u8* numbers = findGravityPlace(rPos, count, &found)) {
+        for (u32 i = 0; i < found; i++) {
+            const u32 number = numbers[i];
             if (!sGravityReach[number].hasNot(rPos)) {
                 near->mGravities[nearCount++] = self->mGravities[number];
             }

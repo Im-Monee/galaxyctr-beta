@@ -11,6 +11,10 @@
 #include "Game/Util/PlayerUtil.hpp"
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/TriggerChecker.hpp"
+// 3DS: host.h, the port's host interface.
+#ifdef __3DS__
+#include "host.h"
+#endif
 
 namespace {
     NEW_NERVE(LensFlareModelNrvKill, LensFlareModel, Kill);
@@ -219,17 +223,25 @@ void LensFlareDirector::setDrawSyncToken() {
 
 #ifndef __3DS__
     GXSetDrawSync(_7C + mDrawSyncTokenIndex);
-#else
-    // No GX draw sync: the sun is checked here, against the last finished frame (hostGfxPeekEfb),
-    // so with that frame's camera, the other index. Off the flare areas nothing reads the frame.
-    // A frame the 3DS drops runs no draw at all (GameSystem::frameLoop), so this check runs once
-    // per drawn frame; the readers keep its last result between them (BrightObjBase::getBright).
-    if (checkArea() != 0) {
-        drawSyncCallback(_7C + (mDrawSyncTokenIndex ^ 1));
-    }
-#endif
 
     mDrawSyncTokenIndex = mDrawSyncTokenIndex ^ 0x1;
+#else
+    // No GX draw sync: the sun is checked here, against the depth of a finished picture
+    // (hostGfxPeekEfb), with the camera and the sun of that same picture. It is 1 or 2 pictures old,
+    // as the GPU's time goes: always with the camera of the last one, a moving camera looked for the
+    // sun beside its place and the flare flickered behind an edge. Off the flare areas nothing
+    // reads the depth. A frame the 3DS drops runs no draw at all (GameSystem::frameLoop), so this
+    // check runs once per drawn frame, and the readers keep its last result between them
+    // (BrightObjBase::getBright).
+    const s32 age = hostGfxDepthAge();
+    if (age < 0) {
+        return;
+    }
+    if (checkArea() != 0) {
+        drawSyncCallback(_7C + (mDrawSyncTokenIndex + BRIGHT_PICTURES - age) % BRIGHT_PICTURES);
+    }
+    mDrawSyncTokenIndex = (mDrawSyncTokenIndex + 1) % BRIGHT_PICTURES;
+#endif
 }
 
 s32 LensFlareDirector::checkArea() {

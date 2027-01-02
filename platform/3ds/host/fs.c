@@ -15,6 +15,18 @@
 
 #define FILES_ROOT "sdmc:/smg/files"
 
+// libctru turns every path into the card's form in one buffer (__ctru_dev_path_buf), shared by all
+// threads. The early reader opens files on its own core while the game may open, create or delete
+// another one, so each call that takes a path goes through here.
+static LightLock sPathLock = __LOCK_INITIALIZER;
+#define WITH_PATH(call)                    \
+    ({                                     \
+        LightLock_Lock(&sPathLock);        \
+        __typeof__(call) result_ = (call); \
+        LightLock_Unlock(&sPathLock);      \
+        result_;                           \
+    })
+
 // ##############################################################################################
 // # Folders                                                                                    #
 // #                                                                                            #
@@ -27,7 +39,7 @@ const char* hostFilesRoot(void) {
 }
 
 void* hostDirOpen(const char* path) {
-    return opendir(path);
+    return WITH_PATH(opendir(path));
 }
 
 int hostDirNext(void* dir, char* pName, unsigned long nameSize, int* pIsDir) {
@@ -141,8 +153,8 @@ static bool packCovers(const char* path) {
 static void openPack(void) {
     sPackTried = true;
     LightLock_Init(&sPackLock);
-    FILE* pack = fopen(PACK_PATH, "rb");
-    FILE* index = pack != NULL ? fopen(PACK_INDEX_PATH, "rb") : NULL;
+    FILE* pack = WITH_PATH(fopen(PACK_PATH, "rb"));
+    FILE* index = pack != NULL ? WITH_PATH(fopen(PACK_INDEX_PATH, "rb")) : NULL;
     if (index == NULL) {
         if (pack != NULL) {
             fclose(pack);
@@ -215,7 +227,7 @@ const char** hostFileCacheGamePaths(unsigned long* pCount) {
 // Without stdio's buffer each fread is one request to the card. Through that 1 KB buffer a large
 // one was two, the last bytes on their own, and each request costs some milliseconds.
 void* hostFileOpenUnbuffered(const char* path) {
-    FILE* file = fopen(path, "rb");
+    FILE* file = WITH_PATH(fopen(path, "rb"));
     if (file != NULL) {
         setvbuf(file, NULL, _IONBF, 0);
     }
@@ -328,8 +340,13 @@ static long readCard(FILE* file, unsigned char* dst, unsigned long size, unsigne
     return (long)done;
 }
 
+// For the early reader below: it stays off the card while the game itself is reading.
+static unsigned long sGameReads;           // going on now
+static unsigned long long sLastGameRead;   // when the last one ended
+
 long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offset) {
     unsigned long long start = svcGetSystemTick();
+    __atomic_add_fetch(&sGameReads, 1, __ATOMIC_SEQ_CST);
     HostFile* f = (HostFile*)file;
     if (offset >= f->size) {
         size = 0;
@@ -346,7 +363,9 @@ long hostFileRead(void* file, void* pDst, unsigned long size, unsigned long offs
     long result = readCard(f->file != NULL ? f->file : sPack, (unsigned char*)pDst, size,
                            base + offset, f->file == NULL && sInOrder ? sPackSize : end);
     LightLock_Unlock(&sPackLock);
-    sReadTicks += svcGetSystemTick() - start;
+    sLastGameRead = svcGetSystemTick();
+    __atomic_sub_fetch(&sGameReads, 1, __ATOMIC_SEQ_CST);
+    sReadTicks += sLastGameRead - start;
     return result;
 }
 
@@ -361,6 +380,129 @@ void hostFileClose(void* file) {
         fclose(f->file);
     }
     free(f);
+}
+
+// ##############################################################################################
+// # Reading early                                                                              #
+// #                                                                                            #
+// # One file at a time, read on core 2 while the game keeps running (gx/native.cpp decides     #
+// # which). It has its own handle on the pack, so the game never waits for sPackLock because   #
+// # of it. It reads 32 KB at a time and lets the game's own reads go first, but never waits    #
+// # longer than EARLY_WAIT_MS, or a long load would keep it from starting at all.              #
+// # It only reads sPackEntries, which nothing changes after openPack.                          #
+// ##############################################################################################
+#define EARLY_PIECE (32 * 1024)
+#define EARLY_WAIT_MS 20
+#define EARLY_QUIET_MS 2  // after a read of the game: its next one comes right behind
+enum { EARLY_FREE, EARLY_READING, EARLY_READ, EARLY_FAILED };
+static void* sEarlyThread;
+static bool sEarlyRefused;
+static LightEvent sEarlyWake;
+static volatile bool sEarlyQuit;
+static int sEarlyState = EARLY_FREE;
+static char sEarlyPath[384];
+static unsigned char* sEarlyDst;
+static unsigned long sEarlySize;
+static FILE* sEarlyPack;
+
+static void letGameRead(void) {
+    const unsigned long long msTicks = SYSCLOCK_ARM11 / 1000, start = svcGetSystemTick();
+    while (!sEarlyQuit && svcGetSystemTick() - start < EARLY_WAIT_MS * msTicks) {
+        const unsigned long long last = sLastGameRead, now = svcGetSystemTick();
+        if (__atomic_load_n(&sGameReads, __ATOMIC_SEQ_CST) == 0 && (now < last || now - last > EARLY_QUIET_MS * msTicks)) {
+            return;
+        }
+        svcSleepThread(500000);
+    }
+}
+
+static bool readEarly(void) {
+    const PackEntry* e = findPackSlot(sEarlyPath);
+    if (e->path == NULL) {
+        return false;
+    }
+    FILE* file = NULL;
+    unsigned long offset = 0;
+    const bool inPack = e->offset != PACK_UNPACKED;
+    if (inPack) {
+        if (e->size != sEarlySize) {
+            return false;
+        }
+        if (sEarlyPack == NULL) {
+            sEarlyPack = hostFileOpenUnbuffered(PACK_PATH);
+        }
+        file = sEarlyPack;
+        offset = e->offset;
+    } else {
+        file = hostFileOpenUnbuffered(sEarlyPath);
+    }
+    bool ok = file != NULL && fseek(file, (long)offset, SEEK_SET) == 0;
+    for (unsigned long done = 0; ok && done < sEarlySize;) {
+        const unsigned long left = sEarlySize - done;
+        const unsigned long want = left < EARLY_PIECE ? left : EARLY_PIECE;
+        letGameRead();
+        ok = !sEarlyQuit && fread(sEarlyDst + done, 1, want, file) == want;
+        done += want;
+    }
+    if (!inPack && file != NULL) {
+        fclose(file);
+    }
+    return ok;
+}
+
+static void earlyReader(void* arg) {
+    while (!sEarlyQuit) {
+        LightEvent_Wait(&sEarlyWake);
+        if (__atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE) == EARLY_READING) {
+            const bool ok = readEarly();
+            __atomic_store_n(&sEarlyState, ok ? EARLY_READ : EARLY_FAILED, __ATOMIC_RELEASE);
+        }
+    }
+    if (sEarlyPack != NULL) {
+        fclose(sEarlyPack);
+        sEarlyPack = NULL;
+    }
+}
+
+int hostEarlyReadStart(const char* path, void* dst, unsigned long size) {
+    const size_t length = strnlen(path, sizeof(sEarlyPath));
+    if (sEarlyRefused || sPack == NULL || length == sizeof(sEarlyPath) ||
+        __atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE) != EARLY_FREE) {
+        return 0;
+    }
+    if (sEarlyThread == NULL) {
+        LightEvent_Init(&sEarlyWake, RESET_ONESHOT);
+        sEarlyThread = hostEarlyReaderCreate(earlyReader, NULL, 0x4000);
+        if (sEarlyThread == NULL) {
+            sEarlyRefused = true;
+            return 0;
+        }
+    }
+    memcpy(sEarlyPath, path, length + 1);
+    sEarlyDst = dst;
+    sEarlySize = size;
+    __atomic_store_n(&sEarlyState, EARLY_READING, __ATOMIC_RELEASE);
+    LightEvent_Signal(&sEarlyWake);
+    return 1;
+}
+
+int hostEarlyReadState(void) {
+    const int state = __atomic_load_n(&sEarlyState, __ATOMIC_ACQUIRE);
+    if (state == EARLY_FREE || state == EARLY_READING) {
+        return state == EARLY_FREE ? 0 : 2;
+    }
+    __atomic_store_n(&sEarlyState, EARLY_FREE, __ATOMIC_RELEASE);
+    return state == EARLY_READ ? 1 : -1;
+}
+
+void hostEarlyReadStop(void) {
+    if (sEarlyThread != NULL) {
+        sEarlyQuit = true;
+        LightEvent_Signal(&sEarlyWake);
+        hostThreadJoin(sEarlyThread);
+        sEarlyThread = NULL;
+        sEarlyRefused = true;
+    }
 }
 
 // ##############################################################################################
@@ -380,14 +522,14 @@ static void makeParentDirs(const char* path) {
             continue;
         }
         *p = '\0';
-        mkdir(buf, 0777);
+        WITH_PATH(mkdir(buf, 0777));
         *p = '/';
     }
 }
 
 int hostPathType(const char* path) {
     struct stat info;
-    if (stat(path, &info) != 0) {
+    if (WITH_PATH(stat(path, &info)) != 0) {
         return 0;
     }
     return S_ISDIR(info.st_mode) ? 2 : 1;
@@ -395,7 +537,7 @@ int hostPathType(const char* path) {
 
 void* hostFileOpenMode(const char* path, int access) {
     static const char* const kModes[4] = {"rb", "rb", "r+b", "r+b"};
-    return fopen(path, kModes[access & 3]);
+    return WITH_PATH(fopen(path, kModes[access & 3]));
 }
 
 long hostFileReadNext(void* file, void* pDst, unsigned long size) {
@@ -421,7 +563,7 @@ int hostFileCloseMode(void* file, int written) {
 
 int hostFileCreate(const char* path) {
     makeParentDirs(path);
-    FILE* file = fopen(path, "wb");
+    FILE* file = WITH_PATH(fopen(path, "wb"));
     if (file == NULL) {
         return -1;
     }
@@ -431,17 +573,17 @@ int hostFileCreate(const char* path) {
 
 int hostDirCreate(const char* path) {
     makeParentDirs(path);
-    return mkdir(path, 0777) == 0 ? 0 : -1;
+    return WITH_PATH(mkdir(path, 0777)) == 0 ? 0 : -1;
 }
 
 int hostFileDelete(const char* path) {
-    return remove(path) == 0 ? 0 : -1;
+    return WITH_PATH(remove(path)) == 0 ? 0 : -1;
 }
 
 int hostFileRename(const char* from, const char* to) {
     makeParentDirs(to);
-    remove(to);
-    return rename(from, to) == 0 ? 0 : -1;
+    WITH_PATH(remove(to));
+    return WITH_PATH(rename(from, to)) == 0 ? 0 : -1;
 }
 
 // ##############################################################################################
@@ -451,7 +593,7 @@ int hostFileRename(const char* from, const char* to) {
 // # since SD writes are slow.                                                                  #
 // ##############################################################################################
 void* hostCaptureOpen(const char* path) {
-    FILE* file = fopen(path, "wb");
+    FILE* file = WITH_PATH(fopen(path, "wb"));
     if (file != NULL) {
         setvbuf(file, NULL, _IOFBF, 256 * 1024);
     }

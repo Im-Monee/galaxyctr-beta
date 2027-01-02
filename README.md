@@ -14,7 +14,8 @@ GalaxyCTR runs *Super Mario Galaxy* (USA) on the New 3DS and the Old 3DS. It is 
 [Petari](https://github.com/SMGCommunity/Petari) decompilation, so the game's own code runs on
 the 3DS. It is not an emulator.
 
-GalaxyCTR 0.26.0 is the **Second Open Beta**. The game now runs on the Old 3DS too.
+GalaxyCTR 0.27.0 is the latest update of the **Second Open Beta**. Its graphics were compared with
+the Wii game all over the game, and its texts explain the 3DS's buttons.
 [Watch the teaser](https://youtu.be/l5W9vrucHKE).
 
 > [!NOTE]
@@ -74,11 +75,11 @@ save* in the builder's *Settings* ([details](docs/BUILDER.md#bringing-your-wii-s
 ## How to Update
 
 Run the builder again, choose your console, then install the new CIA files. The builder downloads
-the newest release by itself before it starts. The 0.25.0 builder updates itself to 0.26.0. If
+the newest release by itself before it starts. The 0.25.0 and 0.26.0 builders update themselves to 0.27.0. If
 yours is older and asks for a new program, download it from [Releases](../../releases/latest).
 
 If you chose to keep the game files, an update does not need the disc image and is much faster
-([details](docs/BUILDER.md#your-settings)). The first update to 0.26.0 converts some models again.
+([details](docs/BUILDER.md#your-settings)). The first update to 0.27.0 converts many files again.
 
 ## Help and Bug Reports
 

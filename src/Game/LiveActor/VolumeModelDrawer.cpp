@@ -43,8 +43,11 @@ void VolumeModelDrawer::draw() const {
     // set where its back faces are behind the scene, cleared again where its front faces are
     // (what remains is the scene inside the volume), then the colour added there
     // (GX_BL_DSTALPHA, GX_BL_ONE) once, the alpha written back to 0. The mask is the stencil here.
+    // The Wii's mask holds the alpha squared, as its GX_BL_SRCALPHA multiplies the alpha too, so the
+    // colour is multiplied by it before.
     bool cullAll;
-    const u32 color = (static_cast< u32 >(mColor.r) << 24) | (mColor.g << 16) | (mColor.b << 8) | mColor.a;
+    const u32 mask = (mColor.a * mColor.a + 127) / 255;
+    const u32 color = (mColor.r * mask / 255 << 24) | (mColor.g * mask / 255 << 16) | (mColor.b * mask / 255 << 8) | mColor.a;
     TDDraw::setModelMtxDirect(mMtx);
     TDDraw::setDirectVertexColor(color);
     TDDraw::setDirectPixelWriteMask(0);

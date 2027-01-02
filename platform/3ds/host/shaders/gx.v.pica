@@ -42,9 +42,10 @@
 
 .bool lit
 .bool haslights
-.bool normalize0
-.bool normalize1
-.bool normalize2
+.bool view0          ; unit 0 starts from the vertex's view space (RvlNativeTexGen::view): from its
+                     ; normal, or its position with vtxmtx0. intc0 is the model's normal then
+.bool view1
+.bool view2
 .bool divide0
 .bool divide1
 .bool divide2
@@ -215,25 +216,34 @@
     ; Texture coordinates: matrix, optional normalization and dual transform, divide,
     ; then the unit's scale (or EFB copy mapping).
 .proc unit0
-    ifu vtxmtx0
-        mova a0.y, inmtx.y
-        dp4 r11.x, palette[a0.y], intc0
-        dp4 r11.y, palette[a0.y+1], intc0
-        dp4 r11.z, palette[a0.y+2], intc0
-        mul r11.z, texmtx[0].xxxx, r11.z
-        dp4 r12.x, texmtx[2], intc0
-        add r11.z, r11.z, r12.x
+    ifu view0
+        dp3 r11.x, palette[a0.x], intc0
+        dp3 r11.y, palette[a0.x+1], intc0
+        dp3 r11.z, palette[a0.x+2], intc0
+        mov r11.w, one
+        ifu vtxmtx0
+            mov r11, r0
+        .end
+        dp4 r12.x, texmtx[0], r11
+        dp4 r12.y, texmtx[1], r11
+        dp4 r12.z, texmtx[2], r11
+        mov r11.xyz, r12
     .else
-        dp4 r11.x, texmtx[0], intc0
-        dp4 r11.y, texmtx[1], intc0
-        dp4 r11.z, texmtx[2], intc0
+        ifu vtxmtx0
+            mova a0.y, inmtx.y
+            dp4 r11.x, palette[a0.y], intc0
+            dp4 r11.y, palette[a0.y+1], intc0
+            dp4 r11.z, palette[a0.y+2], intc0
+            mul r11.z, texmtx[0].xxxx, r11.z
+            dp4 r12.x, texmtx[2], intc0
+            add r11.z, r11.z, r12.x
+        .else
+            dp4 r11.x, texmtx[0], intc0
+            dp4 r11.y, texmtx[1], intc0
+            dp4 r11.z, texmtx[2], intc0
+        .end
     .end
     mov r11.w, one
-    ifu normalize0
-        dp3 r12.x, r11, r11
-        rsq r12.x, r12.x
-        mul r11.xyz, r12.xxx, r11
-    .end
     dp4 r12.x, texpost[0], r11
     dp4 r12.y, texpost[1], r11
     dp4 r12.z, texpost[2], r11
@@ -256,25 +266,34 @@
 .end
 
 .proc unit1
-    ifu vtxmtx1
-        mova a0.y, inmtx.z
-        dp4 r11.x, palette[a0.y], intc1
-        dp4 r11.y, palette[a0.y+1], intc1
-        dp4 r11.z, palette[a0.y+2], intc1
-        mul r11.z, texmtx[3].xxxx, r11.z
-        dp4 r12.x, texmtx[5], intc1
-        add r11.z, r11.z, r12.x
+    ifu view1
+        dp3 r11.x, palette[a0.x], intc1
+        dp3 r11.y, palette[a0.x+1], intc1
+        dp3 r11.z, palette[a0.x+2], intc1
+        mov r11.w, one
+        ifu vtxmtx1
+            mov r11, r0
+        .end
+        dp4 r12.x, texmtx[3], r11
+        dp4 r12.y, texmtx[4], r11
+        dp4 r12.z, texmtx[5], r11
+        mov r11.xyz, r12
     .else
-        dp4 r11.x, texmtx[3], intc1
-        dp4 r11.y, texmtx[4], intc1
-        dp4 r11.z, texmtx[5], intc1
+        ifu vtxmtx1
+            mova a0.y, inmtx.z
+            dp4 r11.x, palette[a0.y], intc1
+            dp4 r11.y, palette[a0.y+1], intc1
+            dp4 r11.z, palette[a0.y+2], intc1
+            mul r11.z, texmtx[3].xxxx, r11.z
+            dp4 r12.x, texmtx[5], intc1
+            add r11.z, r11.z, r12.x
+        .else
+            dp4 r11.x, texmtx[3], intc1
+            dp4 r11.y, texmtx[4], intc1
+            dp4 r11.z, texmtx[5], intc1
+        .end
     .end
     mov r11.w, one
-    ifu normalize1
-        dp3 r12.x, r11, r11
-        rsq r12.x, r12.x
-        mul r11.xyz, r12.xxx, r11
-    .end
     dp4 r12.x, texpost[3], r11
     dp4 r12.y, texpost[4], r11
     dp4 r12.z, texpost[5], r11
@@ -291,25 +310,34 @@
 .end
 
 .proc unit2
-    ifu vtxmtx2
-        mova a0.y, inmtx.w
-        dp4 r11.x, palette[a0.y], intc2
-        dp4 r11.y, palette[a0.y+1], intc2
-        dp4 r11.z, palette[a0.y+2], intc2
-        mul r11.z, texmtx[6].xxxx, r11.z
-        dp4 r12.x, texmtx[8], intc2
-        add r11.z, r11.z, r12.x
+    ifu view2
+        dp3 r11.x, palette[a0.x], intc2
+        dp3 r11.y, palette[a0.x+1], intc2
+        dp3 r11.z, palette[a0.x+2], intc2
+        mov r11.w, one
+        ifu vtxmtx2
+            mov r11, r0
+        .end
+        dp4 r12.x, texmtx[6], r11
+        dp4 r12.y, texmtx[7], r11
+        dp4 r12.z, texmtx[8], r11
+        mov r11.xyz, r12
     .else
-        dp4 r11.x, texmtx[6], intc2
-        dp4 r11.y, texmtx[7], intc2
-        dp4 r11.z, texmtx[8], intc2
+        ifu vtxmtx2
+            mova a0.y, inmtx.w
+            dp4 r11.x, palette[a0.y], intc2
+            dp4 r11.y, palette[a0.y+1], intc2
+            dp4 r11.z, palette[a0.y+2], intc2
+            mul r11.z, texmtx[6].xxxx, r11.z
+            dp4 r12.x, texmtx[8], intc2
+            add r11.z, r11.z, r12.x
+        .else
+            dp4 r11.x, texmtx[6], intc2
+            dp4 r11.y, texmtx[7], intc2
+            dp4 r11.z, texmtx[8], intc2
+        .end
     .end
     mov r11.w, one
-    ifu normalize2
-        dp3 r12.x, r11, r11
-        rsq r12.x, r12.x
-        mul r11.xyz, r12.xxx, r11
-    .end
     dp4 r12.x, texpost[6], r11
     dp4 r12.y, texpost[7], r11
     dp4 r12.z, texpost[8], r11

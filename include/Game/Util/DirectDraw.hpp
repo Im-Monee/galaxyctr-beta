@@ -66,6 +66,8 @@ namespace TDDraw {
     // The last u8: the stages whose alpha the combiner buffer takes (bit n: stage n).
     void drawParticleTriangles(HostGfxVertex*, const TVec2f*, const TVec2f*, u32, const u16*, u32, JUTTexture*, JUTTexture*, u32, const HostGfxStage*,
                                u32, u8 = 0);
+    // The state of such a draw, for vertices put in the arena by the caller (hostGfxDrawFilled).
+    void makeParticleState(HostGfxState&, JUTTexture*, JUTTexture*, u32, const HostGfxStage*, u32, u8);
     // A sample displaced by a third texture: unit 0 a step back on coordinate 0, unit 1 a step
     // forward, unit 2 the distortion on coordinate 1; the first two stages keep their constants.
     void drawParticleDistortedTriangles(HostGfxVertex*, const TVec2f*, const TVec2f*, u32, const u16*, u32, JUTTexture*, JUTTexture*, const f32*, const f32*, u32,

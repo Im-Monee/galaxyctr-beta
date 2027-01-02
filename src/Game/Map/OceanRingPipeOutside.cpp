@@ -78,28 +78,55 @@ void OceanRingPipeOutside::draw() const {
     // # sTevReg0, then a white rim where the alpha channel, lit by the camera's light 2, is    #
     // # low (the faces turned away from the camera). This branch multiplied the indirect       #
     // # texture by the highlight, a dark grey. Loopdeeloop's water shows the screen behind it, #
-    // # this pipe, so its track stayed grey instead of azure (owner, CIA 0.22.0 to 0.22.12).    #
-    // # The indirect warp of the highlight has no 3DS equivalent and is left out. The rim is   #
-    // # worked out at the vertices: the alpha channel as clamp(1.4 cos) (light 2's alpha about #
-    // # 0.7 of a normal twice unit length, as GX reads these s16 normals with 14 fraction      #
-    // # bits), then (A0 (1 - alpha) - 0.5) * 2, clamped, as stage 0's alpha.                   #
+    // # this pipe, so its track stayed grey instead of azure (owner, CIA 0.22.0 to 0.22.12).   #
+    // # The rim is worked out at the vertices: the alpha channel as clamp(1.4 cos) (light 2's  #
+    // # alpha about 0.7 of a normal twice unit length, as GX reads these s16 normals with 14   #
+    // # fraction bits), then (A0 (1 - alpha) - 0.5) * 2, clamped, as stage 0's alpha.          #
+    // #                                                                                        #
+    // # The waves: the Wii moves the highlight's coordinates at each pixel by the indirect     #
+    // # texture, (value - 128) * sIndirectScale texels both ways. The PICA cannot, so the      #
+    // # highlight is read twice, moved 12 values backwards and forwards (their deviation from  #
+    // # 128 is 10), and the two mixed by the texture's value. 12 is the nearest to the Wii on  #
+    // # the two textures: error 14 of 255, 20 without waves, 31 with the texture's extremes.   #
     // ##########################################################################################
     void* highlight = rvl3DSGetJUTTexture(mWaterPipeHighLightTex);
+    const f32 wave = 12.0f * ::sIndirectScale;  // texels
+    const f32 waveS = wave / mWaterPipeHighLightTex->getWidth(), waveT = wave / mWaterPipeHighLightTex->getHeight();
     const TPos3f& view = MR::getCameraViewMtx();
     const f32 a0 = ::sTevReg0.a / 255.0f;
-    HostGfxState state = WaterRender3DS::makeState(highlight, nullptr, nullptr, false, true);
+    HostGfxState state = WaterRender3DS::makeState(rvl3DSGetJUTTexture(mWaterPipeIndirectTex), highlight, highlight, false, true);
     state.cull = mRingPipe->_90 ? 1 : 0;  // GX_CULL_BACK (GPU_CULL_FRONT_CCW) or none
-    state.stageCount = 2;
+    state.stageCount = 5;
     std::memset(state.stages, 0, sizeof(state.stages));
-    HostGfxStage& colour = state.stages[0];
-    colour.colorSrc[0] = 0x03;  // the highlight
+    HostGfxStage& value = state.stages[0];  // the indirect texture's value over 116, times 4
+    value.colorSrc[0] = 0x03;
+    value.colorSrc[1] = 0x0E;
+    value.colorFunc = 5;   // subtract
+    value.colorScale = 2;  // times 4
+    value.alphaSrc[0] = 0x0E;
+    value.constant = 0xFF747474ul;
+    HostGfxStage& weight = state.stages[1];  // times 255 / (24 * 4): 1 at 140
+    weight.colorSrc[0] = 0x0F;
+    weight.colorSrc[1] = 0x0E;
+    weight.colorFunc = 1;   // modulate
+    weight.colorScale = 2;  // times 4
+    weight.alphaSrc[0] = 0x0F;
+    weight.constant = 0xFFAAAAAAul;
+    HostGfxStage& mixed = state.stages[2];
+    mixed.colorSrc[0] = 0x05;  // the highlight moved forwards
+    mixed.colorSrc[1] = 0x04;  // and backwards
+    mixed.colorSrc[2] = 0x0F;  // the value
+    mixed.colorFunc = 4;  // interpolate
+    mixed.alphaSrc[0] = 0x0F;
+    HostGfxStage& colour = state.stages[3];
+    colour.colorSrc[0] = 0x0F;  // the highlight
     colour.colorSrc[1] = 0x0E;  // sTevReg0
     colour.colorFunc = 2;       // add
     colour.alphaSrc[0] = 0x0E;
     colour.alphaFunc = 0;
     colour.constant = 0xFF000000ul | (static_cast< unsigned long >(::sTevReg0.b) << 16) | (static_cast< unsigned long >(::sTevReg0.g) << 8) |
                       ::sTevReg0.r;
-    HostGfxStage& rim = state.stages[1];
+    HostGfxStage& rim = state.stages[4];
     rim.colorSrc[0] = 0x0F;  // previous
     rim.colorSrc[1] = 0x00;  // the rim, in the vertex colour
     rim.colorFunc = 2;       // add
@@ -121,7 +148,8 @@ void OceanRingPipeOutside::draw() const {
                 const f32 envS = view.mMtx[0][0] * q.x + view.mMtx[0][1] * q.y + view.mMtx[0][2] * q.z;
                 const f32 envT = view.mMtx[1][0] * q.x + view.mMtx[1][1] * q.y + view.mMtx[1][2] * q.z;
                 HostGfxVertex& vertex = vertices[j * 2 + k];
-                vertex = WaterRender3DS::makeVertex(position, envS, envT);
+                vertex = WaterRender3DS::makeVertex(position, j * ::sTexRateU + mTexU, (i + 1 - k) * ::sTexRateV,
+                                                    envS - waveS, envT - waveT, envS + waveS, envT + waveT);
                 // The rim: light 2 sits at the camera, so its cosine is the view-space normal
                 // against the direction to the camera.
                 TVec3f viewNormal, viewPosition;

@@ -88,8 +88,10 @@ void ElectricRailMoving::draw() const {
     if (MR::isValidDraw(this)) {
 #ifdef __3DS__
         // ElectricRailHolder set the rail model's material; texture coordinate 1 goes through
-        // _9C. The TEV register C1 (the fade alpha _CC) stays the material's own.
+        // _9C. The alpha of TEV register C1 (_CC) cuts the gaps between the walls: it is the
+        // constant of the material's last stage (2), minus texture 1, then alpha tested.
         TDDraw::setDirectTexGen(1, TDDraw::DIRECT_TEXGEN_TEX0, _9C.toMtxPtr(), false);
+        TDDraw::setDirectStageConstant(2, static_cast< u32 >(_CC) << 24);
         if (isNerve(GET_NERVE(ElectricRailMoving, ElectricRailMovingNrvWait))) {
             // initDisplayList's planes: made for the first picture, then the GPU has them.
             if (!TDDraw::drawKeptStrips(this)) {

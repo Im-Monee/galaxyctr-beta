@@ -24,6 +24,10 @@ struct RvlNativeTexGen {
     u8 row;            // source: 0 position, 1 normal, 5 + n texture coordinate n
     bool stq, abc1;    // 3x4 matrix (s, t, q); input (a, b, c, 1) instead of (a, b, 1, 1)
     const f32* matrix; // 3x4 rows
+    // The input goes through the vertex's position matrix first (3x3 for a normal), as the Wii's
+    // ShapePacketUserData does for the reflections of a shape with a matrix for each vertex.
+    enum { VIEW_NONE, VIEW_NORMAL, VIEW_POSITION };
+    u8 view = VIEW_NONE;
     s8 srtg = -1;      // GX_TG_SRTG: the lit red and green of colour channel 0 or 1 (else -1)
 };
 
@@ -65,7 +69,13 @@ struct RvlNativeChunk {
 // # fixed offsets, weighted by the distortion texture (rvlDistortionPlan, native.cpp;          #
 // # platform/3ds/HARDWARE_LIMITS.md).                                                          #
 // ##############################################################################################
-enum { RVL_DISTORT_NONE, RVL_DISTORT_ONE_DRAW, RVL_DISTORT_TWO_DRAWS, RVL_DISTORT_MEAN };
+enum {
+    RVL_DISTORT_NONE,
+    RVL_DISTORT_ONE_DRAW,
+    RVL_DISTORT_TWO_DRAWS,
+    RVL_DISTORT_MASKED_DRAWS,
+    RVL_DISTORT_MEAN
+};
 
 // A displaced sample as a piecewise linear blend of samples, GX indirect texturing being absent from
 // the PICA. The Wii moves it by (value - 128) * row texels of the file's texture. The samples sit
@@ -80,8 +90,9 @@ struct RvlDistortion {
 struct ResTIMG;
 // rowS, rowT: the indirect matrix rows' sums times 2^exponent. width, height: the texture's on the
 // 3DS, halvings: down from the file's. maxSamples: 2-4; samples, when not 0: as many as another
-// texture of the material has.
-void rvlDistortionPlan(const ResTIMG* indirect, f32 rowS, f32 rowT, u32 width, u32 height, u32 halvings, u32 maxSamples, u32 samples, RvlDistortion& plan);
+// texture of the material has. maxApart: texels of the 3DS texture between 2 of 3 or 4 samples.
+void rvlDistortionPlan(const ResTIMG* indirect, f32 rowS, f32 rowT, u32 width, u32 height, u32 halvings, u32 maxSamples, u32 samples, RvlDistortion& plan,
+                       f32 maxApart = 4.0f);
 
 // ##############################################################################################
 // # One native draw                                                                            #
@@ -115,6 +126,8 @@ struct RvlNativeDraw {
     // RVL_DISTORT_ONE_DRAW: units 0 and 1 are the two samples of the material's only texture.
     // RVL_DISTORT_TWO_DRAWS: units in distortUnits take each sample in a draw of its own, the first
     // the material as it is, each next one over the last with unit 2 as its alpha (distortDraw).
+    // RVL_DISTORT_MASKED_DRAWS: the same for a blended material and a distortion texture of 0 and 255
+    // alone: each draw shows only the pixels that take its sample.
     // RVL_DISTORT_MEAN: no room for two samples (a third texture, blending): units in distortUnits
     // only get the displacement of the middle of the values.
     u8 distort;
@@ -123,7 +136,8 @@ struct RvlNativeDraw {
     u8 distortLow, distortScale;
     // Copies of a part in 1 draw whose texture matrices differ (native.cpp, "Equal packets drawn
     // together"): for the units in ownUnits (bit u) each vertex names the first of the 2 palette
-    // rows that give its s and t. The rows go in the palette from ownRow on.
+    // rows that give its s and t. The rows go in the palette from ownRow on. Also for the facets
+    // of a crystal (native_clip.cpp, "Facets that move the picture").
     u8 ownUnits, ownRow, ownRowCount;
     const f32 (*ownRows)[4];
     // From here on read only with a captureMask or a distort: rvlNativeDrawSubmit copies the rest
@@ -177,15 +191,19 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& draw, const HostGfxState* pStat
 // bent by a lens").
 struct RvlLens {
     const ResTIMG* image;        // null: the draw has none
-    u32 cuts;                    // pieces a side of each triangle is cut in
+    u32 cuts;                    // pieces a side of each triangle is cut in, or 0: facets
     f32 move;                    // RvlNativeDraw::lens
     s32 matrix;                  // the texture matrix from a normal to a place in the image, or
                                  // -1: the place is the vertex's first texture coordinate
     const f32 (*fromNormal)[4];  // that matrix now, or null
+    u32 facetUnit;               // facets: the unit with their place in the image
+    f32 facets[4][2];            // facets: the move of s and t for each quarter of the image
 };
 // Gives the draw smaller triangles with the lens in their vertices' red and green: kept ones, or
 // with fromNormal this frame's, of the triangles on the screen. False when there is no room.
 bool rvlNativeBend(const RvlLens& lens, RvlNativeDraw& draw, u32 vertexCount);
+// Gives each facet of the draw its own move of unit 0's picture, false when it cannot.
+bool rvlNativeMoveFacets(const RvlLens& lens, RvlNativeDraw& draw);
 // The view-to-clip matrix of the next native draws (native_submit.cpp), and a number that is the
 // same only while the matrix is.
 const f32 (*rvlNativeViewToClip(u32* pSerial))[4];

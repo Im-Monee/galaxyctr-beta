@@ -131,7 +131,7 @@ void BrightInfo::reset() {
 }
 
 BrightDrawInfo::BrightDrawInfo() {
-    for (u32 idx = 0; idx < 2; idx++) {
+    for (u32 idx = 0; idx < BRIGHT_PICTURES; idx++) {
         mPosition[idx].zero();
         mRadius[idx] = 0.0f;
     }

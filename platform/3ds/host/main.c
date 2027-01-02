@@ -168,6 +168,7 @@ static void stopHostThreads(void) {
     hostNw4cShutdown();    // the NW4C loader thread (nw4c_io.c)
     hostAudioShutdown();
     hostGfxStopWorker();
+    hostEarlyReadStop();
     if (sLogThread != NULL) {
         sLogThreadRunning = false;
         threadJoin(sLogThread, U64_MAX);
@@ -403,7 +404,18 @@ void hostStubHit(const char* name) {
     hostLog("stub: %s\n", name);
 }
 
+// Old 3DS in its 96 MB layout only: HOME Menu crashes in that layout, when the game leaves for it
+// with the HOME button (CIA 0.27.0) as after every quit (CIA 0.25.22).
+static bool homeMenuCrashes(void) {
+    return OS_KernelConfig->app_memtype == 2 && !envIsHomebrew();
+}
+
 int hostMainLoop(void) {
+    // There HOME quits the game as START+SELECT does, and so does the power button, which also goes
+    // to HOME Menu. aptMainLoop would go there itself, so the question comes first.
+    if (homeMenuCrashes() && (aptCheckHomePressRejected() || aptShouldJumpToHome())) {
+        return 0;
+    }
     if (!aptMainLoop()) {
         return 0;
     }
@@ -419,11 +431,10 @@ int hostMainLoop(void) {
     return 1;
 }
 
-// Old 3DS in its 96 MB layout only: HOME Menu crashes in that layout, as it did after every quit
-// with START+SELECT (CIA 0.25.22). NS restarts the console in the normal layout (0) instead, the
-// launcher's restart with no title of its own, so HOME Menu comes up as after power-on.
+// Where HOME Menu crashes, NS restarts the console in the normal layout (0) instead, the launcher's
+// restart with no title of its own, so HOME Menu comes up as after power-on.
 static void restartOld3DSInNormalLayout(void) {
-    if (OS_KernelConfig->app_memtype != 2 || envIsHomebrew()) {
+    if (!homeMenuCrashes()) {
         return;
     }
     Handle nsHandle = 0;
@@ -585,6 +596,9 @@ static void refuseOriginal3DS(void) {
 // ##############################################################################################
 int main(void) {
     refuseOriginal3DS();
+    if (homeMenuCrashes()) {
+        aptSetHomeAllowed(false);  // hostMainLoop quits instead
+    }
     paintMainStack();
     sStartTime = osGetTime();
     // Run the CPU at 804 MHz and enable the extra cache on New 3DS models, through ptm:sysm: without
@@ -628,7 +642,7 @@ int main(void) {
 
     hostLog("Super Mario Galaxy - 3DS port\n");
     hostLog("CIA version: %s\n", SMG_CIA_VERSION);
-    hostLog("Hold START+SELECT to quit.\n\n");
+    hostLog("Hold START+SELECT to quit%s.\n\n", homeMenuCrashes() ? ", or press HOME" : "");
     hostLogMemoryCosts();
     if (!hostLowMemory()) {
         // Asked here as well, with its results: osSetSpeedupEnable alone left a CIA slow (0.16.10).

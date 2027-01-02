@@ -179,6 +179,17 @@ namespace {
         const Mtx& target = *reinterpret_cast< const Mtx* >(t.palette[row]);
         f32 view[3];
         toView(t, v.matrix < 28 ? v.matrix : 0, &v.x, view);
+        for (u32 u = 0; u < 3; u++) {
+            if (t.view[u]) {  // the coordinate's input is a normal too (gx.v.pica, view0)
+                f32 n[3];
+                for (u32 i = 0; i < 3; i++) {
+                    n[i] = own[i][0] * v.tex[u][0] + own[i][1] * v.tex[u][1] + own[i][2] * v.tex[u][2];
+                }
+                for (u32 i = 0; i < 3; i++) {
+                    v.tex[u][i] = inverse[i][0] * n[0] + inverse[i][1] * n[1] + inverse[i][2] * n[2];
+                }
+            }
+        }
         f32 p[3];
         for (u32 i = 0; i < 3; i++) {
             p[i] = inverse[i][0] * view[0] + inverse[i][1] * view[1] + inverse[i][2] * view[2] + inverse[i][3];
@@ -433,8 +444,10 @@ namespace {
 // #                                                                                            #
 // # A large persistent group (512 triangles or more) has runs of 128 triangles with their own   #
 // # spheres (native.cpp computeChunks). Drawn by the GPU, the runs wholly outside one screen   #
-// # edge are left out: the rest of the indices go in one transient copy. A dome of the Comet   #
-// # Observatory seen in part sends only the part on screen (owner's idea of cells, 23 Nov).    #
+// # edge are left out. A dome of the Comet Observatory seen in part sends only the part on     #
+// # screen (owner's idea of cells, 23 Nov). The runs kept are drawn from the group's own       #
+// # indices, a draw for those in a row, so nothing is copied. An Old 3DS copies them into one  #
+// # draw instead: there a draw costs much more than the copy (0.34 ms, CIA 0.25.55).           #
 // ##############################################################################################
 bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, const HostGfxTransform& t, u32 version,
                             bool* pSubmitted) {
@@ -463,34 +476,58 @@ bool rvlNativeRunCullSubmit(const RvlNativeDraw& d, const HostGfxState* pState, 
         sRunCullSent += d.indexCount / 3;
         return false;
     }
-    const u32 tail = d.indexCount > d.chunkCount * runIndices ? d.indexCount - d.chunkCount * runIndices : 0;
-    kept += tail;
+    const u32 covered = d.chunkCount * runIndices;
+    kept += d.indexCount > covered ? d.indexCount - covered : 0;
     sRunCullDraws++;
     sRunCullTriangles += dropped / 3;
     if (kept == 0) {
         *pSubmitted = true;
         return true;
     }
-    u16* indices = hostGfxIndexAllocTransient(kept);
-    if (indices == nullptr) {
-        return false;
-    }
-    u32 at = 0;
-    for (u32 c = 0; c < d.chunkCount; c++) {
-        const u32 k0 = c * runIndices;
-        const u32 k1 = k0 + runIndices < d.indexCount ? k0 + runIndices : d.indexCount;
-        if (!sOut[c] && k1 > k0) {
-            memcpy(indices + at, d.indices + k0, (k1 - k0) * sizeof(u16));
-            at += k1 - k0;
+    if (OLD3DS_LIGHT_MODE()) {
+        u16* indices = hostGfxIndexAllocTransient(kept);
+        if (indices == nullptr) {
+            return false;
         }
+        u32 at = 0;
+        for (u32 c = 0; c <= d.chunkCount; c++) {  // the last one: the indices past the runs
+            const u32 k0 = c * runIndices;
+            const u32 k1 = c < d.chunkCount && k0 + runIndices < d.indexCount ? k0 + runIndices : d.indexCount;
+            if ((c == d.chunkCount || !sOut[c]) && k1 > k0) {
+                memcpy(indices + at, d.indices + k0, (k1 - k0) * sizeof(u16));
+                at += k1 - k0;
+            }
+        }
+        sRunCullCopyTicks += hostGetTick() - testEnd;
+        sRunCullSent += at / 3;
+        *pSubmitted = hostGfxDrawNativeIndexed(d.first, indices, at, pState, &t, version) != 0;
+        return true;
     }
-    if (tail != 0) {
-        memcpy(indices + at, d.indices + d.chunkCount * runIndices, tail * sizeof(u16));
-        at += tail;
+    // One run left out between two others is drawn with them: cheaper than another draw.
+    bool submitted = true;
+    for (u32 c = 0; c < d.chunkCount;) {
+        if (sOut[c]) {
+            c++;
+            continue;
+        }
+        const u32 from = c;
+        u32 to = c + 1;
+        while (to < d.chunkCount && (!sOut[to] || (to + 1 < d.chunkCount && !sOut[to + 1]))) {
+            to++;
+        }
+        const u32 k0 = from * runIndices;
+        const u32 k1 = to == d.chunkCount || to * runIndices > d.indexCount ? d.indexCount : to * runIndices;
+        if (k1 > k0) {
+            submitted = hostGfxDrawNativeIndexed(d.first, d.indices + k0, k1 - k0, pState, &t, version) != 0 && submitted;
+            sRunCullSent += (k1 - k0) / 3;
+        }
+        c = to;
+    }
+    if (d.indexCount > covered && sOut[d.chunkCount - 1]) {
+        submitted = hostGfxDrawNativeIndexed(d.first, d.indices + covered, d.indexCount - covered, pState, &t, version) != 0 && submitted;
     }
     sRunCullCopyTicks += hostGetTick() - testEnd;
-    sRunCullSent += at / 3;
-    *pSubmitted = hostGfxDrawNativeIndexed(d.first, indices, at, pState, &t, version) != 0;
+    *pSubmitted = submitted;
     return true;
 }
 
@@ -825,7 +862,7 @@ namespace {
 
 bool rvlNativeSubdivideNeeded(const HostGfxTransform& t) {
     for (u32 u = 1; u < 3; u++) {
-        if (t.divide[u] && !t.normalize[u] && !t.vtxmtx[u]) {
+        if (t.divide[u] && !t.view[u] && !t.vtxmtx[u]) {
             return true;
         }
     }
@@ -895,7 +932,7 @@ bool rvlNativeSubdivideSubmit(const RvlNativeDraw& d, const HostGfxState* pState
     const ArenaVertices vertices(windowStart);
     u32 units[2], unitCount = 0;
     for (u32 u = 1; u < 3; u++) {
-        if (t.divide[u] && !t.normalize[u] && !t.vtxmtx[u]) {
+        if (t.divide[u] && !t.view[u] && !t.vtxmtx[u]) {
             units[unitCount++] = u;
         }
     }
@@ -1460,8 +1497,41 @@ namespace {
     struct BentMesh {
         unsigned long sourceFirst, sourceEpoch, first, epoch;
         const u16* indices;
+        u32 sourceCount, indexCount;  // of the numbers in the draw's list, before and after
     };
-    BentMesh sBentMesh;
+    BentMesh sBentMeshes[64];  // a crystal that breaks has 19 pieces
+    u32 sNextBentMesh;
+
+    // The mesh made from the draw's triangles, if it is still there.
+    bool useBentMesh(RvlNativeDraw& d) {
+        const unsigned long epoch = hostGfxArenaEpochOf(d.first);
+        for (const BentMesh& made : sBentMeshes) {
+            if (made.sourceFirst == d.first && made.sourceEpoch == epoch &&
+                made.sourceCount == d.indexCount && made.indexCount != 0) {
+                if (!hostGfxArenaUse(made.first, made.epoch)) {
+                    return false;
+                }
+                d.first = made.first;
+                d.indices = made.indices;
+                d.indexCount = made.indexCount;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void keepBentMesh(const RvlNativeDraw& d, unsigned long first, const u16* indices,
+                      u32 count) {
+        const unsigned long source = d.first, epoch = hostGfxArenaEpochOf(source);
+        BentMesh* to = nullptr;
+        for (BentMesh& made : sBentMeshes) {
+            if (made.sourceFirst == source && made.sourceCount == d.indexCount) {
+                to = &made;  // an older one, of vertices that are no longer there
+            }
+        }
+        to = to != nullptr ? to : &sBentMeshes[sNextBentMesh++ % 64];
+        *to = {source, epoch, first, hostGfxArenaEpochOf(first), indices, d.indexCount, count};
+    }
 
     const u32 kBentTriangles = 1024, kBentVertices = 512;  // of a group, the sky has 768 and 480
 
@@ -1504,16 +1574,148 @@ namespace {
     }
 }  // namespace
 
+// ##############################################################################################
+// # Facets that move the picture                                                               #
+// #                                                                                            #
+// # The crystals that Mario breaks (CrystalCage*.arc and others with IndBendCrystal) show the  #
+// # screen behind them, moved by a texture of 4 flat quarters: each facet lies in one of them, #
+// # so each shows its own piece of the scene, up to a fifth of the screen away. The samples of #
+// # rvlDistortionPlan gave all of them the same mean move and a double image.                  #
+// #                                                                                            #
+// # Here the texture matrix is in the palette 4 times, moved as each quarter says, and the     #
+// # vertices name theirs (RvlNativeDraw::ownRows): the colours stay free for the crystal's     #
+// # tint. The pieces of a broken crystal have triangles over more quarters: those are cut      #
+// # along the lines between them.                                                              #
+// ##############################################################################################
+namespace {
+    // Keeps the part of a polygon where side * (2 * its coordinate - at) is not negative.
+    u32 cutAtLine(const ClipVertex* in, u32 count, u32 unit, u32 axis, f32 at, f32 side,
+                  ClipVertex* out) {
+        u32 made = 0;
+        for (u32 i = 0; i < count; i++) {
+            const ClipVertex &a = in[i], &b = in[(i + 1) % count];
+            const f32 from = side * (2.0f * a.v.tex[unit][axis] - at);
+            const f32 to = side * (2.0f * b.v.tex[unit][axis] - at);
+            if (from >= 0.0f) {
+                out[made++] = a;
+            }
+            if ((from >= 0.0f) != (to >= 0.0f)) {
+                lerpClipVertex(&out[made++], &a, &b, from / (from - to));
+            }
+        }
+        return made;
+    }
+
+    // Writes the triangle's pieces (3 vertices each, none with pOut null) and returns how many.
+    // ownRow: the palette row of the first quarter's matrix.
+    u32 cutFacets(const HostGfxModelVertex (&v)[3], u32 unit, u32 ownRow,
+                  HostGfxModelVertex* pOut) {
+        s32 low[2], high[2];
+        for (u32 k = 0; k < 2; k++) {
+            const f32 a = v[0].tex[unit][k], b = v[1].tex[unit][k], c = v[2].tex[unit][k];
+            const f32 least = a < b ? (a < c ? a : c) : (b < c ? b : c);
+            const f32 most = a > b ? (a > c ? a : c) : (b > c ? b : c);
+            low[k] = static_cast< s32 >(floorf(2.0f * least + 0.02f));  // a corner on a line
+            high[k] = static_cast< s32 >(ceilf(2.0f * most - 0.02f)) - 1;
+            high[k] = high[k] < low[k] ? low[k] : high[k];
+        }
+        if ((high[0] - low[0] + 1) * (high[1] - low[1] + 1) > 64) {
+            high[0] = low[0], high[1] = low[1];  // no triangle of the game
+        }
+        const bool whole = low[0] == high[0] && low[1] == high[1];
+        u32 triangles = 0;
+        for (s32 t = low[1]; t <= high[1]; t++) {
+            for (s32 s = low[0]; s <= high[0]; s++) {
+                ClipVertex part[2][8] = {};
+                u32 count = 3;
+                for (u32 c = 0; c < 3; c++) {
+                    part[0][c].v = v[c];
+                }
+                if (!whole) {
+                    count = cutAtLine(part[0], count, unit, 0, s, 1.0f, part[1]);
+                    count = cutAtLine(part[1], count, unit, 0, s + 1, -1.0f, part[0]);
+                    count = cutAtLine(part[0], count, unit, 1, t, 1.0f, part[1]);
+                    count = cutAtLine(part[1], count, unit, 1, t + 1, -1.0f, part[0]);
+                }
+                for (u32 c = 2; c < count; c++, triangles++) {
+                    for (u32 e = 0; pOut != nullptr && e < 3; e++, pOut++) {
+                        *pOut = part[0][e == 0 ? 0 : c - 2 + e].v;
+                        pOut->texRow[0] = static_cast< u8 >(ownRow + (s & 1) * 2 + (t & 1) * 4);
+                    }
+                }
+            }
+        }
+        return triangles;
+    }
+
+    bool useFacetMesh(const RvlLens& lens, RvlNativeDraw& d, u32 ownRow) {
+        if (useBentMesh(d)) {
+            return true;
+        }
+        HostGfxModelVertex* out = nullptr;
+        u16* indices = nullptr;
+        unsigned long first = HOST_GFX_NO_ARENA;
+        u32 made = 0;
+        for (u32 pass = 0; pass < 2; pass++) {  // counts them, then writes them
+            const u32 total = made * 3;
+            if (pass == 1) {
+                u8* bytes = nullptr;
+                first = hostGfxArenaAllocKept(total, total, 0, &bytes, &indices);
+                out = reinterpret_cast< HostGfxModelVertex* >(bytes);
+                if (first == HOST_GFX_NO_ARENA || indices == nullptr) {
+                    return false;
+                }
+                made = 0;
+            }
+            for (u32 k = 0; k < d.indexCount; k += 3) {
+                HostGfxModelVertex v[3];
+                for (u32 c = 0; c < 3; c++) {
+                    hostGfxArenaReadVertex(d.first - d.first % 65536 + d.indices[k + c], &v[c]);
+                }
+                HostGfxModelVertex* const to = pass == 1 ? out + made * 3 : nullptr;
+                made += cutFacets(v, lens.facetUnit, ownRow, to);
+            }
+        }
+        for (u32 i = 0; i < made * 3; i++) {
+            indices[i] = static_cast< u16 >(first % 65536 + i);
+        }
+        keepBentMesh(d, first, indices, made * 3);
+        d.first = first;
+        d.indices = indices;
+        d.indexCount = made * 3;
+        return true;
+    }
+}  // namespace
+
+bool rvlNativeMoveFacets(const RvlLens& lens, RvlNativeDraw& d) {
+    static f32 sRows[8][4];
+    const RvlNativeTexGen& g = d.gen[0];
+    const u32 ownRow = (d.matrixCount != 0 ? d.matrixCount : 1) * 3;
+    if (!g.generated || g.direct || !g.stq || ownRow + 8 > 30 ||
+        !useFacetMesh(lens, d, ownRow)) {
+        return false;
+    }
+    for (u32 q = 0; q < 4; q++) {  // moved by as much after the division: (s + move * q) / q
+        for (u32 k = 0; k < 8; k++) {
+            const f32 move = lens.facets[q][k / 4] * g.matrix[8 + k % 4];
+            sRows[q * 2 + k / 4][k % 4] = g.matrix[k] + move;
+        }
+    }
+    d.ownUnits = 1;
+    d.ownRow = static_cast< u8 >(ownRow);
+    d.ownRowCount = 8;
+    d.ownRows = sRows;
+    d.chunks = nullptr;
+    d.chunkCount = 0;
+    return true;
+}
+
 bool rvlNativeBend(const RvlLens& lens, RvlNativeDraw& d, u32 vertexCount) {
     const u32 n = lens.cuts, corners = (n + 1) * (n + 2) / 2, indicesEach = 3 * n * n;
     const bool isKept = lens.fromNormal == nullptr;
-    const unsigned long source = d.first, sourceEpoch = hostGfxArenaEpochOf(source);
+    const unsigned long source = d.first;
     u32 count = d.indexCount / 3;
-    if (isKept && sBentMesh.sourceFirst == source && sBentMesh.sourceEpoch == sourceEpoch &&
-        hostGfxArenaUse(sBentMesh.first, sBentMesh.epoch)) {
-        d.first = sBentMesh.first;
-        d.indices = sBentMesh.indices;
-    } else {
+    if (!isKept || !useBentMesh(d)) {
         static u16 sTriangles[kBentTriangles];
         if (count > kBentTriangles || vertexCount > kBentVertices || d.unitCount > 2) {
             return false;
@@ -1550,14 +1752,12 @@ bool rvlNativeBend(const RvlLens& lens, RvlNativeDraw& d, u32 vertexCount) {
             writeGridIndices(indices + k * indicesEach, first % 65536 + k * corners, n);
         }
         if (isKept) {
-            const unsigned long epoch = hostGfxArenaEpochOf(first);
-            const BentMesh made = {source, sourceEpoch, first, epoch, indices};
-            sBentMesh = made;
+            keepBentMesh(d, first, indices, count * indicesEach);
         }
         d.first = first;
         d.indices = indices;
+        d.indexCount = count * indicesEach;
     }
-    d.indexCount = count * indicesEach;
     d.chunks = nullptr;
     d.chunkCount = 0;
     return true;

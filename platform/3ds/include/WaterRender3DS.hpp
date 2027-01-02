@@ -185,44 +185,63 @@ namespace WaterRender3DS {
     // # its own.                                                                               #
     // ##########################################################################################
     // The stages of the Wii's water materials (OceanRingDrawer, OceanBowl loadMaterial) the 3DS
-    // can do: the waves sampled twice, multiplied and halved, then, with a screen capture, the
-    // capture times the water's colour added, clamped. Alpha from the vertices. The indirect warp
-    // of the capture and the compare stage (glints) have no 3DS equivalent. Without a capture the
-    // waves are on units 0 and 1; with one (vertices through mapScreen) on units 1 and 2, the
-    // capture on unit 0 in projection mode.
+    // can do: the waves sampled twice, multiplied and halved, the glints, then, with a screen
+    // capture, the capture times the water's colour added, clamped. Alpha from the vertices. The
+    // indirect warp of the capture has no 3DS equivalent. Without a capture the waves are on units
+    // 0 and 1; with one (vertices through mapScreen) on units 1 and 2, the capture on unit 0 in
+    // projection mode.
+    //
+    // The glints, the thin light lines on the waves: the Wii adds 40 where the halved product is
+    // exactly 20 (GX_TEV_COMP_R8_EQ), a product of 40 or 41. The 3DS cannot compare, so the alpha
+    // makes a bump there: v = (product - 38) * 64 (three stages of 4), then v * (1 - v) * 4, which
+    // is 3/4, 1 and 3/4 for a product of 39, 40 and 41, and 0 for all the others.
     inline HostGfxState makeWaterState(void* waves, void* screen, unsigned char red, unsigned char green, unsigned char blue,
                                        bool additive) {
         HostGfxState state = makeState(waves, waves, screen, true, false);
         std::memset(state.stages, 0, sizeof(state.stages));
         const unsigned char wavesA = screen != nullptr ? 0x04 : 0x03, wavesB = screen != nullptr ? 0x05 : 0x04;
+        const unsigned char kPrimary = 0x00, kConstant = 0x0E, kPrevious = 0x0F;  // GPU_TEVSRC
+        const unsigned char kModulate = 1, kSubtract = 5, kMultiplyAdd = 8;       // GPU_COMBINEFUNC
         HostGfxStage& product = state.stages[0];
-        product.colorSrc[0] = wavesA;  // the waves' first sample
-        product.colorSrc[1] = wavesB;  // the second
-        product.colorFunc = 1;         // modulate
-        product.alphaSrc[0] = 0x00;    // vertex alpha
-        product.alphaFunc = 0;         // replace
+        product.colorSrc[0] = product.alphaSrc[0] = wavesA;  // the waves' first sample
+        product.colorSrc[1] = product.alphaSrc[1] = wavesB;  // the second
+        product.colorFunc = product.alphaFunc = kModulate;
+        product.alphaOp[0] = product.alphaOp[1] = 2;  // GPU_TEVOP_A_SRC_R
+        for (int i = 1; i < 5; i++) {  // the colour goes on as it is, unless changed below
+            state.stages[i].colorSrc[0] = state.stages[i].alphaSrc[0] = kPrevious;
+            state.stages[i].alphaScale = 2;  // GPU_TEVSCALE_4
+        }
         HostGfxStage& half = state.stages[1];
-        half.colorSrc[0] = 0x0F;  // previous
-        half.colorSrc[1] = 0x0E;  // constant 0.5
-        half.colorFunc = 1;       // modulate
-        half.alphaSrc[0] = 0x0F;
-        half.alphaFunc = 0;
-        half.constant = 0x80808080ul;
-        HostGfxStage& behind = state.stages[2];
-        behind.colorSrc[0] = 0x03;  // texture 0, the screen
-        behind.colorSrc[1] = 0x0E;  // the water's colour
-        behind.colorSrc[2] = 0x0F;  // previous
-        behind.colorFunc = 8;       // multiply-add
-        behind.alphaSrc[0] = 0x0F;
-        behind.alphaFunc = 0;
-        behind.constant = 0xFF000000ul | (static_cast< unsigned long >(blue) << 16) | (static_cast< unsigned long >(green) << 8) | red;
-        state.stageCount = screen != nullptr ? 3 : 2;
+        half.colorSrc[1] = kConstant;  // 0.5
+        half.colorFunc = kModulate;
+        half.alphaSrc[1] = kConstant;  // 38
+        half.alphaFunc = kSubtract;
+        half.constant = 0x26808080ul;
         if (screen != nullptr) {
+            HostGfxStage& behind = state.stages[2];
+            behind.colorSrc[0] = 0x03;       // texture 0, the screen
+            behind.colorSrc[1] = kConstant;  // the water's colour
+            behind.colorSrc[2] = kPrevious;
+            behind.colorFunc = kMultiplyAdd;
+            behind.constant = 0xFF000000ul | (static_cast< unsigned long >(blue) << 16) | (static_cast< unsigned long >(green) << 8) | red;
             state.textures[0] = screen;
             state.textures[1] = waves;
             state.textures[2] = waves;
             state.projectUnit0 = 1;
         }
+        HostGfxStage& bump = state.stages[4];
+        bump.alphaSrc[1] = kPrevious;
+        bump.alphaOp[1] = 1;  // GPU_TEVOP_A_ONE_MINUS_SRC_ALPHA
+        bump.alphaFunc = kModulate;
+        HostGfxStage& glint = state.stages[5];
+        glint.colorSrc[0] = kPrevious;
+        glint.colorOp[0] = 2;            // GPU_TEVOP_RGB_SRC_ALPHA, the bump
+        glint.colorSrc[1] = kConstant;   // 40
+        glint.colorSrc[2] = kPrevious;
+        glint.colorFunc = kMultiplyAdd;
+        glint.alphaSrc[0] = kPrimary;    // vertex alpha
+        glint.constant = 0xFF282828ul;
+        state.stageCount = 6;
         state.blendDst = additive ? 1 : 7;  // GPU_ONE or GPU_ONE_MINUS_SRC_ALPHA
         state.alphaTestFunc = 6;            // GPU_GREATER than 0, as GXSetAlphaCompare(GX_GREATER, 0)
         state.alphaRef = 0;

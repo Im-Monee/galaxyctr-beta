@@ -1173,6 +1173,135 @@ def button_row(buttons, align="right"):
     return row
 
 
+def cut_to_picture(image):
+    """Crops the empty and nearly transparent borders of a picture."""
+    small = image.scaled(240, 240, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+    seen = [(x, y) for y in range(small.height()) for x in range(small.width()) if small.pixelColor(x, y).alpha() > 70]
+    if not seen:
+        return image
+    k = image.width() / small.width()
+    left, right = min(x for x, _ in seen) - 1, max(x for x, _ in seen) + 2
+    top, bottom = min(y for _, y in seen) - 1, max(y for _, y in seen) + 2
+    return image.copy(QRectF(left * k, top * k, (right - left) * k, (bottom - top) * k).toRect().intersected(image.rect()))
+
+
+# Panes of the title screen's layout that are not part of the logo (glow, flash, copyright).
+LOGO_PANES_AWAY = ("PicBloomA", "PicBloomB", "PicSpeculum", "PicFlash", "PicLogoShine", "PicNintendo",
+                   "PicTitleLogoJpJa", "PicRJpJa", "PicTM")
+
+
+def logo_picture(logo):
+    """Returns the picture for a logo's button (logo is a key of galaxyctr_builder.LOGOS), or None
+    if it is not available. The Super Mario Galaxy logo comes from the disc's title screen."""
+    try:
+        if logo == "galaxyctr":
+            image = QImage(str(Path(B.REPO) / "branding" / "title.png"))
+        elif SKIN is not None and SKIN.has_layout("TitleLogo"):
+            import builder_layout
+            scene = builder_layout.Scene(SKIN.layout_folder("TitleLogo"))
+            scene.start_pane_anim("RootPane", "Appear")
+            for _ in range(600):  # run to the end, the logo is not complete before that
+                if scene.is_pane_anim_stopped("RootPane"):
+                    break
+                scene.movement()
+            for name in LOGO_PANES_AWAY:
+                pane = scene.pane(name)
+                if pane is not None:
+                    pane.visible = False
+            image = SKIN.renderer.render(scene, "RootPane", 2.0, (-304.0, -228.0, 304.0, 228.0)).copy()
+            image.setDevicePixelRatio(1.0)
+        else:
+            return None
+        return None if image.isNull() else QPixmap.fromImage(cut_to_picture(image))
+    except Exception as error:  # noqa: BLE001 - the button shows the name instead
+        B.log(f"No picture of the logo {logo}: {error!r}")
+        return None
+
+
+class LogoButton(KeyboardFocus, QPushButton):
+    """A large button that shows a logo, in the style of the game's buttons."""
+
+    EDGE = 12  # margin for the shadow and the hover animation
+
+    def __init__(self, name, picture, parent=None):
+        super().__init__(parent)
+        self.picture, self.hover = picture, 0.0
+        self.setAccessibleName(name)
+        self.setToolTip(name)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedSize(282, 212)
+        self.animation = builder_game.ClockAnimation(self)
+        self.animation.setDuration(140)
+        self.animation.valueChanged.connect(self._hovered)
+        self.clicked.connect(lambda: SKIN is not None and SKIN.play("yes"))
+
+    def _hovered(self, value):
+        self.hover = float(value)
+        self.update()
+
+    def _glow_to(self, target):
+        self.animation.stop()
+        self.animation.setStartValue(self.hover)
+        self.animation.setEndValue(target)
+        self.animation.start()
+        if target and SKIN is not None:
+            SKIN.play("cursor")
+
+    def enterEvent(self, event):
+        self._glow_to(1.0)
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        self._glow_to(0.0)
+        super().leaveEvent(event)
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        if self.ring() and not self.hover:
+            self._glow_to(1.0)
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        if not self.underMouse():
+            self._glow_to(0.0)
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        h = self.hover
+        p.translate(self.width() / 2, self.height() / 2)
+        grown = (1.0 + 0.045 * h) * (0.97 if self.isDown() else 1.0)
+        p.scale(grown, grown)
+        w, t = self.width() - 2 * self.EDGE, self.height() - 2 * self.EDGE
+        box = QRectF(-w / 2, -t / 2, w, t)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(60, 72, 96, 120))
+        p.drawRoundedRect(box.translated(2, 4), 26, 26)
+        edge = QLinearGradient(box.topLeft(), box.bottomLeft())
+        edge.setColorAt(0, QColor(0, 244, 255))
+        edge.setColorAt(1, QColor(18, 124, 214))
+        p.setBrush(edge)
+        p.drawRoundedRect(box, 26, 26)
+        inside = box.adjusted(4, 4, -4, -4)
+        fill = QLinearGradient(inside.topLeft(), inside.bottomLeft())
+        fill.setColorAt(0, mix(QColor(255, 255, 255), QColor(208, 250, 255), h))
+        fill.setColorAt(0.5, mix(QColor(222, 252, 255), QColor(150, 214, 244), h))
+        fill.setColorAt(1, mix(QColor(150, 176, 206), QColor(96, 140, 196), h))
+        p.setBrush(fill)
+        p.drawRoundedRect(inside, 22, 22)
+        room = inside.adjusted(12, 12, -12, -12)
+        k = min(room.width() / self.picture.width(), room.height() / self.picture.height())
+        size = (self.picture.width() * k, self.picture.height() * k)
+        # Cached at the display size. Scaling down while drawing gives rough edges.
+        ratio = self.devicePixelRatioF() * 1.045
+        wanted = QSize(round(size[0] * ratio), round(size[1] * ratio))
+        if getattr(self, "scaled", None) is None or self.scaled.size() != wanted:
+            self.scaled = self.picture.scaled(wanted, Qt.AspectRatioMode.IgnoreAspectRatio,
+                                              Qt.TransformationMode.SmoothTransformation)
+        p.drawPixmap(QRectF(-size[0] / 2, -size[1] / 2, *size), self.scaled, QRectF(self.scaled.rect()))
+
+
 class Segmented(KeyboardFocus, QWidget):
     """A row of choices with a sliding, glowing marker on the chosen one."""
 
@@ -2398,10 +2527,10 @@ class QuestionCard(Glass):
         kind = request.kind
         ftp_choice = kind == "yes" and request.question.startswith("Copy over Wi-Fi with FTP")
         caption = {"yes": "Question", "disc": "Your game disc", "folder": "Kept game files", "sd": "SD card",
-                   "ftp": "Copy over Wi-Fi", "console": "Your console"}.get(kind, "Question")
+                   "ftp": "Copy over Wi-Fi", "console": "Your console", "logo": "HOME Menu banner"}.get(kind, "Question")
         head = QHBoxLayout()
         head.setSpacing(10)
-        head.addWidget(IconLabel({"disc": "star", "folder": "list", "sd": "save", "ftp": "comet", "console": "mario"}.get(kind, "question"), 30))
+        head.addWidget(IconLabel({"disc": "star", "folder": "list", "sd": "save", "ftp": "comet", "console": "mario", "logo": "star"}.get(kind, "question"), 30))
         head.addWidget(label(caption, 13, 600, CYAN))
         head.addStretch(1)
         layout.addLayout(head)
@@ -2412,6 +2541,8 @@ class QuestionCard(Glass):
             title = "Folder of the SD card"  # no drive letters here: the terminal's question asks for a number
         elif kind == "console":
             title = "Which console is the game for?"
+        elif kind == "logo":
+            title = "Which logo do you want on the banner?"
         layout.addWidget(label(title, 22, 600, INK, "heading", wrap=True))
         explanation = EXPLAINED.get(request.question)
         if ftp_choice:
@@ -2433,6 +2564,8 @@ class QuestionCard(Glass):
                            "Old 3DS: the first 3DS, 3DS XL and 2DS. "
                            "Only the New models have a C-Stick and the ZL and ZR buttons. "
                            "On an Old 3DS the game is slower and has no movies.")
+        elif kind == "logo":
+            explanation = LOGO_WORDS
         if explanation:
             layout.addWidget(label(explanation, 14, 400, MUTED, wrap=True))
         if request.problem:
@@ -2442,7 +2575,7 @@ class QuestionCard(Glass):
         if kind in ("disc", "folder", "text", "sd", "ftp"):
             self.add_inputs(layout, kind)
 
-        stop = Button("Stop the build", "danger")
+        stop = Button("Cancel" if window.job == "logo" else "Stop the build", "danger")
         stop.clicked.connect(self.stop)
         layout.addSpacing(6)
         if kind == "yes":
@@ -2464,6 +2597,13 @@ class QuestionCard(Glass):
             layout.addLayout(button_row([new, old], "center"))
             layout.addLayout(button_row([stop], "center"))
             self.first = new
+        elif kind == "logo":  # answered with a number, see galaxyctr_builder.ask_logo
+            buttons = logo_buttons()
+            for number, button in enumerate(buttons, 1):
+                button.clicked.connect(lambda _=False, answer=str(number): self.reply(answer))
+            layout.addLayout(button_row(buttons, "center"))
+            layout.addLayout(button_row([stop], "center"))
+            self.first = buttons[0]
         else:
             go = Button("Continue", "yes", icon="a_button")
             go.clicked.connect(self.submit)
@@ -2641,6 +2781,116 @@ class ConfirmCard(Glass):
 
     def focus_first(self):
         QTimer.singleShot(50, self.first.setFocus)
+
+
+LOGO_WORDS = ("Mario and Luma fly across the top screen when you select the game. "
+              "Only the logo above them is different.")
+
+
+def logo_buttons():
+    """Returns one button for each entry of galaxyctr_builder.LOGOS, in the same order."""
+    pictures = [logo_picture(logo) for logo in B.LOGOS]
+    if all(pictures):
+        return [LogoButton(name, picture) for (name, _), picture in zip(B.LOGOS.values(), pictures)]
+    # The Super Mario Galaxy logo is not available until the disc has been read.
+    return [Button(name, "yes") for name, _ in B.LOGOS.values()]
+
+
+class LogoCard(Glass):
+    """Changes the banner's logo from the settings (galaxyctr_builder.change_logo).
+
+    Shows the choice, the progress and the result. Questions about copying open on top of it."""
+
+    # Titles for the steps of change_logo. Steps that are not listed keep the previous title.
+    STEPS = {2: "Making the banner", 4: "Almost there", 5: "Copying to the 3DS"}
+
+    def __init__(self, window):
+        super().__init__(radius=26, tint=160)
+        self.main = window
+        self.errors = []
+        self.setMinimumWidth(560)
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(34, 30, 34, 28)
+        self.box.setSpacing(14)
+        head = QHBoxLayout()
+        head.setSpacing(10)
+        head.addWidget(IconLabel("star", 30))
+        head.addWidget(label("HOME Menu banner", 13, 600, CYAN))
+        head.addStretch(1)
+        self.box.addLayout(head)
+        self.title = label("Which logo do you want on the banner?", 22, 600, INK, "heading", wrap=True)
+        self.box.addWidget(self.title)
+        self.text = label(LOGO_WORDS, 14, 400, MUTED, wrap=True)
+        self.box.addWidget(self.text)
+        self.bar = Progress()
+        self.bar.set_value(-1)
+        self.bar.hide()
+        self.box.addWidget(self.bar)
+        self.picks = logo_buttons()
+        for logo, button in zip(B.LOGOS, self.picks):
+            button.clicked.connect(lambda _=False, logo=logo: self.chosen(logo))
+        self.close_button = Button("Cancel", "no")
+        self.close_button.clicked.connect(lambda: self.main.overlay.close_card(self))
+        self.folder = None  # location of the CIA if it was not copied
+        self.folder_button = Button("Open the folder", "yes")
+        self.folder_button.clicked.connect(lambda: open_path(self.folder))
+        self.folder_button.hide()
+        self.box.addSpacing(6)
+        self.box.addLayout(button_row(self.picks, "center"))
+        self.box.addLayout(button_row([self.close_button, self.folder_button], "center"))
+
+    def chosen(self, logo):
+        if self.main.building:
+            return
+        for button in (*self.picks, self.close_button):
+            button.hide()
+        self.title.setText("Making the banner")
+        self.text.setText(f"With the {B.LOGOS[logo][0]} logo. This takes about a minute.")
+        self.bar.show()
+        self.fit()
+        self.main.start_logo(logo)
+
+    def fit(self):
+        """Adjusts the card's size to its current content."""
+        self.box.activate()
+        self.adjustSize()
+        self.main.overlay.place()
+
+    def on_said(self, text):
+        line = text.strip()
+        if line.startswith("ERROR:"):
+            self.errors.append(line[6:].strip())
+
+    def on_step(self, number):
+        if number in self.STEPS:
+            self.title.setText(self.STEPS[number])
+            self.bar.set_value(-1)
+
+    def on_progress(self, name, percent, detail):
+        self.bar.set_value(percent)
+
+    def finish(self, code, result):
+        self.bar.hide()
+        if code != 0 and not self.errors:  # cancelled by the user
+            self.main.overlay.close_card(self)
+            return
+        self.close_button.setText("OK")
+        self.close_button.show()
+        if code != 0:
+            self.title.setText("The logo was not changed")
+            self.text.setText(self.errors[-1])
+        else:
+            self.title.setText("Your new logo is ready")
+            lines = B.install_lines(result.get("console", "new"))
+            if not result.get("copied"):
+                lines = [*self.errors[-1:], "Copy the new CIA into the folder cias on the SD card.", *lines]
+                self.folder = result.get("work")
+                self.folder_button.show()
+            self.text.setText(" ".join([*lines, "Your saves and the game files stay."]))
+        self.fit()
+
+    def focus_first(self):
+        QTimer.singleShot(50, lambda: self.picks[0].setFocus() if self.picks[0].isVisible() else None)
 
 
 class SetupCard(Glass):
@@ -3516,7 +3766,24 @@ class SettingsPage(QWidget):
         self.convert_save.clicked.connect(self.send_wii_save)
         save_grid.addWidget(self.convert_save, 0, 1, Qt.AlignmentFlag.AlignRight)
         window.bridge.saved.connect(self.on_saved)
-        self.grids = (grid, graphics_grid, save_grid)
+        # HOME Menu banner: changes the logo without a full build (galaxyctr_builder.change_logo).
+        banner_panel = Glass(radius=24)
+        banner_grid = QGridLayout(banner_panel)
+        banner_grid.setContentsMargins(30, 26, 30, 26)
+        banner_grid.setHorizontalSpacing(28)
+        banner_grid.setColumnStretch(1, 1)
+        words = QVBoxLayout()
+        words.setSpacing(3)
+        words.addWidget(label("Logo on the banner", 15, 600, INK))
+        hint = ("GalaxyCTR's or Super Mario Galaxy's. "
+                "Makes a new CIA to install over the game. "
+                "Your saves and the game files stay.")
+        words.addWidget(label(hint, SMALL_TEXT, 400, MUTED, wrap=True))
+        banner_grid.addLayout(words, 0, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.change_logo = Button("Change the logo", icon="star")
+        self.change_logo.clicked.connect(self.main.choose_logo)
+        banner_grid.addWidget(self.change_logo, 0, 1, Qt.AlignmentFlag.AlignRight)
+        self.grids = (grid, graphics_grid, save_grid, banner_grid)
         even_rows(*self.grids)
         # Every choice between the game's arrows as wide as the longest of them all: the arrows
         # stand in one column, whatever the window's width (owner, 26 Nov 2026).
@@ -3537,6 +3804,8 @@ class SettingsPage(QWidget):
         column.addWidget(graphics_panel)
         column.addWidget(label("Save data", 22, 700, INK, "heading"))
         column.addWidget(save_panel)
+        column.addWidget(label("HOME Menu banner", 22, 700, INK, "heading"))
+        column.addWidget(banner_panel)
         outer.addWidget(transparent_scroll(sections), 1)
 
         buttons = QHBoxLayout()
@@ -4115,6 +4384,7 @@ class Window(Space):
         self.asking = 0  # questions of the build not answered yet
         self.answered_at = 0.0  # when the last one was answered (StepRow's save star)
         self.setup_card = None
+        self.logo_card = None
 
     # ##########################################################################################
     # # Window position and screen (Settings > General, remember_window)                      #
@@ -4522,17 +4792,38 @@ class Window(Space):
         self.runs += 1
         self.worker = BuildProcess(self.bridge, "build")
 
+    def choose_logo(self):
+        """Opens the card for Settings > HOME Menu banner > Change the logo."""
+        if not self.building:
+            self.logo_card = LogoCard(self)
+            self.overlay.open(self.logo_card)
+
+    def start_logo(self, logo):
+        self.building = True
+        self.job = "logo"
+        self.asking = 0
+        self.mode.set_text("Working", CYAN)
+        B.log(f"\n---- Another logo: {logo}, {time.strftime('%Y-%m-%d %H:%M:%S')} ----")
+        self.worker = BuildProcess(self.bridge, f"logo:{logo}")
+
     def on_said(self, text):
-        if self.job == "setup" and self.setup_card is not None:
+        if self.job == "logo" and self.logo_card is not None:
+            self.logo_card.on_said(text)
+        elif self.job == "setup" and self.setup_card is not None:
             self.setup_card.on_said(text)
         else:
             self.build_page.on_said(text)
 
     def on_step(self, number, total, title):
-        self.build_page.on_step(number, total, title)
+        if self.job == "logo" and self.logo_card is not None:
+            self.logo_card.on_step(number)
+        else:
+            self.build_page.on_step(number, total, title)
 
     def on_progress(self, name, percent, detail):
-        if self.job == "setup" and self.setup_card is not None:
+        if self.job == "logo" and self.logo_card is not None:
+            self.logo_card.on_progress(name, percent, detail)
+        elif self.job == "setup" and self.setup_card is not None:
             self.setup_card.on_progress(name, percent, detail)
         else:
             self.build_page.on_progress(name, percent, detail)
@@ -4549,6 +4840,11 @@ class Window(Space):
         QTimer.singleShot(1500, self.update_program_icon)  # the disc image may be another one now
         if self.job == "setup":
             self.setup_finished(code)
+            return
+        if self.job == "logo":
+            self.mode.set_text("Ready", GOOD)
+            self.logo_card.finish(code, dict(B.RESULT))
+            QApplication.alert(self)
             return
         self.last_code = code
         if SKIN is None:

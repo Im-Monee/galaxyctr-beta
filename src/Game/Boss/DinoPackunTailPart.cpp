@@ -9,6 +9,10 @@
 #include "Game/Util/ObjUtil.hpp"
 #include <JSystem/JMath/JMath.hpp>
 
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+#endif
+
 namespace NrvDinoPackunTailPart {
     NEW_NERVE(DinoPackunTailPartNrvWait, DinoPackunTailPart, Wait);
     NEW_NERVE(DinoPackunTailPartNrvLockPosition, DinoPackunTailPart, LockPosition);
@@ -32,6 +36,17 @@ void DinoPackunTailPart::init(const JMapInfoIter& rIter) {
 }
 
 void DinoPackunTailPart::control() {
+#ifdef __OLD3DS__
+    // Old 3DS: a piece of the tail that touches nothing looks for the planet's triangles 1 loop in 2.
+    // It moves a few units a loop and is 45 to 80 wide, so the next check still pushes it out.
+    if (!_D0 && hostLowMemory()) {
+        if (mFlag.mIsNoBind) {
+            MR::onBind(this);
+        } else if (!MR::isBinded(this)) {
+            MR::offBind(this);
+        }
+    }
+#endif
 }
 
 JointController* DinoPackunTailPart::createJointControllerOwn(LiveActor* pActor, const char* pJointName) {

@@ -131,6 +131,9 @@ int hostGfxReadRgb565(unsigned x, unsigned y, unsigned width, unsigned height, u
 // Copies the depth buffer as it is now for the next frame's EFB depth reads (the frame's end would
 // copy it after MR::clearZBuffer has reset it). Only while reads keep coming.
 void hostGfxKeepDepthForReads(void);
+// How many drawn pictures ago the depth that reads take now was drawn: 0 (this one, kept with the
+// function above), 1 or 2. -1 when this picture is not drawn: a read finds nothing.
+int hostGfxDepthAge(void);
 // Stall watchdog, called by the vblank thread: logs once when no frame was drawn for 5 s.
 void hostDebugCheckStall(void);
 // Bounded in-memory trace, dumped by the stall watchdog (no SD writes on the hot path).
@@ -347,6 +350,9 @@ int hostCore2ThreadCreate(HostThreadEntry entry, void* arg, unsigned long stackS
 // gfx.c's render worker, at a lower priority than the sound's threads: on the third core, or on
 // the second with the 96 MB of an Old 3DS. Returns the thread for hostThreadJoin, or NULL.
 void* hostWorkerCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
+// fs.c's early reader on the third core (New 3DS only), under the render worker. Also for
+// hostThreadJoin.
+void* hostEarlyReaderCreate(HostThreadEntry entry, void* arg, unsigned long stackSize);
 // Waits until a thread from hostWorkerCreate has returned from its entry, then frees it.
 void hostThreadJoin(void* thread);
 void* hostSemaphoreCreate(void);
@@ -424,6 +430,12 @@ void hostFileStats(unsigned long* pOpens, unsigned long long* pOpenTicks, unsign
 // Logs where the time since start went (file opens and reads, log writes).
 void hostLogLoadProfile(void);
 void hostFileClose(void* file);
+// Reads a whole game file on another core while the game goes on, one at a time (fs.c, "Reading
+// early"). Start returns 0 when it cannot (busy, or no thread). dst belongs to the reader until
+// State is 0 (free) or, once, 1 (read) or -1 (failed). 2 is still reading. Only for the game's thread.
+int hostEarlyReadStart(const char* path, void* dst, unsigned long size);
+int hostEarlyReadState(void);
+void hostEarlyReadStop(void);  // at quit
 
 // ##############################################################################################
 // # Plain files on the SD card                                                                 #
@@ -543,6 +555,8 @@ void hostGfxTextureDestroyNow(void* texture);
 // finished. A texture last used in a frame up to the finished one can be destroyed at once.
 unsigned long hostGfxFrameId(void);
 unsigned long hostGfxCompletedFrameId(void);
+// The next native draw sends its whole state again (native_submit.cpp runJob).
+void hostGfxSendWholeState(void);
 // Free linear memory (textures, vertex and command buffers), in bytes.
 unsigned long hostGfxLinearFree(void);
 // The same of the video memory. It never looks short where textures do not go there (gfx.c,
@@ -552,9 +566,9 @@ unsigned long hostGfxVideoFree(void);
 enum { HOST_TEXTURE_MAIN, HOST_TEXTURE_VIDEO, HOST_TEXTURE_MOVING };
 int hostGfxTexturePlace(void* texture);
 // A texture from texels already in the GPU's layout (the converter's texreduce.py): power-of-two
-// size, nativeFormat 0 ETC1, 1 ETC1A4, 2 LA4.
-void* hostGfxTextureCreateNative(const void* pData, int nativeFormat, unsigned width, unsigned height, int wrapS, int wrapT, int linear,
-                                 int minLinear);
+// size, nativeFormat 0 ETC1, 1 ETC1A4, 2 LA4. levels, mipLinear and lodBias as the next one takes them.
+void* hostGfxTextureCreateNative(const void* pData, int nativeFormat, unsigned width, unsigned height, unsigned levels, int wrapS,
+                                 int wrapT, int linear, int minLinear, int mipLinear, float lodBias);
 // A texture with its own mipmaps (gfx.c, "Textures with their own mipmaps"): pPixels holds the
 // levels one after the other as hostGfxTextureCreate takes one, width x height a power of two,
 // each level half the one before and none under 8. mipLinear: blend between levels; lodBias in
@@ -622,7 +636,8 @@ typedef struct {
     float srtg[4];         // 1 where the unit's coordinates are the lit colour's red and green (GX_TG_SRTG)
     float lights[30][4];
     unsigned char lit, lightCount;
-    unsigned char normalize[3], divide[3];
+    unsigned char view[3];     // from the vertex's view space: 1 its normal, and with vtxmtx its position
+    unsigned char divide[3];
     unsigned char nrmpalette;  // normals are in model space, transformed with the position matrix
     unsigned char nrmcofactor; // with nrmpalette: transform normals by the position matrix's inverse transpose
     unsigned char vtxmtx[3];   // the unit's matrix is each vertex's palette rows texRow (texmtx: see draw.cpp)

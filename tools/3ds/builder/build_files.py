@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 import audio
 import baa
+import bake
 import bas
 import bmg
 import canm
@@ -35,6 +36,7 @@ import lyt
 import movie
 import rarc
 import texreduce
+import texts
 import tpl
 import yaz0
 from binary import ConversionError
@@ -55,7 +57,7 @@ BUILDER_DIR = Path(__file__).parent
 FORMATS = {
     ".brlyt": lyt.convert_layout,
     ".brlan": lyt.convert_animation,
-    ".bmg": bmg.convert,
+    ".bmg": lambda data: bmg.convert(texts.adapt(data)),
     ".brfnt": font.convert,
     ".tpl": tpl.convert,
     ".bme": audio.convert_me_sequences,
@@ -109,7 +111,7 @@ class Converter:
     def __init__(self):
         self.unknown = Counter()
         self.converted = Counter()
-        self.sky = False  # inside a sky archive (texreduce.SKY_CMPR_LIMIT)
+        self.sky = False  # inside a sky archive (texreduce.SKY_LIMIT)
 
     def convert(self, name, data):
         if yaz0.is_compressed(data):
@@ -123,7 +125,7 @@ class Converter:
 
         if rarc.is_rarc(data):
             self.converted[".arc"] += 1
-            self.sky = name.lower().endswith("sky.arc")
+            self.sky = name.lower().endswith(("sky.arc", "vrsandwichsun.arc"))  # the sun's lava fills the sky
             try:
                 return rarc.convert(data, self.convert)
             finally:
@@ -136,7 +138,7 @@ class Converter:
 
         if j3d.is_j3d_model(data):
             self.converted[ext] += 1
-            return j3d.convert_model(texreduce.reduce_model(data, sky=self.sky))
+            return j3d.convert_model(texreduce.reduce_model(bake.draw_indirect(data), sky=self.sky))
 
         if j3d_anim.is_j3d_animation(data):
             self.converted[ext] += 1

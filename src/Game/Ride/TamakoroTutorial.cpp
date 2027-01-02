@@ -105,8 +105,14 @@ void TamakoroTutorial::requestEnd() {
 }
 
 void TamakoroTutorial::control() {
+    // 3DS: the circle pad rolls the ball (SphereAccelSensorController::clacXY) and no remote can
+    // be held upright, so the lesson that waits for it always sees it upright.
+#ifdef __3DS__
+    mPadAccel.set(::hRaiseAcc);
+#else
     MR::getCorePadAcceleration(&mPadAccel, WPAD_CHAN0);
     MR::normalizeOrZero(&mPadAccel);
+#endif
 }
 
 void TamakoroTutorial::exeFirst() {

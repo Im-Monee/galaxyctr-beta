@@ -203,7 +203,7 @@ namespace {
         for (u32 u = 0; u < 3; u++) {
             f32(*m)[4] = &t.texmtx[u * 3];
             f32(*fin)[4] = &t.texfinal[u * 2];
-            t.normalize[u] = 0;
+            t.view[u] = 0;
             t.divide[u] = 0;
             t.vtxmtx[u] = 0;
             t.srtg[u] = 0.0f;
@@ -225,10 +225,18 @@ namespace {
                 setVec4(m[0], 0.0f, 0.0f, 0.0f, 0.0f);
                 setVec4(m[1], 0.0f, 0.0f, 0.0f, 0.0f);
                 setVec4(m[2], 0.0f, 0.0f, 0.0f, 1.0f);
-                continue;  // neither a screen capture nor displaced (ownUnits, native.cpp)
             }
             const f32* x = g.direct ? &kTexIdentity[0][0] : g.matrix;
-            if (generated) {
+            if (g.view != 0 && !g.direct) {
+                t.view[u] = 1;
+                t.vtxmtx[u] = g.view == RvlNativeTexGen::VIEW_POSITION;
+            }
+            if (t.vtxmtx[u] && !t.view[u]) {
+                if (stq) {  // the facets of a crystal (rvlNativeMoveFacets), copies have none
+                    setVec4(m[2], x[8], x[9], x[10], x[11]);
+                    t.divide[u] = 1;
+                }
+            } else if (generated) {
                 setVec4(m[0], x[0], x[1], x[2], x[3]);
                 setVec4(m[1], x[4], x[5], x[6], x[7]);
                 if (stq) {
@@ -401,6 +409,17 @@ namespace {
         st.writeMask = GXToCitro3D::WRITE_RGB;
     }
 
+    // A draw of RVL_DISTORT_MASKED_DRAWS: a last stage multiplies the alpha by the distortion texture,
+    // 0 or 1, or by what is left of it for the first draw.
+    void addDistortionMask(HostGfxState& st, const RvlNativeDraw& d) {
+        HostGfxStage& mask = st.stages[st.stageCount++];
+        memset(&mask, 0, sizeof(mask));
+        mask.colorSrc[0] = mask.alphaSrc[0] = 0x0F;     // GPU_PREVIOUS
+        mask.alphaSrc[1] = 5;                           // GPU_TEXTURE2
+        mask.alphaOp[1] = d.distortDraw != 0 ? 2 : 3;   // GPU_TEVOP_A_SRC_R, GPU_TEVOP_A_ONE_MINUS_SRC_R
+        mask.alphaFunc = 1;                             // GPU_MODULATE
+    }
+
     HostGfxState sState;
     // ##########################################################################################
     // # A projected coordinate moved to unit 0                                                 #
@@ -437,13 +456,16 @@ namespace {
         // BKMat) samples WaterRingEnvRef at its screen position (texmtx 1, mode 9) on unit 1 next
         // to an indirect texture; divided at the vertices only, the landscape's green patches slid
         // along the ring as the camera moved (owner's report and Wii reference, 24 Nov 2026).
-        // The two-sample kinds use units 0 and 1 as the samples and stay where they are.
-        if (t.divide[0] || t.vtxmtx[0] || (d.distort != RVL_DISTORT_NONE && d.distort != RVL_DISTORT_MEAN)) {
+        // So may each sample's own draw (RVL_DISTORT_TWO_DRAWS), whose choice of a sample is a stage
+        // like the others: Bowser's Dark Matter Plant's sky (KoopaVS2Sky.arc) had an edge along
+        // the horizon, where a ring of its sphere ends. With both samples in 1 draw they are units
+        // 0 and 1 and stay where they are.
+        if (t.divide[0] || (t.vtxmtx[0] && !t.view[0]) || d.distort == RVL_DISTORT_ONE_DRAW) {
             return;
         }
         u32 unit = 0, projected = 0;
         for (u32 u = 1; u < 3; u++) {
-            if (t.divide[u] && !t.normalize[u] && !t.vtxmtx[u]) {
+            if (t.divide[u] && (t.view[u] || !t.vtxmtx[u])) {
                 projected++;
                 unit = u;
             }
@@ -471,7 +493,7 @@ namespace {
             t.finalMask = static_cast< u8 >((t.finalMask & ~(1u | 1u << unit)) |
                                             (both & 1u) << unit | both >> unit);
         }
-        swapItems(&t.normalize[0], &t.normalize[unit], 1);
+        swapItems(&t.view[0], &t.view[unit], 1);
         swapItems(&t.divide[0], &t.divide[unit], 1);
         swapItems(&t.vtxmtx[0], &t.vtxmtx[unit], 1);
         swapItems(&t.srtg[0], &t.srtg[unit], 1);
@@ -682,6 +704,15 @@ namespace {
             sBuildTicks += start - buildStart;
             sCompareTicks += start - matrixEnd;
         }
+        // Groups of 64 triangles or more: the roof of the house on Good Egg's first planet, a dome
+        // and a ring of the Observatory were missing for a picture now and then on a New 3DS XL,
+        // with their draws in the list. The pause star did the same until its whole state was sent
+        // again (gfx.c beginDraw). With that the roof stays too: over 70 times past the edge of the
+        // screen, where it was gone 4 times in one short walk. The ring is too rare to be sure, and
+        // the cause is not known.
+        if (d.indexCount >= 64 * 3 && !OLD3DS_LIGHT_MODE()) {
+            hostGfxSendWholeState();
+        }
         bool submitted = false;
         int path = PATH_WHOLE;
         if (clip == NATIVE_CLIP_CPU) {
@@ -772,6 +803,8 @@ bool rvlNativeDrawSubmit(const RvlNativeDraw& d) {
         addDistortionStages(st, d);
     } else if (d.distort == RVL_DISTORT_TWO_DRAWS && d.distortDraw != 0) {
         setSecondDistortionDraw(st, d);
+    } else if (d.distort == RVL_DISTORT_MASKED_DRAWS) {
+        addDistortionMask(st, d);
     }
     st.scissor[0] = sViewportSet ? sViewportScissor[0] : 0;
     st.scissor[1] = sViewportSet ? sViewportScissor[1] : 0;

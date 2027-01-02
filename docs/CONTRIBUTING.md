@@ -12,8 +12,8 @@ To report a bug, create a new post in the **#bug-reports** forum of the
 
 - **What happened, from the last time you started the game.** Step by step: where you went and
   what you did **before** the problem, then what happened. The log only covers that last start.
-- **Screenshots taken only with the Rosalina menu** (see below). Photos of the screen are not
-  accepted.
+- **Screenshots taken only with the Rosalina menu** (see below). The only photo of the screen that
+  helps is one of Luma3DS's crash screen, next to the crash file.
 - **Videos**, only when the problem is **not** about graphics, taken with a phone or a capture
   device.
 - **The crash file** after a crash. It **must** be the one that matches the log, from the same

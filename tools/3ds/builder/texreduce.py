@@ -1,7 +1,7 @@
 """Model textures (TEX1 of .bdl, .bmd, .bmt) reduced to what the 3DS shows.
 
 The port uploads a model texture's base level only, halved until neither side is above 128
-(platform/3ds/rvl/jut_texture.cpp, kModelTextureLimit and fitImage). The game keeps the whole
+(platform/3ds/rvl/jut_texture.cpp, fitImage). The game keeps the whole
 archive in memory, so the larger levels and the mipmaps only take room. Here each texture keeps
 the level the port would upload, in its own format (NormalMapBase reads and writes RGBA8 texels
 in place): the base level decoded, halved as fitImage does (2x2 average) and encoded again.
@@ -27,10 +27,15 @@ import sys
 # # past the GX ones, as rvl/jut_texture.cpp reads them.                                       #
 # ##############################################################################################
 LIMIT = 128
-# Sky archives: their CMPR textures keep up to this size, unencoded again. CMPR at 128 re-encoded shows
-# its 4x4 blocks as steps once a sky magnifies it (the title's Earth); jut_texture.cpp's fitImage
-# halves the original decoded texels, without blocks.
-SKY_CMPR_LIMIT = 256
+# Sky archives: their CMPR and RGB565 textures keep up to this size, unencoded again. CMPR at 128
+# re-encoded shows its 4x4 blocks as steps once a sky magnifies it (the title's Earth), and the drawn
+# sky of FamicomMarioSky (RGB565) is blurred at 128.
+SKY_LIMIT = 256
+
+
+def limit_of(fmt, sky):
+    return SKY_LIMIT if sky and fmt in (CMPR, RGB565) else LIMIT
+
 
 I4, I8, IA4, IA8, RGB565, RGB5A3, RGBA8, C4, C8, C14X2, CMPR = 0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 14
 # (block width, block height, bytes per block)
@@ -455,13 +460,13 @@ def _decode_native(fmt, data, width, height):
     return r, g, b, a
 
 
-def _compressed(fmt, data, width, height):
+def _compressed(fmt, data, width, height, sky=False):
     """(bytes, format, width, height, largest r, g, b, a) of the texture as the 3DS keeps it: halved
     as _reduced, from the original texels (no CMPR in between), stretched to its power-of-two size as
     fitImage does. The largest values are the uncompressed ones: materials are compiled from them
     (n3d.texture_maxima), and ETC1's modifiers overshoot."""
     image, w, h = decode(fmt, data[:image_size(fmt, width, height)], width, height), width, height
-    pot_w, pot_h, steps = 8, 8, target_size(width, height)[2]
+    pot_w, pot_h, steps = 8, 8, target_size(width, height, limit_of(fmt, sky and fmt == RGB565))[2]
     while pot_w < width:
         pot_w <<= 1
     while pot_h < height:
@@ -493,7 +498,7 @@ def _compressed(fmt, data, width, height):
 # ##############################################################################################
 def _reduced(fmt, data, width, height, mips, sky=False):
     """(bytes, width, height) of the level the port uploads, or None to keep the base level."""
-    _, _, steps = target_size(width, height, SKY_CMPR_LIMIT if sky and fmt == CMPR else LIMIT)
+    _, _, steps = target_size(width, height, limit_of(fmt, sky))
     if steps == 0:
         return data[:image_size(fmt, width, height)], width, height
     # Not the texture's own mipmaps: they differ from the halved base level the port shows (by
@@ -524,21 +529,44 @@ def _min_filter(value):
 # # "Textures with their own mipmaps").                                                       #
 # ##############################################################################################
 MIPMAPPED = {b"Water_MipMWater0", b"WaterColer", b"TransparencyMM", b"MoonBloom", b"MarbleElectron", b"GreenPlanetMyst",
-             b"metalamiMM", b"NumberL", b"Ami_Mip", b"PhantomShipCloudSunset", b"GreenPlanetSee"}
+             b"metalamiMM", b"NumberL", b"Ami_Mip", b"GreenPlanetSee"}
+# The haze far away of lava, far clouds and far planets, painted into the small levels: whole
+# (PAINTED_LIMIT) and as ETC1, since level 0, dark and sharp, is all that is seen near the camera.
+# At half size the lava planets had only the light levels. WaterWave is the foam along the shore of
+# ponds, painted fainter level by level, and PhantomShipCloudSunset the clouds of the sunset, which
+# fill the screen behind Kamella: whole too, but they have an alpha and keep their GX format.
+PAINTED = {b"LavaSun", b"AuroraGround", b"GreenPlanet", b"GreenPlanetMask", b"DarkGalaxy", b"WaterWave",
+           b"PhantomShipCloudSunset"}
+PAINTED_LIMIT = 256
 
 
 def _keeps_mipmaps(block, h, name):
     """Whether TEX1 header h (texture name) keeps its mipmaps: one of MIPMAPPED, with mipmaps on and
     a min filter between levels, power-of-two sizes and no palette."""
     fmt, width, height = block[h], *struct.unpack_from(">HH", block, h + 2)
-    return (name in MIPMAPPED and block[h + 0x10] and block[h + 0x14] >= 2 and block[h + 0x18] >= 2
+    return (name in MIPMAPPED | PAINTED and block[h + 0x10] and block[h + 0x14] >= 2 and block[h + 0x18] >= 2
             and fmt not in (C4, C8, C14X2) and width & (width - 1) == 0 and height & (height - 1) == 0)
 
 
-def _mip_levels(fmt, data, width, height, mips, sky=False):
+def _painted_levels(fmt, levels):
+    """(bytes, largest r, g, b, a) of _mip_levels' levels as ETC1, or None when a texel is clear."""
+    data, width, height, count = levels
+    out, largest = b"", (0, 0, 0, 0)
+    for k in range(count):
+        w, h = width >> k, height >> k
+        image = decode(fmt, data, w, h)
+        if min(image[3]) < 255:
+            return None
+        out += _encode_native(ETC1, image, (w, h))
+        largest = tuple(max(a, max(b)) for a, b in zip(largest, image))
+        data = data[image_size(fmt, w, h):]
+    return out, largest
+
+
+def _mip_levels(fmt, data, width, height, mips, limit):
     """(bytes, width, height, levels) of the levels kept, from the size the texture is reduced to down
     to 8 texels, or None when fewer than two are left."""
-    _, _, steps = target_size(width, height, SKY_CMPR_LIMIT if sky and fmt == CMPR else LIMIT)
+    _, _, steps = target_size(width, height, limit)
     start = sum(image_size(fmt, width >> k, height >> k) for k in range(steps))
     w, h = width >> steps, height >> steps
     levels, size = 0, 0
@@ -655,7 +683,7 @@ def _reduce_tex1(block, stats, sky=False, stretched=(), compressible=()):
     fields = []
     kept = set()  # images with a header that is not only an indirect texture's
     texture_names = _texture_names(block, names)
-    mipmapped = set()  # images that keep their mipmaps (MIPMAPPED)
+    mipmapped, painted = set(), set()  # images that keep their mipmaps (MIPMAPPED and PAINTED), and PAINTED's
     for i in range(count):
         h = headers + i * 0x20
         fmt, width, height = block[h], *struct.unpack_from(">HH", block, h + 2)
@@ -675,8 +703,10 @@ def _reduce_tex1(block, stats, sky=False, stretched=(), compressible=()):
             kept.add(image)
         if i < len(texture_names) and _keeps_mipmaps(block, h, texture_names[i]):
             mipmapped.add(image)
+            if texture_names[i] in PAINTED and i in compressible:
+                painted.add(image)
     fixed = {image for i, (_, image, _) in enumerate(fields) if i not in compressible or images[image][0] in (C4, C8, C14X2)}
-    fixed |= mipmapped  # decoded on the 3DS level by level, in their GX format
+    fixed |= mipmapped  # decoded on the 3DS level by level, in their GX format (PAINTED: _painted_levels)
     starts = sorted(set(images) | set(palettes))
     name_size = _name_table_size(block, names) if names else 0
     # The name table comes before the pixels or after them (then it is moved after the new ones).
@@ -701,11 +731,16 @@ def _reduce_tex1(block, stats, sky=False, stretched=(), compressible=()):
             if start not in kept and stretches(fmt, value_range[start]):
                 original = _stretched(fmt, original, value_range[start])
                 spread.add(start)
-            levels = _mip_levels(fmt, original, width, height, mips, sky) if start in mipmapped else None
+            limit = PAINTED_LIMIT if start in painted else limit_of(fmt, sky)
+            levels = _mip_levels(fmt, original, width, height, mips, limit) if start in mipmapped else None
             if levels is not None:
                 result, new_levels[start] = levels[:3], levels[3]
+                compressed = _painted_levels(fmt, levels) if start in painted else None
+                if compressed is not None:
+                    new_format[start], largest[start] = ETC1, compressed[1]
+                    result = (compressed[0],) + result[1:]
             elif start not in fixed:
-                pixels, new_format[start], w, h, largest[start] = _compressed(fmt, original, width, height)
+                pixels, new_format[start], w, h, largest[start] = _compressed(fmt, original, width, height, sky)
                 result = (pixels, w, h)
             else:
                 result = _reduced(fmt, original, width, height, mips, sky)

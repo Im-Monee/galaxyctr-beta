@@ -243,6 +243,15 @@ void WaterPlant::drawDirect() const {
     state.depthFunc = 7;  // GPU_GEQUAL, matching GX_LEQUAL with reversed 3DS depth.
     state.writeMask = 0x1F;  // GPU_WRITE_ALL
     WaterRender3DS::setPerspectiveLinearFog(state, ::sFogStartZ, ::sFogEndZ, MR::getNearZ(), MR::getFarZ(), 0x32, 0x32, 0x96);
+    // The plants in view, 32 to a draw. Those wholly outside the screen are left out: Bigmouth's
+    // took 21824 of a frame's 24576 vertices, and the draws after them (the HUD) found no room.
+    const int cPlantsPerDraw = 32;
+    static HostGfxVertex vertices[cPlantsPerDraw * 8];
+    static unsigned short indices[cPlantsPerDraw * 18];
+    for (int i = cPlantsPerDraw * 18 - 1; indices[1] == 0 && i >= 0; i--) {
+        indices[i] = i / 18 * 8 + i % 18 / 3 + i % 3;  // each strip of 8 as 6 triangles
+    }
+    int plants = 0;
     for (int i = 0; i < mPlantNum; i++) {
         const WaterPlant::PlantData& plant = mPlantDataArray[i];
         TVec3f drawVec1(plant.mRotation), drawVec2(drawVec1), drawVec3(drawVec1);
@@ -260,10 +269,19 @@ void WaterPlant::drawDirect() const {
             TVec3f(plant.mPosition.x-offsetX,plant.mPosition.y,plant.mPosition.z-offsetZ),
             TVec3f(plant.mPosition.x+offsetX,plant.mPosition.y,plant.mPosition.z+offsetZ),
         };
-        HostGfxVertex vertices[8];
-        for (int vertex = 0; vertex < 8; vertex++)
-            vertices[vertex] = WaterRender3DS::makeVertex(positions[vertex], ::gxArray[vertex*2], ::gxArray[vertex*2+1]);
-        WaterRender3DS::draw(vertices, 8, nullptr, 8, HOST_GFX_STRIP, state);
+        int outside = 0x1F;  // the sides of the screen that all 8 vertices are past
+        for (int vertex = 0; vertex < 8; vertex++) {
+            const HostGfxVertex& v = vertices[plants * 8 + vertex] =
+                WaterRender3DS::makeVertex(positions[vertex], ::gxArray[vertex*2], ::gxArray[vertex*2+1]);
+            outside &= (v.x > v.w) | (v.x < -v.w) << 1 | (v.y > v.w) << 2 | (v.y < -v.w) << 3 | (v.z < -v.w) << 4;
+        }
+        if (outside == 0 && ++plants == cPlantsPerDraw) {
+            WaterRender3DS::draw(vertices, plants * 8, indices, plants * 18, HOST_GFX_TRIANGLES, state);
+            plants = 0;
+        }
+    }
+    if (plants != 0) {
+        WaterRender3DS::draw(vertices, plants * 8, indices, plants * 18, HOST_GFX_TRIANGLES, state);
     }
 #else
     for (int i = 0; i < mPlantNum; i++) {

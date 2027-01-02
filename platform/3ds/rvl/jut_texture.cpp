@@ -195,11 +195,12 @@ namespace {
     const unsigned long kLinearFloor = 512 * 1024;
     const unsigned long kIdleFrames = 30;
 
-    // Largest side kept for a texture. Model and effect textures decoded here are halved down to 64
-    // (the top screen is 400x240, and the converted ones keep up to 128). Layout and font images
-    // keep theirs, up to the GPU's 1024: font sheets (1024x256) at 128 left the text unreadable
-    // and blurred (CIA 0.10.15).
-    const u32 kModelTextureLimit = 64;
+    // Largest side kept for a texture. A model's keeps what the converter left (texreduce.py: 128, a
+    // sky's or PAINTED texture's 256). Effect textures decoded here are halved down to 64 (the top
+    // screen is 400x240). Layout and font images keep theirs, up to the GPU's 1024: font sheets
+    // (1024x256) at 128 left the text unreadable and blurred (CIA 0.10.15).
+    const u32 kModelTextureLimit = 256;
+    const u32 kEffectTextureLimit = 64;
     const u32 kLayoutTextureLimit = 1024;
 
     // The same of the video memory (host/gfx.c, "Textures in the video memory").
@@ -336,10 +337,21 @@ namespace {
         return format >= kNativeFormatFirst && format < kNativeFormatFirst + kNativeFormatCount;
     }
 
-    bool validNativeImage(u32 address, u32 format, u32 width, u32 height) {
+    // The levels such a texture has: those the converter left (down to 8 texels a side), or 1.
+    u32 nativeLevels(const ResTIMG* timg) {
+        return timg->mMipmap && timg->mImageNum > 1 ? timg->mImageNum : 1;
+    }
+
+    bool validNativeImage(u32 address, u32 format, u32 width, u32 height, u32 levels) {
         const u32 bits = format == kNativeFormatFirst ? 4 : 8;  // ETC1, then ETC1A4 and LA4
-        return width >= 8 && height >= 8 && width <= 1024 && height <= 1024 && address != 0 &&
-               hostIsValidRange(address, width * height * bits / 8);
+        u32 texels = 0;
+        for (u32 l = 0; l < levels; l++) {
+            if (width >> l < 8 || height >> l < 8) {
+                return false;
+            }
+            texels += (width >> l) * (height >> l);
+        }
+        return width <= 1024 && height <= 1024 && address != 0 && hostIsValidRange(address, texels * bits / 8);
     }
 
     bool validImage(u32 address, u32 format, u32 width, u32 height) {
@@ -347,6 +359,77 @@ namespace {
         if (format >= 16 || width == 0 || height == 0 || width > 1024 || height > 1024 || bitsPerPixel[format] == 0) return false;
         u32 bytes = ((width + 7) & ~7) * ((height + 7) & ~7) * bitsPerPixel[format] / 8;
         return address != 0 && hostIsValidRange(address, bytes);
+    }
+
+    // A tile wholly inside the image, decoded straight to its place (out, rows of stride texels):
+    // the same texels as decodeImage's own loops, which place and test each one.
+    void decodeTile(const u8* src, u32 format, const u8* palette, u32 paletteFormat, u32* out, u32 stride) {
+        switch (format) {
+        case TF_CMPR:
+            decodeCMPR(src, out, stride);
+            decodeCMPR(src + 8, out + 4, stride);
+            decodeCMPR(src + 16, out + 4 * stride, stride);
+            decodeCMPR(src + 24, out + 4 * stride + 4, stride);
+            return;
+        case TF_RGBA8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 4; x++, src += 2) {
+                    out[x] = rgba(src[1], src[32], src[33], src[0]);
+                }
+            }
+            return;
+        case TF_I4:
+            for (u32 y = 0; y < 8; y++, out += stride) {
+                for (u32 x = 0; x < 8; x += 2) {
+                    const u32 v = *src++;
+                    out[x] = (v >> 4) * 0x11111111u;
+                    out[x + 1] = (v & 0xF) * 0x11111111u;
+                }
+            }
+            return;
+        case TF_I8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    out[x] = *src++ * 0x01010101u;
+                }
+            }
+            return;
+        case TF_IA4:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    const u32 v = *src++;
+                    out[x] = (v & 0xF) * 0x11111100u + (v >> 4) * 0x11u;
+                }
+            }
+            return;
+        case TF_C4:
+            for (u32 y = 0; y < 8; y++, out += stride) {
+                for (u32 x = 0; x < 8; x += 2) {
+                    const u32 v = *src++;
+                    out[x] = decodePalette(readBE16(palette + (v >> 4) * 2), paletteFormat);
+                    out[x + 1] = decodePalette(readBE16(palette + (v & 0xF) * 2), paletteFormat);
+                }
+            }
+            return;
+        case TF_C8:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 8; x++) {
+                    out[x] = decodePalette(readBE16(palette + *src++ * 2), paletteFormat);
+                }
+            }
+            return;
+        default:
+            for (u32 y = 0; y < 4; y++, out += stride) {
+                for (u32 x = 0; x < 4; x++, src += 2) {
+                    const u16 v = readBE16(src);
+                    out[x] = format == TF_IA8      ? decodeIA8(v)
+                             : format == TF_RGB565 ? decodeRGB565(v)
+                             : format == TF_RGB5A3 ? decodeRGB5A3(v)
+                             : format == TF_C14X2  ? decodePalette(readBE16(palette + (v & 0x3FFF) * 2), paletteFormat)
+                                                   : rgba(255, 0, 255, 255);
+                }
+            }
+        }
     }
 
     void decodeImage(const u8* src, u32 width, u32 height, u32 format, const u8* palette, u32 paletteFormat, u32* dst, u32 shift = 0) {
@@ -359,6 +442,11 @@ namespace {
         blockSize(format, blockW, blockH);
         for (u32 by = 0; by < height; by += blockH) {
             for (u32 bx = 0; bx < width; bx += blockW) {
+                if (shift == 0 && bx + blockW <= width && by + blockH <= height) {
+                    decodeTile(src, format, palette, paletteFormat, dst + by * width + bx, width);
+                    src += format == TF_RGBA8 ? 64 : 32;
+                    continue;
+                }
                 if (format == TF_CMPR) {
                     for (u32 sub = 0; sub < 4; sub++) {
                         u32 sx = bx + (sub & 1) * 4, sy = by + (sub >> 1) * 4, block[16];
@@ -455,10 +543,21 @@ namespace {
             width = newWidth; height = newHeight; potWidth >>= 1; potHeight >>= 1;
         }
         if (width == potWidth && height == potHeight) return;
+        // The new sizes are powers of 2, so shifts: the ARM11 has no division, and one a texel took
+        // most of a 400x320 picture's 65 ms. A row stretched from the same one as the row below it
+        // is a copy of that row.
+        const u32 shiftX = __builtin_ctz(potWidth), shiftY = __builtin_ctz(potHeight);
+        u32 rowBelow = ~0u;
         for (u32 y = potHeight; y-- > 0;) {
-            const u32* src = pixels + (y * height / potHeight) * width;
+            const u32 row = y * height >> shiftY;
             u32* dst = pixels + y * potWidth;
-            for (u32 x = potWidth; x-- > 0;) dst[x] = src[x * width / potWidth];
+            if (row == rowBelow) {
+                std::memcpy(dst, dst + potWidth, potWidth * sizeof(u32));
+                continue;
+            }
+            rowBelow = row;
+            const u32* src = pixels + row * width;
+            for (u32 x = potWidth; x-- > 0;) dst[x] = src[x * width >> shiftX];
         }
         width = potWidth; height = potHeight;
     }
@@ -511,22 +610,6 @@ namespace {
         }
     }
 
-    // As createTexture, for an image already in the GPU's layout: nothing to decode or encode, only
-    // copied. Encoding ETC1 here took tens of milliseconds a texture, in the draw: with 123 new ones
-    // at once, the stop on the bridge to Good Egg's DiskGardenPlanet (CIA 0.18.8 log).
-    void* createNativeTexture(const void* image, u32 format, u32 width, u32 height, u32 mode) {
-        const u64 start = hostGetTick();
-        sDecodes++;
-        makeTextureRoom();
-        void* handle;
-        do {
-            handle = hostGfxTextureCreateNative(image, format - kNativeFormatFirst, width, height, mode & 3, (mode >> 2) & 3, (mode >> 4) & 1,
-                                                (mode >> 5) & 1);
-        } while (handle == nullptr && evictFinishedTexture());
-        sDecodeTicks += hostGetTick() - start;
-        return handle;
-    }
-
     // ##############################################################################################
     // # Textures with their own mipmaps                                                            #
     // #                                                                                            #
@@ -536,10 +619,19 @@ namespace {
     // # hostGfxTextureCreateMipmap), with the Wii's filter between levels and its LOD bias. Levels #
     // # over the size limit are left out: the GPU picks its level by the texels a pixel covers, so #
     // # level n of the smaller texture is level n + 1 of the whole one, as on the Wii.             #
+    // # Those the converter stored as ETC1 (texreduce.PAINTED) are copied, all levels at once.  #
     // ##############################################################################################
     // The Wii draws 640x456 pixels, the 3DS 400x240: a 3DS pixel covers 1.6 to 1.9 times the texels
     // and the GPU would pick a level about 0.8 smaller than GX for the same view.
     const f32 kScreenLodBias = -0.8f;
+
+    f32 lodBias(const ResTIMG* timg) {
+        return timg->mLodBias * 0.01f + kScreenLodBias;
+    }
+
+    bool mipLinear(const ResTIMG* timg) {
+        return timg->mMinType == GX_NEAR_MIP_LIN || timg->mMinType == GX_LIN_MIP_LIN;
+    }
 
     // The levels to upload of a texture with mipmaps: skip, those left out above limit, and levels,
     // those kept down to 8 texels a side. False when the texture has no mipmaps to keep.
@@ -563,6 +655,22 @@ namespace {
         return levels >= 2 && texels <= kScratchTexels && hostIsValidRange(address, bytes);
     }
 
+    // As createTexture, for an image already in the GPU's layout: nothing to decode or encode, only
+    // copied. Encoding ETC1 here took tens of milliseconds a texture, in the draw: with 123 new ones
+    // at once, the stop on the bridge to Good Egg's DiskGardenPlanet (CIA 0.18.8 log).
+    void* createNativeTexture(const ResTIMG* timg, const void* image, u32 mode) {
+        const u64 start = hostGetTick();
+        sDecodes++;
+        makeTextureRoom();
+        void* handle;
+        do {
+            handle = hostGfxTextureCreateNative(image, timg->mFormat - kNativeFormatFirst, timg->mWidth, timg->mHeight, nativeLevels(timg),
+                                                mode & 3, (mode >> 2) & 3, (mode >> 4) & 1, (mode >> 5) & 1, mipLinear(timg), lodBias(timg));
+        } while (handle == nullptr && evictFinishedTexture());
+        sDecodeTicks += hostGetTick() - start;
+        return handle;
+    }
+
     void* createMipmapTexture(const ResTIMG* timg, const u8* image, u32 skip, u32 levels, u32 mode) {
         const u64 start = hostGetTick();
         sDecodes++;
@@ -577,13 +685,11 @@ namespace {
             image += rvl3DSTexBufferSize(w, h, format);
         }
         sDecodeTicks += hostGetTick() - start;
-        const f32 bias = timg->mLodBias * 0.01f + kScreenLodBias;
-        const bool mipLinear = timg->mMinType == GX_NEAR_MIP_LIN || timg->mMinType == GX_LIN_MIP_LIN;
         makeTextureRoom();
         void* handle;
         do {
             handle = hostGfxTextureCreateMipmap(reinterpret_cast< const unsigned long* >(sDecoded), timg->mWidth >> skip, timg->mHeight >> skip,
-                                                levels, mode & 3, (mode >> 2) & 3, (mode >> 4) & 1, (mode >> 5) & 1, mipLinear, bias);
+                                                levels, mode & 3, (mode >> 2) & 3, (mode >> 4) & 1, (mode >> 5) & 1, mipLinear(timg), lodBias(timg));
         } while (handle == nullptr && evictFinishedTexture());
         return handle;
     }
@@ -819,7 +925,7 @@ void* rvl3DSGetJUTTexture(const JUTTexture* texture) {
     const JUTPalette* palette = texture->mPalette;
     const bool indexed = format == TF_C4 || format == TF_C8 || format == TF_C14X2;
     const bool native = isNativeFormat(format);
-    if (native ? !validNativeImage(address, format, width, height) : !validImage(address, format, width, height)) return nullptr;
+    if (native ? !validNativeImage(address, format, width, height, nativeLevels(timg)) : !validImage(address, format, width, height)) return nullptr;
     if (indexed) {
         if (palette == nullptr || !hostIsValidRange(reinterpret_cast<u32>(palette), sizeof(*palette)) ||
             palette->mColorTable == nullptr || palette->mLutNum == 0 ||
@@ -859,11 +965,11 @@ void* rvl3DSGetJUTTexture(const JUTTexture* texture) {
 
     void* handle;
     if (native) {
-        handle = createNativeTexture(texture->mImage, format, width, height, mode);
+        handle = createNativeTexture(timg, texture->mImage, mode);
     } else {
         const u8* paletteBytes = indexed ? reinterpret_cast<const u8*>(paletteData) : nullptr;
         u32 decodedWidth = width, decodedHeight = height;
-        const u32 limit = kModelTextureLimit;
+        const u32 limit = kEffectTextureLimit;
         decodeToScratch(reinterpret_cast<const u8*>(address), decodedWidth, decodedHeight, format, paletteBytes, paletteFormat,
                         limit);
         u32 potWidth = 8, potHeight = 8;
@@ -1065,7 +1171,7 @@ void* rvl3DSGetNativeTIMGTexture(const ResTIMG* timg) {
         return entry->handle;
     }
     const bool native = isNativeFormat(format);
-    if (native ? !validNativeImage(address, format, width, height) : !validImage(address, format, width, height)) return nullptr;
+    if (native ? !validNativeImage(address, format, width, height, nativeLevels(timg)) : !validImage(address, format, width, height)) return nullptr;
     if (indexed) {
         const u32 paletteBytes = static_cast<u32>(timg->mPaletteNum) * sizeof(u16);
         if (timg->mPaletteDataOffset == 0 || timg->mPaletteNum == 0) return nullptr;
@@ -1091,7 +1197,7 @@ void* rvl3DSGetNativeTIMGTexture(const ResTIMG* timg) {
     void* handle;
     u32 skip, levels;
     if (native) {
-        handle = createNativeTexture(image, format, width, height, mode);
+        handle = createNativeTexture(timg, image, mode);
     } else if (mipmapLevels(timg, address, kModelTextureLimit, skip, levels)) {
         handle = createMipmapTexture(timg, image, skip, levels, mode);
     } else {

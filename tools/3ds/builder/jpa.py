@@ -7,6 +7,10 @@ fields are laid out as in the JPA*Data structs. Textures are TEX1 blocks holding
 whose pixels stay big-endian.
 """
 
+import math
+import struct
+
+import texreduce
 from binary import ConversionError, be_u16, be_u32, swap16, swap16_array, swap32, swap32_array
 from j3d import convert_texture_header
 
@@ -103,10 +107,120 @@ BLOCKS = {
 }
 
 
+# ##############################################################################################
+# # Indirect textures drawn beforehand                                                         #
+# #                                                                                            #
+# # GX moves each pixel's texture coordinate by the indirect texture. The port does it at the  #
+# # points of a grid (platform/3ds/gx/particle.cpp), which is enough unless the texture moves  #
+# # by more than its own size: a popping bubble (BigBubbleBreak00 and StrayTicoBubbleBreak00)  #
+# # showed blots in place of the Wii's rings. Nothing in those two moves with time, so the     #
+# # picture that GX makes is drawn here once, as a texture of its own, and the effect draws it #
+# # as a plain one.                                                                            #
+# ##############################################################################################
+DRAWN_SIZE = 128  # about the pixels of a large bubble on the screen
+
+
+def _sample(channel, width, height, wrap, s, t):
+    """A channel of a texture at the coordinate (s, t), bilinear, as GX reads it."""
+    x, y = s * width - 0.5, t * height - 0.5
+    x0, y0 = math.floor(x), math.floor(y)
+    ax, ay = x - x0, y - y0
+
+    def texel(u, v):
+        u = u % width if wrap[0] == 1 else min(max(u, 0), width - 1)
+        v = v % height if wrap[1] == 1 else min(max(v, 0), height - 1)
+        return channel[v * width + u]
+
+    top = texel(x0, y0) * (1 - ax) + texel(x0 + 1, y0) * ax
+    bottom = texel(x0, y0 + 1) * (1 - ax) + texel(x0 + 1, y0 + 1) * ax
+    return top * (1 - ay) + bottom * ay
+
+
+def _drawn_texture(buf, base, indirect, matrix, scale):
+    """The TEX1 block of the texture at base moved by the one at indirect, its coordinates
+    scaled about the middle."""
+    def read(tex):
+        width, height = be_u16(buf, tex + 2), be_u16(buf, tex + 4)
+        pixels = tex + be_u32(buf, tex + 0x1C)
+        size = texreduce.image_size(buf[tex], width, height)
+        return texreduce.decode(buf[tex], bytes(buf[pixels:pixels + size]), width, height), width, height, buf[tex + 6:tex + 8]
+
+    image, width, height, wrap = read(base)
+    moved, *other = read(indirect)
+    out = [[], [], [], []]
+    for y in range(DRAWN_SIZE):
+        for x in range(DRAWN_SIZE):
+            u, v = (x + 0.5) / DRAWN_SIZE, (y + 0.5) / DRAWN_SIZE
+            # GX_ITF_8 takes S, T and U from alpha, blue and green, less 128 (GX_ITB_STU).
+            a, i = (_sample(moved[k], *other, u, v) - 128 for k in (3, 2))
+            s = 0.5 + (u - 0.5) * scale[0] + (matrix[0] * a + (matrix[1] + matrix[2]) * i) / width
+            t = 0.5 + (v - 0.5) * scale[1] + (matrix[3] * a + (matrix[4] + matrix[5]) * i) / height
+            for channel, values in zip(image, out):
+                values.append(round(_sample(channel, width, height, wrap, s, t)))
+    pixels = texreduce.encode(texreduce.RGB5A3, out, DRAWN_SIZE, DRAWN_SIZE)
+    header = bytearray(buf[base - 0x20:base + 0x20])
+    header[0x0C:0x20] = b"drawn_indirect".ljust(0x14, b"\0")
+    header[0x20] = texreduce.RGB5A3
+    struct.pack_into(">I", header, 4, len(header) + len(pixels))
+    struct.pack_into(">HH", header, 0x22, DRAWN_SIZE, DRAWN_SIZE)
+    struct.pack_into(">I", header, 0x3C, 0x20)
+    return bytes(header) + pixels
+
+
+def draw_indirect(buf):
+    """Gives the effects whose indirect texture moves them by more than a whole texture, and that
+    nothing changes with time, a texture already moved. Returns how many."""
+    textures, pos = [], be_u32(buf, 0x0C)
+    for _ in range(be_u16(buf, 0x0A)):
+        textures.append(pos + 0x20)
+        pos += be_u32(buf, pos + 4)
+    del buf[pos:]  # padding, as the new textures follow the last one
+    drawn, changed = {}, 0
+    pos = 0x10
+    for _ in range(be_u16(buf, 0x08)):
+        blocks, count = {}, be_u16(buf, pos + 2)
+        pos += 8
+        for _ in range(count):
+            blocks[bytes(buf[pos:pos + 4])] = pos
+            pos += be_u32(buf, pos + 4)
+        shape, extra, table = (blocks.get(tag) for tag in (b"BSP1", b"ETX1", b"TDB1"))
+        # Bit 0 of the extra texture is the indirect one, bit 8 a second texture.
+        if extra is None or be_u32(buf, extra + 8) & 0x101 != 1:
+            continue
+        flags = be_u32(buf, shape + 8)
+        # Coordinates projected (bit 20) or tiled (25, 26), or textures that change (mTexFlg).
+        if flags & 0x06100000 or buf[shape + 0x1E] & 1:
+            continue
+        scale = (1.0, 1.0)
+        if flags & 0x01000000:
+            # Coordinates moved, scaled and turned: at the start, then each loop.
+            still = struct.unpack_from(">10f", buf, shape + 0x34)
+            if any(still[:2] + still[4:]):
+                continue
+            scale = still[2:4]
+        factor = 2.0 ** struct.unpack_from("b", buf, extra + 0x24)[0]
+        matrix = [v * factor for v in struct.unpack_from(">6f", buf, extra + 0x0C)]
+        entry = table + 8 + buf[shape + 0x20] * 2
+        base, indirect = (textures[be_u16(buf, at)] for at in (entry, table + 8 + buf[extra + 0x25] * 2))
+        if max(map(abs, matrix)) * 128 <= be_u16(buf, base + 2):
+            continue
+        key = (base, indirect, tuple(matrix), scale)
+        if key not in drawn:
+            drawn[key] = be_u16(buf, 0x0A)
+            struct.pack_into(">H", buf, 0x0A, drawn[key] + 1)
+            buf += _drawn_texture(buf, *key)
+        struct.pack_into(">H", buf, entry, drawn[key])
+        struct.pack_into(">I", buf, shape + 8, flags & ~0x01000000)
+        struct.pack_into(">I", buf, extra + 8, be_u32(buf, extra + 8) & ~1)
+        changed += 1
+    return changed
+
+
 def convert(data):
     buf = bytearray(data)
     if buf[:8] != b"JPAC2-10":
         raise ConversionError("unsupported particle resource version")
+    draw_indirect(buf)
 
     res_count = be_u16(buf, 0x08)
     tex_count = be_u16(buf, 0x0A)

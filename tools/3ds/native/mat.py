@@ -1175,6 +1175,45 @@ def compare_stage(mat, s, inp, room):
     return [keep, keep, keep, keep, last], alpha_halves
 
 
+# The lines of light on the lakes (WaterWave twice, each moving its own way).
+WATER_LINES = [((15, 14, 8, 15, 0, 0, 0, 1, 0), (7, 6, 4, 7, 0, 0, 0, 1, 0)),
+               ((15, 0, 8, 15, 0, 0, 1, 1, 0), (7, 0, 4, 7, 0, 0, 1, 0, 0)),
+               ((0, 3, 2, 0, 8, 3, 0, 0, 0), (5, 7, 7, 7, 0, 0, 0, 0, 0)),
+               ((4, 14, 0, 15, 0, 0, 0, 1, 0), (5, 7, 7, 7, 0, 0, 0, 0, 0))]
+
+
+def water_lines(mat):
+    """compile_material's result for the lakes' TEV (IceMountainPlanet, IceWaterUpDownParts,
+    UnderseaTunnelPlanet, GhostShipCavePlanet), None for the others. With p = 2 K0 tex tex, C0 (224)
+    is added where p > A0 (28), and the sum mixes C1 and K1 by its 8 low bits: it is high only
+    from 29 to 31, the lines, and starts again from 0 above them. The line is 4 m (1 - m) here,
+    with m = 64 (tex tex - A0 / 2 K0) between 0 and 1. The alpha makes it: only the last stage
+    needs it."""
+    if mat["stage_count"] != 4 or mat["stages"][:4] != WATER_LINES:
+        return None
+    inp, units, images = Inputs(mat), [], []
+    for s in (0, 1):
+        stage_setup(mat, s, inp, units)
+        images.append(inp.unit)
+    inp.kcsel = mat["kcsel"][0]
+    start = 255 * mat["tev_colors"][0][3] / (2 * max(1, konst_color(inp.kcsel, inp).value[0]))
+    before, alpha = source(SRC_PREVIOUS, OP_RGB_COLOR), source(SRC_PREVIOUS, OP_A_ALPHA)
+    color = [Half(FUNC_MODULATE, *(source(SRC_TEXTURE0 + u, OP_RGB_COLOR) for u in images), None, 2),
+             Half(FUNC_REPLACE, before), Half(FUNC_SUBTRACT, before, constant(*[min(255, round(start))] * 3), None, 2),
+             Half(FUNC_REPLACE, before)]
+    line = [Half(FUNC_MODULATE, *(source(SRC_TEXTURE0 + u, OP_A_R) for u in images), None, 2),
+            Half(FUNC_SUBTRACT, alpha, constant_alpha(min(255, round(4 * start))), None, 2), Half(FUNC_REPLACE, alpha),
+            Half(FUNC_MODULATE, alpha, inverse(alpha), None, 2)]
+    for h in line:
+        h.scale = 2  # x4
+    ras, _ = stage_setup(mat, 3, inp, units)
+    color += [Half(FUNC_REPLACE, color_input(4, inp)),
+              Half(FUNC_INTERPOLATE, color_input(14, inp), before, source(SRC_PREVIOUS, OP_RGB_ALPHA), 3)]
+    line += [Half(FUNC_ADD, alpha, source(SRC_PREVIOUS, OP_A_R), None, 2), Half(FUNC_REPLACE, alpha_input(5, inp))]
+    stages, exact = store_halves(color, line)
+    return stages, units, ras, not exact, [], (0, 0)
+
+
 def stage_setup(mat, s, inp, units):
     """Binds stage s's texture to a unit (added when there is room) and sets its inputs.
     Returns (rasterized channel or 7, texture bound)."""
@@ -1233,6 +1272,9 @@ def compile_material(mat, chains=True, fixed=False):
     opaque depth-writing material whose textures fit in MAX_UNITS units, become framebuffer
     passes (affine_passes; each a list of stages and a blend). Otherwise the material keeps
     the stages that fit (inexact)."""
+    lines = water_lines(mat)
+    if lines is not None:
+        return lines
     stages = []
     units = []  # (texture map, texture coordinate)
     passes = []

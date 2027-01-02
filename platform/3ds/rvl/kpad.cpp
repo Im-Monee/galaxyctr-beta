@@ -11,12 +11,13 @@
 //   circle pad -> Nunchuk stick        A, B -> A (jump); A + B together -> A + B (title screen)
 //   B alone -> B (back) while a menu's "Back" button shows (rvl3DSNoteBackButtonShown)
 //   Y -> shake (spin); a strong jolt of the console does the same (consoleJolted)
-//   L / ZL -> Z (crouch; with A or B, long jump)           X -> 1      ZR -> C
+//   L / ZL -> Z (crouch; with A or B, long jump)           ZR -> C
+//   X -> 1 (the game never asks for it); held, it puts the pointer in the middle of the screen
 //   R -> B (trigger: shoots Star Bits) while the pointer shows (touch screen or C-Stick cursor),
 //        else Z (ground pound in the air). Star Bits shoot with R only: A + B is also the
 //        remote's B (title screen, menus' back) but the shooting code asks for R (Pad3DS.hpp).
 //   d-pad -> d-pad                     START -> +          SELECT -> -
-//   touch screen -> pointer (the remote "points" while the screen is touched)
+//   touch screen, C-Stick, X -> pointer, which leaves the screen after a while (below)
 // A shake is a few samples of large alternating acceleration, which the game's swing
 // detection (WPadHVSwing) sees as a flick of the remote.
 
@@ -41,6 +42,7 @@ static u32 sShakeFrames;
 static bool sLastShakeKey;
 static f32 sPointerX, sPointerY;
 static bool sPointerShown;
+static u32 sPointerIdle;  // reads since the pointer was last used
 static bool sStarBitKey;  // the 3DS R button at the last read (rvl3DSStarBitKeyHeld)
 static f32 sStickX;       // the circle pad across at the last read (rvl3DSSurfRayAcceleration)
 
@@ -371,7 +373,7 @@ s32 KPADRead(s32 chan, KPADStatus* samples, u32 length) {
     KPADStatus* s = &samples[0];
     memset(s, 0, sizeof(*s));
 
-    // The pointer shows once the touch screen or the C-Stick has placed it (below), and stays.
+    // The pointer shows once the touch screen, the C-Stick or X has placed it (below).
     u32 hold = wiiButtons(input.held, input.touching || sPointerShown);
     sStarBitKey = (input.held & HOST_KEY_R) != 0;
     s->hold = hold;
@@ -395,20 +397,39 @@ s32 KPADRead(s32 chan, KPADStatus* samples, u32 length) {
     }
     s->acc_value = 1.0f;
 
-    // Pointer (-1..1 over the screen, y down): the C-Stick moves a cursor that stays where it
-    // is left (owner's request); touching the touch screen places it directly.
+    // ##########################################################################################
+    // # The pointer (-1..1 over the screen, y down)                                            #
+    // #                                                                                        #
+    // # Touching the touch screen places it, the C-Stick moves it from where it was left, and  #
+    // # X held puts it in the middle. On the Wii the star vanishes when the remote points away #
+    // # from the screen. Here that is kPointerStay reads without using it: the remote then     #
+    // # says it points away, and the game plays its own animation. Shooting with R counts as   #
+    // # using it. While A or B is held the time stands still, so that nothing grabbed or blown #
+    // # with the pointer is lost.                                                              #
+    // ##########################################################################################
+    static const u32 kPointerStay = 60;  // 1 second of the game's 60 updates
     static const s32 kCstickDeadZone = 20;
     static const f32 kCstickSpeed = 1.0f / (155.0f * 40.0f);  // full tilt: half the screen in ~0.7 s
+    bool pointerUsed = true;
     if (input.touching) {
         sPointerX = input.touchX / 160.0f - 1.0f;
         sPointerY = input.touchY / 120.0f - 1.0f;
-        sPointerShown = true;
+    } else if (input.held & HOST_KEY_X) {
+        sPointerX = 0.0f;
+        sPointerY = 0.0f;
     } else if (input.cstickX * input.cstickX + input.cstickY * input.cstickY > kCstickDeadZone * kCstickDeadZone) {
         sPointerX += input.cstickX * kCstickSpeed;
         sPointerY -= input.cstickY * kCstickSpeed;
         sPointerX = sPointerX < -1.0f ? -1.0f : sPointerX > 1.0f ? 1.0f : sPointerX;
         sPointerY = sPointerY < -1.0f ? -1.0f : sPointerY > 1.0f ? 1.0f : sPointerY;
+    } else {
+        pointerUsed = sPointerShown && sStarBitKey;
+    }
+    if (pointerUsed) {
         sPointerShown = true;
+        sPointerIdle = 0;
+    } else if (!(input.held & (HOST_KEY_A | HOST_KEY_B)) && ++sPointerIdle >= kPointerStay) {
+        sPointerShown = false;
     }
     if (sPointerShown) {
         s->pos.x = sPointerX;

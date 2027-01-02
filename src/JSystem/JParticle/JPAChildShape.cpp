@@ -2,14 +2,11 @@
 #include "JSystem/JParticle/JPAEmitter.hpp"
 #include "JSystem/JParticle/JPAParticle.hpp"
 #include <revolution/os.h>
+#ifdef __3DS__
+#include "JPADraw3DS.hpp"
+#endif
 
 void JPARegistChildPrmEnv(JPAEmitterWorkData* work) {
-    // 3DS: nothing to do here: the Wii branch works with GX, which the 3DS build does not have
-    // (DETAILS.md, section 5).
-#ifdef __3DS__
-    (void)work;
-    return;
-#else
     JPAChildShape* csp = work->mpRes->getCsp();
     JPABaseEmitter* emtr = work->mpEmtr;
     GXColor prm, env;
@@ -22,6 +19,11 @@ void JPARegistChildPrmEnv(JPAEmitterWorkData* work) {
     env.r = COLOR_MULTI(env.r, emtr->mGlobalEnvClr.r);
     env.g = COLOR_MULTI(env.g, emtr->mGlobalEnvClr.g);
     env.b = COLOR_MULTI(env.b, emtr->mGlobalEnvClr.b);
+#ifdef __3DS__
+    // The same step through the particles' 3DS drawing (JPADraw3DS.hpp) in place of GX.
+    JPA3DS::setTevColor(GX_TEVREG0, prm);
+    JPA3DS::setTevColor(GX_TEVREG1, env);
+#else
     GXSetTevColor(GX_TEVREG0, prm);
     GXSetTevColor(GX_TEVREG1, env);
 #endif

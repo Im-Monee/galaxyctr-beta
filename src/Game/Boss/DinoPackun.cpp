@@ -36,6 +36,10 @@
 #include "Game/Util/ScreenUtil.hpp"
 #include "Game/Util/SoundUtil.hpp"
 
+#ifdef __OLD3DS__
+extern "C" int hostLowMemory(void);
+#endif
+
 namespace {
     template < bool IsRight >
     inline void addDinoFootPrint(DinoPackun* pActor, const TVec3f& rStart) {
@@ -351,9 +355,19 @@ void DinoPackun::control() {
     }
 
     updatePose();
-    _110 = 1;
-    calcAnim();
-    _110 = 0;
+#ifdef __OLD3DS__
+    // Old 3DS: this first calculation of the whole skeleton only tells the tail where the animation
+    // wants its joints (DinoPackunTailNode::preCalcJoint). 1 loop in 2 is enough: the joints move a
+    // few units a loop and only pull the tail. The pose drawn is calculated every loop, later on.
+    static bool sSkips = false;
+    sSkips = !sSkips && hostLowMemory();
+    if (!sSkips)
+#endif
+    {
+        _110 = 1;
+        calcAnim();
+        _110 = 0;
+    }
     mTail->updateJoint();
     updateCameraInfo();
 }

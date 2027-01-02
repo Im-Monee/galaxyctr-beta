@@ -103,7 +103,7 @@ on the PICA through Citro3D:
 
 | What | How |
 |---|---|
-| **Models** | Materials and vertices are compiled on the PC (`tools/3ds/native/mat.py`, `n3d.py`) into PICA-ready `.n3d` files. [`native.cpp`](../platform/3ds/gx/native.cpp) loads them. [`native_submit.cpp`](../platform/3ds/gx/native_submit.cpp) draws them with the game's matrices and animated values. |
+| **Models** | Materials and vertices are compiled on the PC (`tools/3ds/native/mat.py`, `n3d.py`) into PICA-ready `.n3d` files. [`native.cpp`](../platform/3ds/gx/native.cpp) loads them. [`native_submit.cpp`](../platform/3ds/gx/native_submit.cpp) draws them with the game's matrices and animated values. On a New 3DS the models a scene has not drawn yet are read in the background ([`fs.c`](../platform/3ds/host/fs.c), "Reading early"), so the first draw does not wait for the SD card. |
 | **Hand-written draws** (effects, HUD, water...) | `TDDraw` (`DirectDraw.*`). The game's draw code has 3DS branches that set Citro3D state, through one GX-to-PICA table ([`GXToCitro3D.hpp`](../platform/3ds/include/GXToCitro3D.hpp)). |
 | **Particles** (JPA) | batched by [`particle.cpp`](../platform/3ds/gx/particle.cpp) |
 | **2D layouts** (nw4r) | colour stages compiled by [`tev_compile.cpp`](../platform/3ds/gx/tev_compile.cpp) |
@@ -272,7 +272,9 @@ experimental.
 
 **Why 2 files on an Old 3DS.** The HOME Menu crashes when a game asks for the 96 MB mode. So the
 second file, *Super Mario Galaxy*, starts in the normal mode and restarts the console into the
-first one. The first one is the game itself, and its icon is called *DO NOT DELETE OR OPEN*.
+first one. The first one is the game itself, and its icon is called *DO NOT DELETE OR OPEN*. For the
+same reason the HOME button does not open the HOME Menu during the game. It closes the game, and
+the console restarts in the normal mode (`hostMainLoop` in `platform/3ds/host/main.c`).
 
 **Speed on an Old 3DS.** The game runs below full speed. At the Comet Observatory it ran at about
 79% of its speed, with about 14 frames a second (test version 0.25.70).
@@ -310,7 +312,7 @@ the GPU works differently is in [HARDWARE_LIMITS.md](../platform/3ds/HARDWARE_LI
 | Shadows of far objects | Only objects within 40 m of the camera have one. The Old 3DS draws none. |
 | Fur | Only within 40 m of the camera. Bodies farther away are smooth. |
 | Groups of flowers and grass | Drawn up to 50 m away, and up to 100 m on the Wii. |
-| Particles | Steady effects have half as many, and down to a fifth while the game is behind. Ribbons, and effects that release particles only every few steps, are whole. |
+| Particles | Steady effects have half as many, and down to a fifth while the game is behind. Effects of 1 second or less, ribbons, and effects that release particles only every few steps, are whole. |
 | Flags | Loose flags stop waving after 2 seconds. Flags fixed to something that moves go on. |
 | Small far objects | Under 16 pixels of radius they are 1 simple shape, with colours taken from their textures ([`far.py`](../tools/3ds/native/far.py)). Objects whose shape is changed by code are drawn whole. |
 | Far planets | A simplified version fades in over the full one, from at most 85 m away and nearer for large planets. |

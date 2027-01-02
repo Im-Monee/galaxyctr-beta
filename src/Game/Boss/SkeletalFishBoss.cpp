@@ -1058,6 +1058,11 @@ SkeletalFishBossHead::SkeletalFishBossHead(LiveActor* pActor)
     MR::validateCollisionParts(_100);
     MR::addToAttributeGroupSearchTurtle(this);
     createSubModel();
+#ifdef __3DS__
+    // The game never turns the lights of the eyes on, only off. On the Wii they shine because the
+    // memory the head gets is not empty.
+    _114 = true;
+#endif
 }
 
 void SkeletalFishBossHead::movement() {
